@@ -8,40 +8,19 @@
 //!   * attention (push): Claude Code hooks send `zellij pipe --name
 //!     "cockpit::attention::<state>::$ZELLIJ_PANE_ID"`; the name is parsed here,
 //!     the pane is mapped to its tab, and that tab gets an icon until focused.
+//!   * activity (push): shell hooks send `zellij pipe --name
+//!     "cockpit::activity::<start|end>::$ZELLIJ_PANE_ID::<era>::<seq>"` around
+//!     every foreground command, so a tab can say "a command is running here".
 
 use std::collections::BTreeMap;
 
 use colored::Colorize;
 use zellij_tile::prelude::*;
 
+use zellij_cockpit::activity::{self, Tracker};
+use zellij_cockpit::bar::{Attn, TabView, render_tabs, visible_len};
+use zellij_cockpit::config::DisplayConfig;
 use zellij_cockpit::types::{Metrics, ProviderUsage};
-
-/// Per-tab attention state, set by Claude Code hooks.
-#[derive(Clone, Copy)]
-enum Attn {
-    Working,
-    Waiting,
-    Done,
-}
-
-impl Attn {
-    fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "working" => Some(Attn::Working),
-            "waiting" => Some(Attn::Waiting),
-            "done" => Some(Attn::Done),
-            _ => None,
-        }
-    }
-
-    fn glyph(self) -> String {
-        match self {
-            Attn::Working => format!("{}", "◐".yellow()),
-            Attn::Waiting => format!("{}", "●".bright_red()),
-            Attn::Done => format!("{}", "✓".bright_green()),
-        }
-    }
-}
 
 #[derive(Default)]
 struct State {
@@ -51,13 +30,13 @@ struct State {
     attention: BTreeMap<usize, Attn>,
     /// terminal pane id -> tab position (from PaneManifest).
     pane_to_tab: BTreeMap<u32, usize>,
+    /// Which panes are running a foreground shell command.
+    activity: Tracker,
     interval: f64,
     /// sh -c argument that runs the helper; default resolves $HOME at runtime.
     helper_cmd: String,
     got_perms: bool,
-    /// Which providers' usage to display (config: `claude` / `codex`).
-    show_claude: bool,
-    show_codex: bool,
+    display: DisplayConfig,
 }
 
 register_plugin!(State);
@@ -71,28 +50,16 @@ impl ZellijPlugin for State {
             .and_then(|s| s.parse().ok())
             .unwrap_or(3.0);
 
+        self.display = DisplayConfig::from_map(&configuration);
+
         let helper_path = configuration
             .get("helper")
             .cloned()
             .unwrap_or_else(|| "$HOME/.config/zellij/plugins/cockpit-helper".to_string());
-        self.helper_cmd = format!("exec \"{helper_path}\"");
-
-        // Per-provider toggles (default on). Set `claude false` / `codex false`
-        // in the plugin's KDL config to hide one. Only explicit false-y spellings
-        // hide a provider; anything else (or absent) stays on.
-        let flag = |key: &str| {
-            configuration
-                .get(key)
-                .map(|s| {
-                    !matches!(
-                        s.trim().to_ascii_lowercase().as_str(),
-                        "false" | "0" | "no" | "off" | ""
-                    )
-                })
-                .unwrap_or(true)
-        };
-        self.show_claude = flag("claude");
-        self.show_codex = flag("codex");
+        // `live "false"` has to reach the helper: it is the helper, not the
+        // plugin, that reads credentials and talks to the network.
+        let offline = if self.display.live { "" } else { " --no-live" };
+        self.helper_cmd = format!("exec \"{helper_path}\"{offline}");
 
         // RunCommands: spawn the helper. ReadApplicationState: receive
         // TabUpdate/PaneUpdate (without it we never learn the tabs or which
@@ -132,7 +99,8 @@ impl ZellijPlugin for State {
             Event::Timer(_) => {
                 self.fetch();
                 set_timeout(self.interval);
-                false
+                // A command still running one tick later is worth showing.
+                self.activity.tick()
             }
             Event::RunCommandResult(_code, stdout, _stderr, _ctx) => {
                 if let Ok(text) = String::from_utf8(stdout)
@@ -161,6 +129,9 @@ impl ZellijPlugin for State {
                         }
                     }
                 }
+                // A pane that closed mid-command must not leave its tab marked.
+                let known = &self.pane_to_tab;
+                self.activity.retain_panes(|pane| known.contains_key(&pane));
                 false
             }
             _ => false,
@@ -168,6 +139,9 @@ impl ZellijPlugin for State {
     }
 
     fn pipe(&mut self, message: PipeMessage) -> bool {
+        if let Some(rest) = message.name.strip_prefix("cockpit::activity::") {
+            return self.activity_pipe(rest);
+        }
         // Hooks broadcast via `zellij pipe --name`, so the payload is the name.
         let Some(rest) = message.name.strip_prefix("cockpit::attention::") else {
             return false;
@@ -176,8 +150,7 @@ impl ZellijPlugin for State {
         let (Some(state), Some(pane_id)) = (parts.next(), parts.next()) else {
             return false;
         };
-        let (Some(attn), Ok(pane_id)) = (Attn::from_str(state), pane_id.trim().parse::<u32>())
-        else {
+        let (Some(attn), Ok(pane_id)) = (Attn::parse(state), pane_id.trim().parse::<u32>()) else {
             return false;
         };
         let Some(&tab) = self.pane_to_tab.get(&pane_id) else {
@@ -228,6 +201,14 @@ impl ZellijPlugin for State {
 }
 
 impl State {
+    /// Hand a `cockpit::activity::…` message to the tracker.
+    fn activity_pipe(&mut self, rest: &str) -> bool {
+        match activity::Message::parse(rest) {
+            Some(message) => self.activity.apply(message),
+            None => false,
+        }
+    }
+
     fn fetch(&self) {
         if !self.got_perms {
             return;
@@ -240,110 +221,190 @@ impl State {
     }
 
     fn render_tabs(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        for tab in &self.tabs {
-            if tab.active {
-                // Active tab: a clear highlighted chip. Attention is auto-cleared
-                // on the focused tab, so the active tab never carries an icon.
-                parts.push(format!(
-                    "{}",
-                    format!(" {} ", tab.name).black().on_green().bold()
-                ));
-            } else if let Some(a) = self.attention.get(&tab.position) {
-                parts.push(format!(" {} {} ", tab.name.bold(), a.glyph()));
-            } else {
-                parts.push(format!(" {} ", tab.name.bold()));
-            }
-        }
-        parts.join("")
+        let tabs: Vec<TabView> = self
+            .tabs
+            .iter()
+            .map(|tab| TabView {
+                position: tab.position,
+                name: tab.name.clone(),
+                active: tab.active,
+            })
+            .collect();
+        render_tabs(
+            &tabs,
+            &self.attention,
+            &self.activity,
+            &self.pane_to_tab,
+            &self.display,
+        )
     }
 
     fn metric_segments(&self) -> Vec<String> {
         let m = &self.metrics;
         let mut segs = Vec::new();
 
-        // CPU
-        let cpu = m.cpu as f64;
-        segs.push(format!(
-            "{} {}",
-            "CPU".bright_black(),
-            usage_color(format!("{cpu:.0}%"), cpu, 50.0, 80.0)
-        ));
+        let thresholds = &self.display.thresholds;
 
-        // MEM
-        let used_g = m.mem_used as f64 / 1e9;
-        let total_g = m.mem_total as f64 / 1e9;
-        let mem_pct = if m.mem_total > 0 {
-            m.mem_used as f64 / m.mem_total as f64 * 100.0
-        } else {
-            0.0
-        };
-        segs.push(format!(
-            "{} {}",
-            "MEM".bright_black(),
-            usage_color(format!("{used_g:.1}/{total_g:.0}G"), mem_pct, 60.0, 80.0)
-        ));
+        if self.display.show_cpu {
+            let cpu = m.cpu as f64;
+            segs.push(format!(
+                "{} {}",
+                "CPU".bright_black(),
+                usage_color(
+                    format!("{cpu:.0}%"),
+                    cpu,
+                    thresholds.cpu_warn,
+                    thresholds.cpu_crit
+                )
+            ));
+        }
+
+        if self.display.show_mem {
+            let used_g = m.mem_used as f64 / 1e9;
+            let total_g = m.mem_total as f64 / 1e9;
+            let used_pct = if m.mem_total > 0 {
+                m.mem_used as f64 / m.mem_total as f64 * 100.0
+            } else {
+                0.0
+            };
+
+            // Where pressure is available (macOS) it decides the color: used
+            // memory sits near total on a healthy Mac because the kernel keeps
+            // reclaimable pages resident, so coloring by used/total would show
+            // red all day. Elsewhere, used/total is the best signal we have.
+            let (level, warn, crit) = match m.mem_pressure {
+                Some(p) => (p as f64, thresholds.pressure_warn, thresholds.pressure_crit),
+                None => (used_pct, thresholds.mem_warn, thresholds.mem_crit),
+            };
+
+            let mut mem_parts = vec![
+                format!("{}", "MEM".bright_black()),
+                format!(
+                    "{}",
+                    usage_color(format!("{used_g:.1}/{total_g:.0}G"), level, warn, crit)
+                ),
+            ];
+            // Pressure gets the bar+percent idiom the rate-limit window uses, so
+            // it reads as its own quantity: a bare "66%" next to "15.5/19G" would
+            // look like the used-memory percentage, which is the exact confusion
+            // pressure exists to clear up.
+            if self.display.show_pressure
+                && let Some(p) = m.mem_pressure
+            {
+                let frac = f64::from(p) / 100.0;
+                mem_parts.push(format!("{}", usage_color(bar5(frac), level, warn, crit)));
+                mem_parts.push(format!(
+                    "{}",
+                    usage_color(format!("{p:.0}%"), level, warn, crit)
+                ));
+            }
+            segs.push(mem_parts.join(" "));
+        }
+
+        // Swap is the signal that memory is actually hurting: a Mac happily runs
+        // with memory "full", but sustained swap means paging to disk.
+        if self.display.show_swap && m.swap_total > 0 {
+            let used_g = m.swap_used as f64 / 1e9;
+            segs.push(format!(
+                "{} {}",
+                "SWAP".bright_black(),
+                usage_color(
+                    human_bytes(m.swap_used),
+                    used_g,
+                    thresholds.swap_warn_gb,
+                    thresholds.swap_crit_gb
+                )
+            ));
+        }
 
         // Per-provider usage (each only if enabled and it actually has data).
-        if self.show_claude {
-            segs.extend(provider_segments("Claude", &m.claude));
+        if self.display.show_claude {
+            segs.extend(provider_segments("Claude", &m.claude, &self.display));
         }
-        if self.show_codex {
-            segs.extend(provider_segments("Codex", &m.codex));
+        if self.display.show_codex {
+            segs.extend(provider_segments("Codex", &m.codex, &self.display));
         }
 
         segs
     }
 }
 
-/// Build the segments for one provider: `<label> $cost · tokens` and, if a
-/// window is active, `5h <bar> <time> left`.
-fn provider_segments(label: &str, u: &ProviderUsage) -> Vec<String> {
+/// Build the segments for one provider from the configured display toggles.
+fn provider_segments(label: &str, u: &ProviderUsage, display: &DisplayConfig) -> Vec<String> {
     let mut segs = Vec::new();
     if !u.present {
         return segs;
     }
 
-    segs.push(format!(
-        "{} {} · {}",
-        label.bright_black(),
-        format!("${:.2}", u.today_cost).bright_green(),
-        human_tokens(u.today_tokens)
-    ));
+    let mut usage_parts = Vec::new();
+    if display.show_provider_labels {
+        usage_parts.push(format!("{}", label.bright_black()));
+    }
+    if display.show_cost {
+        usage_parts.push(format!(
+            "{}",
+            format!("${:.2}", u.today_cost).bright_green()
+        ));
+    }
+    if display.show_tokens {
+        usage_parts.push(human_tokens(u.today_tokens));
+    }
+    let has_usage_segment = usage_parts.len() > usize::from(display.show_provider_labels);
+    if has_usage_segment {
+        segs.push(usage_parts.join(" · "));
+    }
 
-    // Bar + percent show how full the window is (time elapsed for Claude, real
-    // quota used for Codex); the text shows time until it resets. The percent is
-    // color-coded so it's obvious when you're close to the limit (red ≥ 80%).
-    if u.block_active {
+    // The rate-limit window. When the provider tells us the real quota used, the
+    // bar and percent mean exactly that, color-coded so it's obvious when you're
+    // close to the limit.
+    //
+    // When it doesn't, all we know locally is how much of the window has
+    // *elapsed* - which says nothing about how much quota is left. So we show no
+    // percentage at all and dim the bar: an estimate rendered like a quota reads
+    // as "72% used" when the truth might be 12%. The reset time stays, because
+    // that part of the estimate is sound.
+    if display.show_window && u.block_active {
+        let thresholds = &display.thresholds;
         let pct = u.block_elapsed_frac * 100.0;
-        segs.push(format!(
-            "{} {} {} {}",
-            "5h".bright_black(),
-            usage_color(bar5(u.block_elapsed_frac), pct, 60.0, 80.0),
-            usage_color(format!("{pct:.0}%"), pct, 60.0, 80.0),
+        let mut window_parts = Vec::new();
+        if display.show_provider_labels && !has_usage_segment {
+            window_parts.push(format!("{}", label.bright_black()));
+        }
+        window_parts.push(format!("{}", "5h".bright_black()));
+
+        if u.block_is_quota {
+            window_parts.push(format!(
+                "{}",
+                usage_color(
+                    bar5(u.block_elapsed_frac),
+                    pct,
+                    thresholds.window_warn,
+                    thresholds.window_crit
+                )
+            ));
+            if display.show_percent {
+                window_parts.push(format!(
+                    "{}",
+                    usage_color(
+                        format!("{pct:.0}%"),
+                        pct,
+                        thresholds.window_warn,
+                        thresholds.window_crit
+                    )
+                ));
+            }
+        } else {
+            window_parts.push(format!("{}", bar5(u.block_elapsed_frac).bright_black()));
+        }
+
+        window_parts.push(format!(
+            "{}",
             format!("{} left", human_duration(u.block_remaining_min)).bright_black()
         ));
+        segs.push(window_parts.join(" "));
     }
 
     segs
-}
-
-/// Count visible columns, skipping ANSI escape sequences (`\x1b[ … letter`).
-fn visible_len(s: &str) -> usize {
-    let mut count = 0usize;
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            for c2 in chars.by_ref() {
-                if c2.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            count += 1;
-        }
-    }
-    count
 }
 
 /// Format minutes as "Xh Ym" / "Ym" for the time-until-reset display.
@@ -355,6 +416,20 @@ fn human_duration(minutes: f64) -> String {
         format!("{h}h{m:02}m")
     } else {
         format!("{m}m")
+    }
+}
+
+/// Byte counts for the swap segment: "0", "512M", "4.2G".
+fn human_bytes(n: u64) -> String {
+    let g = n as f64 / 1e9;
+    if g >= 1.0 {
+        format!("{g:.1}G")
+    } else if n >= 1_000_000 {
+        format!("{:.0}M", n as f64 / 1e6)
+    } else if n == 0 {
+        "0".to_string()
+    } else {
+        format!("{:.0}K", n as f64 / 1e3)
     }
 }
 

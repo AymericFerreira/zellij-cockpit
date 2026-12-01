@@ -38,7 +38,9 @@ fn opened() {
     if std::io::stdin().read_to_string(&mut input).is_err() {
         return;
     }
-    let Ok(hook) = serde_json::from_str::<Value>(&input) else { return };
+    let Ok(hook) = serde_json::from_str::<Value>(&input) else {
+        return;
+    };
     let command = hook["tool_input"]["command"].as_str().unwrap_or("");
     if !pr::is_pr_create(command) {
         return;
@@ -57,7 +59,9 @@ fn opened() {
     };
     let (Some(session), Some(pane)) = (
         std::env::var("ZELLIJ_SESSION_NAME").ok(),
-        std::env::var("ZELLIJ_PANE_ID").ok().and_then(|p| p.parse::<u32>().ok()),
+        std::env::var("ZELLIJ_PANE_ID")
+            .ok()
+            .and_then(|p| p.parse::<u32>().ok()),
     ) else {
         return;
     };
@@ -70,7 +74,12 @@ fn opened() {
                 log(&format!("{session}/{pane}: cannot read the pane title"));
                 return;
             };
-            PaneTag { session: session.clone(), pane, base: title, ..Default::default() }
+            PaneTag {
+                session: session.clone(),
+                pane,
+                base: title,
+                ..Default::default()
+            }
         }
     };
     if !tag.add(found.clone()) {
@@ -79,12 +88,17 @@ fn opened() {
     tag.applied = tag.name();
     if rename(&session, pane, &tag.applied) {
         let _ = pr::save(&path, &tag);
-        log(&format!("{session}/{pane}: tagged {} -> {:?}", found.url, tag.applied));
+        log(&format!(
+            "{session}/{pane}: tagged {} -> {:?}",
+            found.url, tag.applied
+        ));
     }
 }
 
 fn refresh() {
-    let Ok(entries) = fs::read_dir(pr::tags_dir()) else { return };
+    let Ok(entries) = fs::read_dir(pr::tags_dir()) else {
+        return;
+    };
     let now = now();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -104,7 +118,10 @@ fn refresh() {
             Some(list) => match title_in(&list, tag.pane) {
                 Some(title) if title == tag.applied => {}
                 _ => {
-                    log(&format!("{}/{}: pane gone or renamed, dropping the tag", tag.session, tag.pane));
+                    log(&format!(
+                        "{}/{}: pane gone or renamed, dropping the tag",
+                        tag.session, tag.pane
+                    ));
                     let _ = fs::remove_file(&path);
                     continue;
                 }
@@ -121,7 +138,13 @@ fn refresh() {
         let before = tag.prs.len();
         tag.prs.retain(|p| match pr_state(&p.url) {
             Some(state) if pr::is_finished(&state) => {
-                log(&format!("{}/{}: {} is {}", tag.session, tag.pane, p.url, state.trim()));
+                log(&format!(
+                    "{}/{}: {} is {}",
+                    tag.session,
+                    tag.pane,
+                    p.url,
+                    state.trim()
+                ));
                 false
             }
             _ => true, // open, or gh failed: keep the tag
@@ -129,7 +152,12 @@ fn refresh() {
         tag.checked_at = now;
 
         if tag.prs.is_empty() {
-            if zellij(&tag.session, &["undo-rename-pane", "--pane-id", &tag.pane.to_string()]).is_some() {
+            if zellij(
+                &tag.session,
+                &["undo-rename-pane", "--pane-id", &tag.pane.to_string()],
+            )
+            .is_some()
+            {
                 let _ = fs::remove_file(&path);
             }
         } else if tag.prs.len() != before {
@@ -145,7 +173,11 @@ fn refresh() {
 }
 
 fn rename(session: &str, pane: u32, name: &str) -> bool {
-    zellij(session, &["rename-pane", "--pane-id", &pane.to_string(), name]).is_some()
+    zellij(
+        session,
+        &["rename-pane", "--pane-id", &pane.to_string(), name],
+    )
+    .is_some()
 }
 
 fn pane_title(session: &str, pane: u32) -> Option<String> {
@@ -171,7 +203,10 @@ fn session_exists(session: &str) -> bool {
 }
 
 fn pr_state(url: &str) -> Option<String> {
-    run("gh", &["pr", "view", url, "--json", "state", "--jq", ".state"])
+    run(
+        "gh",
+        &["pr", "view", url, "--json", "state", "--jq", ".state"],
+    )
 }
 
 /// `zellij --session <s> action <args>`. Stdout on success.
@@ -199,13 +234,20 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn log(msg: &str) {
     let path = pr::cache_dir().join("pr.log");
     let _ = fs::create_dir_all(pr::cache_dir());
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{} {msg}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+        let _ = writeln!(
+            f,
+            "{} {msg}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
     }
 }

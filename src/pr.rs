@@ -118,10 +118,16 @@ pub fn parse_pr_url(url: &str) -> Option<Pr> {
     if parts.len() < 5 || parts[3] != "pull" || parts[..3].iter().any(|p| p.is_empty()) {
         return None;
     }
-    let digits: String = parts[4].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = parts[4]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
     let number: u64 = digits.parse().ok()?;
     Some(Pr {
-        url: format!("https://{}/{}/{}/pull/{}", parts[0], parts[1], parts[2], number),
+        url: format!(
+            "https://{}/{}/{}/pull/{}",
+            parts[0], parts[1], parts[2], number
+        ),
         number,
     })
 }
@@ -161,7 +167,13 @@ pub fn tags_dir() -> PathBuf {
 pub fn tag_path(dir: &Path, session: &str, pane: u32) -> PathBuf {
     let safe: String = session
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     dir.join(format!("{safe}__{pane}.json"))
 }
@@ -185,7 +197,10 @@ mod tests {
     use super::*;
 
     fn pr(n: u64) -> Pr {
-        Pr { url: format!("https://github.com/o/r/pull/{n}"), number: n }
+        Pr {
+            url: format!("https://github.com/o/r/pull/{n}"),
+            number: n,
+        }
     }
 
     #[test]
@@ -193,7 +208,9 @@ mod tests {
         assert!(is_pr_create("gh pr create --title x --assignee @me"));
         assert!(is_pr_create("cd repo && gh  pr \\\n  create --fill"));
         assert!(is_pr_create("url=$(gh pr create --fill)"));
-        assert!(is_pr_create("S=/tmp/x\ngit push -u origin fix\ngh pr create --body-file \"$S/body.md\""));
+        assert!(is_pr_create(
+            "S=/tmp/x\ngit push -u origin fix\ngh pr create --body-file \"$S/body.md\""
+        ));
         assert!(is_pr_create("GH_TOKEN=abc timeout 60 gh pr create --fill"));
         assert!(is_pr_create("git push && gh pr create --fill | tail -1"));
         assert!(!is_pr_create("gh pr view 12"));
@@ -204,9 +221,15 @@ mod tests {
     fn ignores_gh_pr_create_as_text() {
         assert!(!is_pr_create("echo \"run gh pr create later\""));
         assert!(!is_pr_create("grep -rn 'gh pr create' ~/.claude"));
-        assert!(!is_pr_create("git commit -m \"docs: explain gh pr create hook\""));
-        assert!(!is_pr_create("cat > README.md <<'EOF'\nIf the command ran `gh pr create`, it tags the pane.\nEOF"));
-        assert!(!is_pr_create("python3 - <<'EOF'\nprint('gh pr create')\nEOF"));
+        assert!(!is_pr_create(
+            "git commit -m \"docs: explain gh pr create hook\""
+        ));
+        assert!(!is_pr_create(
+            "cat > README.md <<'EOF'\nIf the command ran `gh pr create`, it tags the pane.\nEOF"
+        ));
+        assert!(!is_pr_create(
+            "python3 - <<'EOF'\nprint('gh pr create')\nEOF"
+        ));
     }
 
     #[test]
@@ -215,7 +238,10 @@ mod tests {
         let resp = r#"{"stdout":"Warning: 2 uncommitted changes\nhttps://github.com/AymericFerreira/Zenith/pull/438\n","stderr":"\nCreating pull request for fix into main in AymericFerreira/Zenith\n\n"}"#;
         assert_eq!(
             last_pr_url(resp),
-            Some(Pr { url: "https://github.com/AymericFerreira/Zenith/pull/438".into(), number: 438 })
+            Some(Pr {
+                url: "https://github.com/AymericFerreira/Zenith/pull/438".into(),
+                number: 438
+            })
         );
     }
 
@@ -227,21 +253,33 @@ mod tests {
 
     #[test]
     fn ignores_urls_that_are_not_prs() {
-        assert_eq!(last_pr_url("see https://github.com/o/r/issues/3 and https://github.com/o/r"), None);
+        assert_eq!(
+            last_pr_url("see https://github.com/o/r/issues/3 and https://github.com/o/r"),
+            None
+        );
         assert_eq!(last_pr_url("no url here"), None);
     }
 
     #[test]
     fn cleans_url_tail() {
-        assert_eq!(parse_pr_url("https://github.com/o/r/pull/7/files"), Some(pr(7)));
-        assert_eq!(parse_pr_url("https://github.com/o/r/pull/7#issuecomment-1"), Some(pr(7)));
+        assert_eq!(
+            parse_pr_url("https://github.com/o/r/pull/7/files"),
+            Some(pr(7))
+        );
+        assert_eq!(
+            parse_pr_url("https://github.com/o/r/pull/7#issuecomment-1"),
+            Some(pr(7))
+        );
         assert_eq!(parse_pr_url("https://github.com/o/r/pull/x"), None);
     }
 
     #[test]
     fn names_the_pane() {
         assert_eq!(pane_name("Fix camera", &[pr(438)]), "#438 · Fix camera");
-        assert_eq!(pane_name("Fix camera", &[pr(438), pr(441)]), "#438 #441 · Fix camera");
+        assert_eq!(
+            pane_name("Fix camera", &[pr(438), pr(441)]),
+            "#438 #441 · Fix camera"
+        );
         assert_eq!(pane_name("  ", &[pr(5)]), "#5");
     }
 
@@ -267,7 +305,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cockpit-pr-test-{}", std::process::id()));
         let path = tag_path(&dir, "my session/1", 64);
         assert!(path.ends_with("my_session_1__64.json"));
-        let mut tag = PaneTag { session: "my session/1".into(), pane: 64, base: "t".into(), ..Default::default() };
+        let mut tag = PaneTag {
+            session: "my session/1".into(),
+            pane: 64,
+            base: "t".into(),
+            ..Default::default()
+        };
         tag.add(pr(3));
         tag.applied = tag.name();
         save(&path, &tag).unwrap();
