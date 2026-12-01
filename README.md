@@ -23,6 +23,11 @@ tab-bar row, so it costs no extra vertical space.
   - **window** — a bar plus time until the rate-limit window resets. For Codex this uses its
     real `rate_limits` (actual % used + exact reset); for Claude it's the 5-hour rolling block.
 
+- **PR tags on pane names**: when a Claude session opens a pull request with `gh pr create`,
+  its pane is renamed to `#438 · <title>`.
+  The tag goes away once the PR is merged or closed.
+  Pane names show in the pane frames, so keep pane frames on (`Ctrl+p` then `z` toggles them).
+
 A provider is shown only when it's enabled *and* has data, so you get Claude-only, Codex-only,
 or both. When the terminal is narrow, the right-hand segments drop one at a time so the tabs
 always stay visible.
@@ -48,6 +53,20 @@ No long-running daemon and no lock files. Two pieces:
   The today/window aggregation is shared (`src/usage.rs`); each agent just parses its own logs.
 - **`zellij-cockpit.wasm`** (the plugin) renders the row, polls the helper, and listens for
   attention pipes sent by Claude Code hooks.
+- **`cockpit-pr`** (native binary) handles the PR tags. Claude Code hooks call it directly:
+  - `cockpit-pr opened` runs after each Bash call.
+    If the command ran `gh pr create`, it reads the PR URL from the output and renames the pane
+    with `zellij action rename-pane --pane-id`.
+    It also runs when the call fails, so "a pull request already exists: <url>" tags the pane too.
+  - `cockpit-pr refresh` runs in the background when a Claude session stops.
+    It checks every tagged PR with `gh pr view`, at most once a minute per pane.
+    When all PRs of a pane are merged or closed, it gives the pane its old name back.
+    So a merged PR keeps its tag until any Claude session in any pane finishes a turn.
+  - It keeps one small JSON file per tagged pane in `~/.cache/zellij-cockpit/prs/`,
+    and logs what it does to `~/.cache/zellij-cockpit/pr.log`.
+  - If you rename a tagged pane by hand, it drops the tag and leaves your name alone.
+  - It only sees PRs opened by a Bash call in the Claude session itself.
+    A PR opened by another tool, for example inside a Codex run, is not tagged.
 
 ## Build & install
 
@@ -59,8 +78,8 @@ and Zellij.
 just install
 ```
 
-This builds both binaries and copies them to `~/.config/zellij/plugins/`
-(`zellij-cockpit.wasm` and `cockpit-helper`). Then:
+This builds the binaries and copies them to `~/.config/zellij/plugins/`
+(`zellij-cockpit.wasm`, `cockpit-helper` and `cockpit-pr`). Then:
 
 1. **Add the top bar.** Put the `default_tab_template` block from
    [`assets/layout.kdl`](assets/layout.kdl) into your Zellij config or a layout file.
@@ -68,6 +87,8 @@ This builds both binaries and copies them to `~/.config/zellij/plugins/`
 2. **Enable attention hooks.** Merge [`assets/cockpit-hooks.json`](assets/cockpit-hooks.json)
    into `~/.claude/settings.json` (merge — don't overwrite any hooks you already have). The
    hooks fire `zellij pipe` on `UserPromptSubmit` / `Notification` / `Stop`.
+   They also call `cockpit-pr` on `PostToolUse` / `PostToolUseFailure` (Bash) and `Stop`
+   for the PR tags. The PR tags need the [`gh`](https://cli.github.com) CLI, logged in.
 
 On first run, Zellij prompts to grant the plugin **RunCommands** and
 **ReadApplicationState** permissions — accept them, or the helper can't run and the
@@ -103,6 +124,8 @@ them there when prices change.
 - **Attention icons never appear** — confirm the hooks are in `~/.claude/settings.json` and that
   `zellij` is on PATH inside Claude Code. Test manually:
   `zellij pipe --name "cockpit::attention::waiting::$ZELLIJ_PANE_ID"`.
+- **A PR did not tag its pane**: read `~/.cache/zellij-cockpit/pr.log`.
+  The PR tags need `zellij` 0.46+ (for `rename-pane --pane-id`) and `gh` on PATH inside Claude Code.
 - **Permission errors** — reload the plugin and accept the RunCommands and
   ReadApplicationState prompts.
 

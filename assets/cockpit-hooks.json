@@ -26,6 +26,32 @@
           {
             "type": "command",
             "command": "[ -n \"$ZELLIJ_PANE_ID\" ] && command -v zellij >/dev/null 2>&1 && ( zellij pipe --name \"cockpit::attention::done::$ZELLIJ_PANE_ID\" >/dev/null 2>&1 & ) ; true"
+          },
+          {
+            "type": "command",
+            "command": "[ -x \"$HOME/.config/zellij/plugins/cockpit-pr\" ] && ( \"$HOME/.config/zellij/plugins/cockpit-pr\" refresh </dev/null >/dev/null 2>&1 & ) ; true"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -n \"$ZELLIJ_PANE_ID\" ] && [ -x \"$HOME/.config/zellij/plugins/cockpit-pr\" ] && \"$HOME/.config/zellij/plugins/cockpit-pr\" opened; true"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -n \"$ZELLIJ_PANE_ID\" ] && [ -x \"$HOME/.config/zellij/plugins/cockpit-pr\" ] && \"$HOME/.config/zellij/plugins/cockpit-pr\" opened; true"
           }
         ]
       }

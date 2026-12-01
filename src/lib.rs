@@ -17,3 +17,6 @@ pub mod claude;
 
 #[cfg(feature = "native")]
 pub mod codex;
+
+#[cfg(feature = "native")]
+pub mod pr;

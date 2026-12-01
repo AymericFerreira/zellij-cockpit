@@ -3,6 +3,7 @@ name = "zellij-cockpit"
 version = "0.1.0"
 authors = ["Aymeric Ferreira"]
 edition = "2024"
+rust-version = "1.85"
 description = "An all-in-one Zellij top bar: system load, Claude usage, and per-tab attention icons."
 license = "MIT"
 
@@ -37,4 +38,9 @@ required-features = ["plugin"]
 [[bin]]
 name = "cockpit-helper"
 path = "src/bin/helper.rs"
+required-features = ["native"]
+
+[[bin]]
+name = "cockpit-pr"
+path = "src/bin/pr.rs"
 required-features = ["native"]
