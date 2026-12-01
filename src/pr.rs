@@ -1,0 +1,624 @@
+//! PR tags on pane names.
+//!
+//! When a Claude session opens a pull request, `cockpit-pr opened` renames its
+//! pane to `#438 · <title>`. `cockpit-pr refresh` asks `gh` for each tagged PR
+//! and gives the pane its old name back once every PR on it is merged or closed.
+//!
+//! This module holds the pure parts (parsing and naming) and the state file.
+//! The zellij and gh calls live in `src/bin/pr.rs`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
+pub struct Pr {
+    pub url: String,
+    pub number: u64,
+    /// State shown after the number, like `CI✓ 💬2`. Empty until the first check.
+    #[serde(default)]
+    pub badges: String,
+}
+
+/// One tagged pane. Saved as JSON in `tags_dir()`, see `tag_path`.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
+pub struct PaneTag {
+    pub session: String,
+    pub pane: u32,
+    /// The pane title before we tagged it.
+    pub base: String,
+    pub prs: Vec<Pr>,
+    /// The name we gave the pane. If the pane shows something else, someone
+    /// renamed it (or the pane id was reused), so we leave it alone.
+    pub applied: String,
+    /// Unix seconds of the last `gh` check.
+    #[serde(default)]
+    pub checked_at: u64,
+}
+
+impl Pr {
+    pub fn new(url: String, number: u64) -> Pr {
+        Pr {
+            url,
+            number,
+            ..Default::default()
+        }
+    }
+
+    /// `(owner, repo)` for `https://github.com/owner/repo/pull/1`.
+    pub fn repo(&self) -> Option<(&str, &str)> {
+        let mut parts = self.url.strip_prefix("https://")?.split('/').skip(1);
+        Some((parts.next()?, parts.next()?))
+    }
+
+    /// `github.com` for `https://github.com/o/r/pull/1`.
+    pub fn host(&self) -> &str {
+        self.url
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("")
+    }
+}
+
+impl PaneTag {
+    pub fn name(&self) -> String {
+        pane_name(&self.base, &self.prs)
+    }
+
+    /// Add a PR. Returns false if it was already there.
+    pub fn add(&mut self, pr: Pr) -> bool {
+        if self.prs.iter().any(|p| p.url == pr.url) {
+            return false;
+        }
+        self.prs.push(pr);
+        true
+    }
+}
+
+/// True if a shell command runs `gh pr create`.
+///
+/// The words must be at a command position: at the start of the command, or
+/// after `;`, `&&`, `|`, `(`, `$(`, `{` or a new line. Leading `VAR=value`
+/// assignments and wrappers such as `env` or `timeout 60` are skipped.
+/// So `echo "gh pr create"`, `grep 'gh pr create'` or a sentence in a commit
+/// message do not count.
+pub fn is_pr_create(command: &str) -> bool {
+    const WRAPPERS: &[&str] = &[
+        "env", "command", "exec", "nohup", "time", "timeout", "sudo", "if", "elif", "while",
+        "until", "then", "do", "else", "!",
+    ];
+    // A backslash before a new line continues the same command.
+    let joined = command.replace("\\\n", " ");
+    let split = joined.replace([';', '&', '|', '(', ')', '{', '}'], "\n");
+    split.lines().any(|segment| {
+        let words: Vec<&str> = segment
+            .split_whitespace()
+            .skip_while(|w| {
+                WRAPPERS.contains(w)
+                    || w.starts_with(|c: char| c.is_ascii_digit())
+                    || is_assignment(w)
+            })
+            .take(3)
+            .collect();
+        words == ["gh", "pr", "create"]
+    })
+}
+
+/// `NAME=value`, where NAME is a shell variable name.
+fn is_assignment(word: &str) -> bool {
+    match word.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// The last pull request URL in `text`, if any.
+/// `gh pr create` prints the new PR URL as its last line, so the last match is the one.
+pub fn last_pr_url(text: &str) -> Option<Pr> {
+    let mut found = None;
+    let mut from = 0;
+    while let Some(i) = text[from..].find("https://") {
+        let start = from + i;
+        let rest = &text[start..];
+        let end = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ')' | ']' | '>' | ',' | '`')
+            })
+            .unwrap_or(rest.len());
+        if let Some(pr) = parse_pr_url(&rest[..end]) {
+            found = Some(pr);
+        }
+        from = start + "https://".len();
+    }
+    found
+}
+
+/// Parse `https://<host>/<owner>/<repo>/pull/<number>`, with an optional tail
+/// such as `/files` or `#discussion`. Returns the clean URL.
+pub fn parse_pr_url(url: &str) -> Option<Pr> {
+    let path = url.strip_prefix("https://")?;
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() < 5 || parts[3] != "pull" || parts[..3].iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let digits: String = parts[4]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let number: u64 = digits.parse().ok()?;
+    Some(Pr::new(
+        format!(
+            "https://{}/{}/{}/pull/{}",
+            parts[0], parts[1], parts[2], number
+        ),
+        number,
+    ))
+}
+
+/// The pane's own text is cut to this many characters. The PR part matters
+/// more, and zellij cuts long names in the middle, which could eat into it.
+pub const BASE_MAX_CHARS: usize = 24;
+
+/// `#438 CI✓ 💬2 · Fix camera timeout`. Several PRs: `#438 CI✓ | #441 CI… · ...`.
+pub fn pane_name(base: &str, prs: &[Pr]) -> String {
+    let tags = prs
+        .iter()
+        .map(|p| {
+            if p.badges.is_empty() {
+                format!("#{}", p.number)
+            } else {
+                format!("#{} {}", p.number, p.badges)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let base = base.trim();
+    if base.is_empty() {
+        return tags;
+    }
+    let base: String = if base.chars().count() > BASE_MAX_CHARS {
+        let cut: String = base.chars().take(BASE_MAX_CHARS - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        base.to_owned()
+    };
+    format!("{tags} · {base}")
+}
+
+/// GraphQL query for one PR. Variables: `owner`, `name`, `number`.
+pub const STATUS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state isDraft mergeable reviewDecision
+      author { login }
+      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      latestReviews(last: 20) { nodes { state } }
+      reviewThreads(first: 100) { nodes { isResolved } }
+      comments(last: 100) { nodes { author { login __typename } } }
+    }
+  }
+}";
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PrStatus {
+    /// Merged or closed: the PR no longer waits for anything.
+    pub finished: bool,
+    pub badges: String,
+}
+
+/// Turn the `pullRequest` object of `STATUS_QUERY` into badges:
+///
+/// - CI: `CI…` running, `CI✓` passed, `CI✗` failed.
+/// - Review: `✓approved` or `✗changes`.
+/// - `💬N`: unresolved review threads, plus top-level comments by people other
+///   than the author. Bot comments are left out: bots post a summary on every PR.
+/// - `⚠conflict` and `draft`.
+pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
+    let state = pr["state"].as_str()?;
+    if matches!(state, "MERGED" | "CLOSED") {
+        return Some(PrStatus {
+            finished: true,
+            badges: String::new(),
+        });
+    }
+    let mut badges: Vec<String> = Vec::new();
+
+    match pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str() {
+        Some("SUCCESS") => badges.push("CI✓".into()),
+        Some("FAILURE" | "ERROR") => badges.push("CI✗".into()),
+        Some("PENDING" | "EXPECTED") => badges.push("CI…".into()),
+        _ => {}
+    }
+
+    let reviews: Vec<&str> = nodes(&pr["latestReviews"])
+        .filter_map(|r| r["state"].as_str())
+        .collect();
+    match pr["reviewDecision"].as_str() {
+        Some("CHANGES_REQUESTED") => badges.push("✗changes".into()),
+        Some("APPROVED") => badges.push("✓approved".into()),
+        // No required review: go by the latest reviews themselves.
+        _ if reviews.contains(&"CHANGES_REQUESTED") => badges.push("✗changes".into()),
+        _ if reviews.contains(&"APPROVED") => badges.push("✓approved".into()),
+        _ => {}
+    }
+
+    let author = pr["author"]["login"].as_str().unwrap_or("");
+    let open_threads = nodes(&pr["reviewThreads"])
+        .filter(|t| t["isResolved"].as_bool() == Some(false))
+        .count();
+    let comments = nodes(&pr["comments"])
+        .filter(|c| {
+            c["author"]["__typename"].as_str() != Some("Bot")
+                && c["author"]["login"].as_str() != Some(author)
+        })
+        .count();
+    if open_threads + comments > 0 {
+        badges.push(format!("💬{}", open_threads + comments));
+    }
+
+    if pr["mergeable"].as_str() == Some("CONFLICTING") {
+        badges.push("⚠conflict".into());
+    }
+    if pr["isDraft"].as_bool() == Some(true) {
+        badges.push("draft".into());
+    }
+    Some(PrStatus {
+        finished: false,
+        badges: badges.join(" "),
+    })
+}
+
+fn nodes(v: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    v["nodes"].as_array().into_iter().flatten()
+}
+
+/// `$XDG_CACHE_HOME/zellij-cockpit`, else `$HOME/.cache/zellij-cockpit`.
+/// None when neither is set: we never fall back to a shared folder like `/tmp`.
+pub fn cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })?;
+    Some(base.join("zellij-cockpit"))
+}
+
+/// The tag folder, created owner-only (0700): PR links can name private repos.
+pub fn tags_dir() -> Option<PathBuf> {
+    let dir = cache_dir()?.join("prs");
+    create_private_dir(&dir).ok()?;
+    Some(dir)
+}
+
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        builder.mode(0o700);
+        builder.create(dir)?;
+        // `mode` only applies to new folders. Fix one made by an older version.
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    builder.create(dir)
+}
+
+/// `<hex of the session name>__<pane>.json`. Hex keeps every session name
+/// distinct: `a b` and `a_b` get different files.
+pub fn tag_path(dir: &Path, session: &str, pane: u32) -> PathBuf {
+    let hex: String = session.bytes().map(|b| format!("{b:02x}")).collect();
+    dir.join(format!("{hex}__{pane}.json"))
+}
+
+pub fn load(path: &Path) -> Option<PaneTag> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// Write through a new temp file, then rename it over `path`, so a reader
+/// never sees half a file. The temp file is created owner-only and must not
+/// exist yet, so a planted file or symlink makes the save fail instead of
+/// writing through it.
+pub fn save(path: &Path, tag: &PaneTag) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = private_file(fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
+    let written = file
+        .write_all(serde_json::to_string_pretty(tag)?.as_bytes())
+        .and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Open options that create the file as 0600 on Unix.
+pub fn private_file(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+/// An exclusive lock over all tag files, held until it is dropped.
+/// Every read-modify-write of a tag file runs under it, so two hooks never
+/// overwrite each other. The kernel releases it if the process dies.
+pub struct Lock {
+    _file: fs::File,
+}
+
+impl Lock {
+    /// Wait for the tag lock in `dir`.
+    pub fn acquire(dir: &Path) -> std::io::Result<Lock> {
+        Self::open(&dir.join(".lock"), true)?.ok_or_else(|| std::io::Error::other("lock busy"))
+    }
+
+    /// Take the lock at `path` only if it is free right now.
+    pub fn try_acquire(path: &Path) -> std::io::Result<Option<Lock>> {
+        Self::open(path, false)
+    }
+
+    fn open(path: &Path, wait: bool) -> std::io::Result<Option<Lock>> {
+        let file = private_file(
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true),
+        )
+        .open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let op = if wait {
+                libc::LOCK_EX
+            } else {
+                libc::LOCK_EX | libc::LOCK_NB
+            };
+            // SAFETY: flock only reads the descriptor, which `file` keeps open.
+            if unsafe { libc::flock(file.as_raw_fd(), op) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if !wait && err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = wait;
+        Ok(Some(Lock { _file: file }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pr(n: u64) -> Pr {
+        Pr::new(format!("https://github.com/o/r/pull/{n}"), n)
+    }
+
+    #[test]
+    fn detects_gh_pr_create() {
+        assert!(is_pr_create("gh pr create --title x --assignee @me"));
+        assert!(is_pr_create("cd repo && gh  pr \\\n  create --fill"));
+        assert!(is_pr_create("url=$(gh pr create --fill)"));
+        assert!(is_pr_create(
+            "S=/tmp/x\ngit push -u origin fix\ngh pr create --body-file \"$S/body.md\""
+        ));
+        assert!(is_pr_create("GH_TOKEN=abc timeout 60 gh pr create --fill"));
+        assert!(is_pr_create("git push && gh pr create --fill | tail -1"));
+        assert!(is_pr_create("if gh pr create --fill; then echo ok; fi"));
+        assert!(!is_pr_create("gh pr view 12"));
+        assert!(!is_pr_create("gh pr list"));
+    }
+
+    #[test]
+    fn ignores_gh_pr_create_as_text() {
+        assert!(!is_pr_create("echo \"run gh pr create later\""));
+        assert!(!is_pr_create("grep -rn 'gh pr create' ~/.claude"));
+        assert!(!is_pr_create(
+            "git commit -m \"docs: explain gh pr create hook\""
+        ));
+        assert!(!is_pr_create(
+            "cat > README.md <<'EOF'\nIf the command ran `gh pr create`, it tags the pane.\nEOF"
+        ));
+        assert!(!is_pr_create(
+            "python3 - <<'EOF'\nprint('gh pr create')\nEOF"
+        ));
+    }
+
+    #[test]
+    fn finds_last_pr_url_in_hook_json() {
+        // tool_response as Claude Code sends it: JSON with escaped newlines.
+        let resp = r#"{"stdout":"Warning: 2 uncommitted changes\nhttps://github.com/AymericFerreira/Zenith/pull/438\n","stderr":"\nCreating pull request for fix into main in AymericFerreira/Zenith\n\n"}"#;
+        assert_eq!(
+            last_pr_url(resp),
+            Some(Pr::new(
+                "https://github.com/AymericFerreira/Zenith/pull/438".into(),
+                438
+            ))
+        );
+    }
+
+    #[test]
+    fn existing_pr_message_still_tags() {
+        let resp = "a pull request for branch \"fix\" into branch \"main\" already exists:\nhttps://github.com/o/r/pull/12";
+        assert_eq!(last_pr_url(resp), Some(pr(12)));
+    }
+
+    #[test]
+    fn ignores_urls_that_are_not_prs() {
+        assert_eq!(
+            last_pr_url("see https://github.com/o/r/issues/3 and https://github.com/o/r"),
+            None
+        );
+        assert_eq!(last_pr_url("no url here"), None);
+    }
+
+    #[test]
+    fn cleans_url_tail() {
+        assert_eq!(
+            parse_pr_url("https://github.com/o/r/pull/7/files"),
+            Some(pr(7))
+        );
+        assert_eq!(
+            parse_pr_url("https://github.com/o/r/pull/7#issuecomment-1"),
+            Some(pr(7))
+        );
+        assert_eq!(parse_pr_url("https://github.com/o/r/pull/x"), None);
+    }
+
+    #[test]
+    fn pr_host() {
+        assert_eq!(pr(1).host(), "github.com");
+    }
+
+    #[test]
+    fn names_the_pane() {
+        assert_eq!(pane_name("Fix camera", &[pr(438)]), "#438 · Fix camera");
+        let mut a = pr(438);
+        a.badges = "CI✓ 💬2".into();
+        let mut b = pr(441);
+        b.badges = "CI…".into();
+        assert_eq!(
+            pane_name("Fix camera", &[a, b]),
+            "#438 CI✓ 💬2 | #441 CI… · Fix camera"
+        );
+        assert_eq!(pane_name("  ", &[pr(5)]), "#5");
+    }
+
+    #[test]
+    fn cuts_a_long_pane_text() {
+        let name = pane_name("Zellij session rename on PR number", &[pr(2)]);
+        assert_eq!(name, "#2 · Zellij session rename o…");
+        assert_eq!(
+            name.split(" · ").nth(1).unwrap().chars().count(),
+            BASE_MAX_CHARS
+        );
+    }
+
+    fn status(json: &str) -> PrStatus {
+        summarize(&serde_json::from_str(json).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn summarizes_an_open_pr() {
+        let s = status(
+            r#"{"state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","reviewDecision":null,
+                "author":{"login":"me"},
+                "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]},
+                "latestReviews":{"nodes":[{"state":"COMMENTED"}]},
+                "reviewThreads":{"nodes":[{"isResolved":true},{"isResolved":false}]},
+                "comments":{"nodes":[
+                    {"author":{"login":"sourcery-ai","__typename":"Bot"}},
+                    {"author":{"login":"me","__typename":"User"}},
+                    {"author":{"login":"alice","__typename":"User"}}]}}"#,
+        );
+        assert_eq!(
+            s,
+            PrStatus {
+                finished: false,
+                badges: "CI✓ 💬2".into()
+            }
+        );
+    }
+
+    #[test]
+    fn summarizes_ci_review_conflict_and_draft() {
+        let s = status(
+            r#"{"state":"OPEN","isDraft":true,"mergeable":"CONFLICTING","reviewDecision":"CHANGES_REQUESTED",
+                "author":{"login":"me"},
+                "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}"#,
+        );
+        assert_eq!(s.badges, "CI✗ ✗changes ⚠conflict draft");
+        let s = status(
+            r#"{"state":"OPEN","reviewDecision":null,
+                "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"PENDING"}}}]},
+                "latestReviews":{"nodes":[{"state":"APPROVED"}]}}"#,
+        );
+        assert_eq!(s.badges, "CI… ✓approved");
+        // No checks at all, nothing else to say.
+        let s = status(
+            r#"{"state":"OPEN","commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}"#,
+        );
+        assert_eq!(s.badges, "");
+    }
+
+    #[test]
+    fn merged_and_closed_are_finished() {
+        assert!(status(r#"{"state":"MERGED"}"#).finished);
+        assert!(status(r#"{"state":"CLOSED"}"#).finished);
+        assert!(!status(r#"{"state":"OPEN"}"#).finished);
+        assert_eq!(summarize(&serde_json::json!(null)), None);
+    }
+
+    #[test]
+    fn pr_repo() {
+        assert_eq!(pr(1).repo(), Some(("o", "r")));
+    }
+
+    #[test]
+    fn add_skips_duplicates() {
+        let mut tag = PaneTag::default();
+        assert!(tag.add(pr(1)));
+        assert!(!tag.add(pr(1)));
+        assert!(tag.add(pr(2)));
+        assert_eq!(tag.prs.len(), 2);
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let dir = std::env::temp_dir().join(format!("cockpit-pr-test-{}", std::process::id()));
+        let path = tag_path(&dir, "a b", 64);
+        assert!(path.ends_with("612062__64.json"));
+        assert_ne!(path, tag_path(&dir, "a_b", 64));
+        create_private_dir(&dir).unwrap();
+        let mut tag = PaneTag {
+            session: "a b".into(),
+            pane: 64,
+            base: "t".into(),
+            ..Default::default()
+        };
+        tag.add(pr(3));
+        tag.applied = tag.name();
+        save(&path, &tag).unwrap();
+        assert_eq!(load(&path), Some(tag));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&path), 0o600);
+        }
+        // Two locks in a row work: the first is released when dropped.
+        drop(Lock::acquire(&dir).unwrap());
+        drop(Lock::acquire(&dir).unwrap());
+        // A held lock cannot be taken again without waiting.
+        let watch = dir.join(".watch");
+        let held = Lock::try_acquire(&watch).unwrap();
+        assert!(held.is_some());
+        assert!(Lock::try_acquire(&watch).unwrap().is_none());
+        drop(held);
+        assert!(Lock::try_acquire(&watch).unwrap().is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+}

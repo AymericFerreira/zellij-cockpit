@@ -7,7 +7,7 @@ build-all:
 
 [group("build")]
 build-helper:
-    cargo build --release --bin cockpit-helper --features native
+    cargo build --release --bin cockpit-helper --bin cockpit-pr --features native
 
 [group("build")]
 build-plugin:
@@ -33,9 +33,10 @@ install: build-all
     mkdir -p "{{plugins_dir}}"
     cp target/wasm32-wasip1/release/zellij-cockpit.wasm "{{plugins_dir}}/"
     cp target/release/cockpit-helper "{{plugins_dir}}/"
+    cp target/release/cockpit-pr "{{plugins_dir}}/"
     cp assets/cockpit-shell.sh "{{plugins_dir}}/"
     @echo ""
-    @echo "Installed plugin + helper to {{plugins_dir}}"
+    @echo "Installed plugin, helper and cockpit-pr to {{plugins_dir}}"
     @echo "Next:"
     @echo "  1. Add the default_tab_template from assets/layout.kdl to your zellij config/layout."
     @echo "  2. Merge assets/cockpit-hooks.json into ~/.claude/settings.json (keep your existing hooks)."
@@ -43,7 +44,7 @@ install: build-all
 
 [group("install")]
 uninstall:
-    rm -f "{{plugins_dir}}/zellij-cockpit.wasm" "{{plugins_dir}}/cockpit-helper" "{{plugins_dir}}/cockpit-shell.sh"
+    rm -f "{{plugins_dir}}/zellij-cockpit.wasm" "{{plugins_dir}}/cockpit-helper" "{{plugins_dir}}/cockpit-shell.sh" "{{plugins_dir}}/cockpit-pr"
 
 # Rebuild + install, then hot-reload the bar in the running zellij session (no restart).
 #
