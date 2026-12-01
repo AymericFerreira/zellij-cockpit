@@ -37,8 +37,16 @@ tab-bar row, so it costs no extra vertical space.
   ASCII-safe icons, segment toggles, and color thresholds.
 
 - **PR tags on pane names**: when a Claude session opens a pull request with `gh pr create`,
-  its pane is renamed to `#438 · <title>`.
-  The tag goes away once the PR is merged or closed.
+  its pane is renamed to show the PR and its state, for example `#438 CI✓ 💬2 · Fix camera…`:
+  - `CI…` checks running, `CI✓` all passed, `CI✗` one failed
+  - `✓approved` or `✗changes` once a review decides
+  - `💬2` unresolved review threads, plus comments from people other than the author
+    (bot comments are not counted: bots post a summary on every PR)
+  - `⚠conflict` for a merge conflict, `draft` for a draft PR
+  - several PRs: `#438 CI✓ | #441 CI… · ...`
+
+  The PR part comes first. The pane's own text is cut to 24 characters, because zellij cuts
+  long names in the middle. The tag goes away once the PR is merged or closed.
   Pane names show in the pane frames, so keep pane frames on (`Ctrl+p` then `z` toggles them).
 
 A provider is shown only when it's enabled *and* has data, so you get Claude-only, Codex-only,
@@ -73,9 +81,12 @@ No long-running daemon and no lock files. Two pieces:
     with `zellij action rename-pane --pane-id`.
     It also runs when the call fails, so "a pull request already exists: <url>" tags the pane too.
   - `cockpit-pr refresh` runs in the background when a Claude session stops.
-    It checks every tagged PR with `gh pr view`, at most once a minute per pane.
+    It asks GitHub about every tagged PR with one GraphQL call each (`gh api graphql`),
+    at most once a minute per pane, and updates the state in the name.
     When all PRs of a pane are merged or closed, it gives the pane its old name back.
-    So a merged PR keeps its tag until any Claude session in any pane finishes a turn.
+  - `cockpit-pr watch` runs `refresh` every 20 seconds while any pane is tagged, so CI
+    results show up even when no Claude session is busy. `opened` and `refresh` start it.
+    Only one runs at a time, and it stops by itself once no tag is left.
   - It keeps one small JSON file per tagged pane in `~/.cache/zellij-cockpit/prs/`,
     and logs what it does to `~/.cache/zellij-cockpit/pr.log`.
     PR links can name private repos, so these folders are owner-only (`0700`) and the files `0600`.

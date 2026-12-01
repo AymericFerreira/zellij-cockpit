@@ -12,10 +12,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
 pub struct Pr {
     pub url: String,
     pub number: u64,
+    /// State shown after the number, like `CI✓ 💬2`. Empty until the first check.
+    #[serde(default)]
+    pub badges: String,
 }
 
 /// One tagged pane. Saved as JSON in `tags_dir()`, see `tag_path`.
@@ -35,6 +38,20 @@ pub struct PaneTag {
 }
 
 impl Pr {
+    pub fn new(url: String, number: u64) -> Pr {
+        Pr {
+            url,
+            number,
+            ..Default::default()
+        }
+    }
+
+    /// `(owner, repo)` for `https://github.com/owner/repo/pull/1`.
+    pub fn repo(&self) -> Option<(&str, &str)> {
+        let mut parts = self.url.strip_prefix("https://")?.split('/').skip(1);
+        Some((parts.next()?, parts.next()?))
+    }
+
     /// `github.com` for `https://github.com/o/r/pull/1`.
     pub fn host(&self) -> &str {
         self.url
@@ -134,33 +151,130 @@ pub fn parse_pr_url(url: &str) -> Option<Pr> {
         .take_while(|c| c.is_ascii_digit())
         .collect();
     let number: u64 = digits.parse().ok()?;
-    Some(Pr {
-        url: format!(
+    Some(Pr::new(
+        format!(
             "https://{}/{}/{}/pull/{}",
             parts[0], parts[1], parts[2], number
         ),
         number,
-    })
+    ))
 }
 
-/// `#438 · Fix camera timeout`, or `#438 #441 · ...` for several PRs.
+/// The pane's own text is cut to this many characters. The PR part matters
+/// more, and zellij cuts long names in the middle, which could eat into it.
+pub const BASE_MAX_CHARS: usize = 24;
+
+/// `#438 CI✓ 💬2 · Fix camera timeout`. Several PRs: `#438 CI✓ | #441 CI… · ...`.
 pub fn pane_name(base: &str, prs: &[Pr]) -> String {
     let tags = prs
         .iter()
-        .map(|p| format!("#{}", p.number))
+        .map(|p| {
+            if p.badges.is_empty() {
+                format!("#{}", p.number)
+            } else {
+                format!("#{} {}", p.number, p.badges)
+            }
+        })
         .collect::<Vec<_>>()
-        .join(" ");
+        .join(" | ");
     let base = base.trim();
     if base.is_empty() {
-        tags
-    } else {
-        format!("{tags} · {base}")
+        return tags;
     }
+    let base: String = if base.chars().count() > BASE_MAX_CHARS {
+        let cut: String = base.chars().take(BASE_MAX_CHARS - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        base.to_owned()
+    };
+    format!("{tags} · {base}")
 }
 
-/// True if `gh pr view --json state` says the PR no longer waits for review.
-pub fn is_finished(state: &str) -> bool {
-    matches!(state.trim(), "MERGED" | "CLOSED")
+/// GraphQL query for one PR. Variables: `owner`, `name`, `number`.
+pub const STATUS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state isDraft mergeable reviewDecision
+      author { login }
+      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      latestReviews(last: 20) { nodes { state } }
+      reviewThreads(first: 100) { nodes { isResolved } }
+      comments(last: 100) { nodes { author { login __typename } } }
+    }
+  }
+}";
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PrStatus {
+    /// Merged or closed: the PR no longer waits for anything.
+    pub finished: bool,
+    pub badges: String,
+}
+
+/// Turn the `pullRequest` object of `STATUS_QUERY` into badges:
+///
+/// - CI: `CI…` running, `CI✓` passed, `CI✗` failed.
+/// - Review: `✓approved` or `✗changes`.
+/// - `💬N`: unresolved review threads, plus top-level comments by people other
+///   than the author. Bot comments are left out: bots post a summary on every PR.
+/// - `⚠conflict` and `draft`.
+pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
+    let state = pr["state"].as_str()?;
+    if matches!(state, "MERGED" | "CLOSED") {
+        return Some(PrStatus {
+            finished: true,
+            badges: String::new(),
+        });
+    }
+    let mut badges: Vec<String> = Vec::new();
+
+    match pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str() {
+        Some("SUCCESS") => badges.push("CI✓".into()),
+        Some("FAILURE" | "ERROR") => badges.push("CI✗".into()),
+        Some("PENDING" | "EXPECTED") => badges.push("CI…".into()),
+        _ => {}
+    }
+
+    let reviews: Vec<&str> = nodes(&pr["latestReviews"])
+        .filter_map(|r| r["state"].as_str())
+        .collect();
+    match pr["reviewDecision"].as_str() {
+        Some("CHANGES_REQUESTED") => badges.push("✗changes".into()),
+        Some("APPROVED") => badges.push("✓approved".into()),
+        // No required review: go by the latest reviews themselves.
+        _ if reviews.contains(&"CHANGES_REQUESTED") => badges.push("✗changes".into()),
+        _ if reviews.contains(&"APPROVED") => badges.push("✓approved".into()),
+        _ => {}
+    }
+
+    let author = pr["author"]["login"].as_str().unwrap_or("");
+    let open_threads = nodes(&pr["reviewThreads"])
+        .filter(|t| t["isResolved"].as_bool() == Some(false))
+        .count();
+    let comments = nodes(&pr["comments"])
+        .filter(|c| {
+            c["author"]["__typename"].as_str() != Some("Bot")
+                && c["author"]["login"].as_str() != Some(author)
+        })
+        .count();
+    if open_threads + comments > 0 {
+        badges.push(format!("💬{}", open_threads + comments));
+    }
+
+    if pr["mergeable"].as_str() == Some("CONFLICTING") {
+        badges.push("⚠conflict".into());
+    }
+    if pr["isDraft"].as_bool() == Some(true) {
+        badges.push("draft".into());
+    }
+    Some(PrStatus {
+        finished: false,
+        badges: badges.join(" "),
+    })
+}
+
+fn nodes(v: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    v["nodes"].as_array().into_iter().flatten()
 }
 
 /// `$XDG_CACHE_HOME/zellij-cockpit`, else `$HOME/.cache/zellij-cockpit`.
@@ -253,23 +367,44 @@ pub struct Lock {
 }
 
 impl Lock {
+    /// Wait for the tag lock in `dir`.
     pub fn acquire(dir: &Path) -> std::io::Result<Lock> {
+        Self::open(&dir.join(".lock"), true)?.ok_or_else(|| std::io::Error::other("lock busy"))
+    }
+
+    /// Take the lock at `path` only if it is free right now.
+    pub fn try_acquire(path: &Path) -> std::io::Result<Option<Lock>> {
+        Self::open(path, false)
+    }
+
+    fn open(path: &Path, wait: bool) -> std::io::Result<Option<Lock>> {
         let file = private_file(
             fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .write(true),
         )
-        .open(dir.join(".lock"))?;
+        .open(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
+            let op = if wait {
+                libc::LOCK_EX
+            } else {
+                libc::LOCK_EX | libc::LOCK_NB
+            };
             // SAFETY: flock only reads the descriptor, which `file` keeps open.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(std::io::Error::last_os_error());
+            if unsafe { libc::flock(file.as_raw_fd(), op) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if !wait && err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Ok(None);
+                }
+                return Err(err);
             }
         }
-        Ok(Lock { _file: file })
+        #[cfg(not(unix))]
+        let _ = wait;
+        Ok(Some(Lock { _file: file }))
     }
 }
 
@@ -278,10 +413,7 @@ mod tests {
     use super::*;
 
     fn pr(n: u64) -> Pr {
-        Pr {
-            url: format!("https://github.com/o/r/pull/{n}"),
-            number: n,
-        }
+        Pr::new(format!("https://github.com/o/r/pull/{n}"), n)
     }
 
     #[test]
@@ -320,10 +452,10 @@ mod tests {
         let resp = r#"{"stdout":"Warning: 2 uncommitted changes\nhttps://github.com/AymericFerreira/Zenith/pull/438\n","stderr":"\nCreating pull request for fix into main in AymericFerreira/Zenith\n\n"}"#;
         assert_eq!(
             last_pr_url(resp),
-            Some(Pr {
-                url: "https://github.com/AymericFerreira/Zenith/pull/438".into(),
-                number: 438
-            })
+            Some(Pr::new(
+                "https://github.com/AymericFerreira/Zenith/pull/438".into(),
+                438
+            ))
         );
     }
 
@@ -363,11 +495,85 @@ mod tests {
     #[test]
     fn names_the_pane() {
         assert_eq!(pane_name("Fix camera", &[pr(438)]), "#438 · Fix camera");
+        let mut a = pr(438);
+        a.badges = "CI✓ 💬2".into();
+        let mut b = pr(441);
+        b.badges = "CI…".into();
         assert_eq!(
-            pane_name("Fix camera", &[pr(438), pr(441)]),
-            "#438 #441 · Fix camera"
+            pane_name("Fix camera", &[a, b]),
+            "#438 CI✓ 💬2 | #441 CI… · Fix camera"
         );
         assert_eq!(pane_name("  ", &[pr(5)]), "#5");
+    }
+
+    #[test]
+    fn cuts_a_long_pane_text() {
+        let name = pane_name("Zellij session rename on PR number", &[pr(2)]);
+        assert_eq!(name, "#2 · Zellij session rename o…");
+        assert_eq!(
+            name.split(" · ").nth(1).unwrap().chars().count(),
+            BASE_MAX_CHARS
+        );
+    }
+
+    fn status(json: &str) -> PrStatus {
+        summarize(&serde_json::from_str(json).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn summarizes_an_open_pr() {
+        let s = status(
+            r#"{"state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","reviewDecision":null,
+                "author":{"login":"me"},
+                "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]},
+                "latestReviews":{"nodes":[{"state":"COMMENTED"}]},
+                "reviewThreads":{"nodes":[{"isResolved":true},{"isResolved":false}]},
+                "comments":{"nodes":[
+                    {"author":{"login":"sourcery-ai","__typename":"Bot"}},
+                    {"author":{"login":"me","__typename":"User"}},
+                    {"author":{"login":"alice","__typename":"User"}}]}}"#,
+        );
+        assert_eq!(
+            s,
+            PrStatus {
+                finished: false,
+                badges: "CI✓ 💬2".into()
+            }
+        );
+    }
+
+    #[test]
+    fn summarizes_ci_review_conflict_and_draft() {
+        let s = status(
+            r#"{"state":"OPEN","isDraft":true,"mergeable":"CONFLICTING","reviewDecision":"CHANGES_REQUESTED",
+                "author":{"login":"me"},
+                "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}"#,
+        );
+        assert_eq!(s.badges, "CI✗ ✗changes ⚠conflict draft");
+        let s = status(
+            r#"{"state":"OPEN","reviewDecision":null,
+                "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"PENDING"}}}]},
+                "latestReviews":{"nodes":[{"state":"APPROVED"}]}}"#,
+        );
+        assert_eq!(s.badges, "CI… ✓approved");
+        // No checks at all, nothing else to say.
+        let s = status(
+            r#"{"state":"OPEN","commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}"#,
+        );
+        assert_eq!(s.badges, "");
+    }
+
+    #[test]
+    fn merged_and_closed_are_finished() {
+        assert!(status(r#"{"state":"MERGED"}"#).finished);
+        assert!(status(r#"{"state":"CLOSED"}"#).finished);
+        assert!(!status(r#"{"state":"OPEN"}"#).finished);
+        assert_eq!(summarize(&serde_json::json!(null)), None);
+    }
+
+    #[test]
+    fn pr_repo() {
+        assert_eq!(pr(1).repo(), Some(("o", "r")));
     }
 
     #[test]
@@ -377,14 +583,6 @@ mod tests {
         assert!(!tag.add(pr(1)));
         assert!(tag.add(pr(2)));
         assert_eq!(tag.prs.len(), 2);
-    }
-
-    #[test]
-    fn finished_states() {
-        assert!(is_finished("MERGED\n"));
-        assert!(is_finished("CLOSED"));
-        assert!(!is_finished("OPEN"));
-        assert!(!is_finished(""));
     }
 
     #[test]
@@ -414,6 +612,13 @@ mod tests {
         // Two locks in a row work: the first is released when dropped.
         drop(Lock::acquire(&dir).unwrap());
         drop(Lock::acquire(&dir).unwrap());
+        // A held lock cannot be taken again without waiting.
+        let watch = dir.join(".watch");
+        let held = Lock::try_acquire(&watch).unwrap();
+        assert!(held.is_some());
+        assert!(Lock::try_acquire(&watch).unwrap().is_none());
+        drop(held);
+        assert!(Lock::try_acquire(&watch).unwrap().is_some());
         let _ = fs::remove_dir_all(dir);
     }
 }

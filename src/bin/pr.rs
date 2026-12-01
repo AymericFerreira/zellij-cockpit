@@ -5,8 +5,12 @@
 //! - `cockpit-pr opened`: PostToolUse and PostToolUseFailure on Bash.
 //!   Reads the hook JSON on stdin. If the command ran `gh pr create`, it finds
 //!   the PR URL in the output and renames the pane to `#438 · <title>`.
-//! - `cockpit-pr refresh`: Stop. Checks every tagged pane with `gh pr view`.
-//!   When all PRs of a pane are merged or closed, the pane gets its old name back.
+//! - `cockpit-pr refresh`: Stop. Checks every tagged PR on GitHub and shows its
+//!   state in the name: `#438 CI✓ 💬2 · <title>`. When all PRs of a pane are
+//!   merged or closed, the pane gets its old name back.
+//! - `cockpit-pr watch`: runs `refresh` in a loop while any pane is tagged, so
+//!   CI results show up even when no Claude session is busy. `opened` and
+//!   `refresh` start it; only one runs at a time, and it stops when no tag is left.
 //!
 //! Every read-modify-write of a tag file runs under `pr::Lock`. The slow `gh`
 //! calls run outside the lock, so a refresh never makes `opened` wait on GitHub.
@@ -28,29 +32,40 @@ use zellij_cockpit::pr::{self, PaneTag};
 const CHECK_EVERY_SECS: u64 = 60;
 const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the watcher sleeps between two refreshes.
+const WATCH_EVERY: Duration = Duration::from_secs(20);
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
-        Some("opened") => opened(),
-        Some("refresh") => refresh(),
+        Some("opened") => {
+            if opened() {
+                ensure_watcher();
+            }
+        }
+        Some("refresh") => {
+            refresh();
+            ensure_watcher();
+        }
+        Some("watch") => watch(),
         _ => {
-            eprintln!("usage: cockpit-pr opened|refresh");
+            eprintln!("usage: cockpit-pr opened|refresh|watch");
             std::process::exit(2);
         }
     }
 }
 
-fn opened() {
+/// Returns true if it tagged a pane.
+fn opened() -> bool {
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
-        return;
+        return false;
     }
     let Ok(hook) = serde_json::from_str::<Value>(&input) else {
-        return;
+        return false;
     };
     let command = hook["tool_input"]["command"].as_str().unwrap_or("");
     if !pr::is_pr_create(command) {
-        return;
+        return false;
     }
     let (Some(session), Some(pane)) = (
         std::env::var("ZELLIJ_SESSION_NAME").ok(),
@@ -58,7 +73,7 @@ fn opened() {
             .ok()
             .and_then(|p| p.parse::<u32>().ok()),
     ) else {
-        return;
+        return false;
     };
     // PostToolUse puts the output in `tool_response`. PostToolUseFailure puts it
     // in `error`, for example "a pull request for branch ... already exists: <url>".
@@ -68,7 +83,7 @@ fn opened() {
         log(&format!(
             "{session}/{pane}: gh pr create ran, but no PR URL in its output"
         ));
-        return;
+        return false;
     };
     // Only keep links to a host gh is logged in to. Anything else could make
     // later refreshes call an unknown server.
@@ -84,17 +99,19 @@ fn opened() {
             found.host(),
             found.url
         ));
-        return;
+        return false;
     }
 
-    let Some(dir) = pr::tags_dir() else { return };
+    let Some(dir) = pr::tags_dir() else {
+        return false;
+    };
     let Ok(_lock) = pr::Lock::acquire(&dir) else {
         log("cannot take the tag lock");
-        return;
+        return false;
     };
     let Some(title) = pane_title(&session, pane) else {
         log(&format!("{session}/{pane}: cannot read the pane title"));
-        return;
+        return false;
     };
     let path = pr::tag_path(&dir, &session, pane);
     let mut tag = match pr::load(&path) {
@@ -109,18 +126,21 @@ fn opened() {
         },
     };
     if !tag.add(found.clone()) {
-        return;
+        return false;
     }
     let name = tag.name();
     if !rename(&session, pane, &name) {
-        return;
+        return false;
     }
     tag.applied = name;
     match pr::save(&path, &tag) {
-        Ok(()) => log(&format!(
-            "{session}/{pane}: tagged {} -> {:?}",
-            found.url, tag.applied
-        )),
+        Ok(()) => {
+            log(&format!(
+                "{session}/{pane}: tagged {} -> {:?}",
+                found.url, tag.applied
+            ));
+            true
+        }
         Err(e) => {
             // Without its state, nothing would ever remove the tag. Undo it now.
             log(&format!(
@@ -130,6 +150,7 @@ fn opened() {
                 &session,
                 &["undo-rename-pane", "--pane-id", &pane.to_string()],
             );
+            false
         }
     }
 }
@@ -166,20 +187,13 @@ fn refresh() {
     }
 
     // 2. No lock: ask GitHub. These calls are the slow part.
-    let urls: HashSet<&str> = due
+    let mut seen = HashSet::new();
+    let statuses: HashMap<String, pr::PrStatus> = due
         .iter()
-        .flat_map(|(_, t)| t.prs.iter().map(|p| p.url.as_str()))
-        .collect();
-    let finished: HashSet<String> = urls
-        .into_iter()
-        .filter(|url| match pr_state(url) {
-            Some(state) if pr::is_finished(&state) => {
-                log(&format!("{url} is {}", state.trim()));
-                true
-            }
-            _ => false, // open, or gh failed: keep the tag
-        })
-        .map(str::to_owned)
+        .flat_map(|(_, t)| t.prs.iter())
+        .filter(|p| seen.insert(p.url.clone()))
+        // gh failed: no entry, so the PR keeps its tag and its old badges.
+        .filter_map(|p| Some((p.url.clone(), pr_status(p)?)))
         .collect();
 
     // 3. Under the lock again: reload each tag, since `opened` may have added a
@@ -211,7 +225,18 @@ fn refresh() {
             let _ = fs::remove_file(&path);
             continue;
         }
-        tag.prs.retain(|p| !finished.contains(&p.url));
+        for p in &mut tag.prs {
+            if let Some(status) = statuses.get(&p.url) {
+                if status.finished {
+                    log(&format!("{} is merged or closed", p.url));
+                } else if status.badges != p.badges {
+                    log(&format!("{}: {:?} -> {:?}", p.url, p.badges, status.badges));
+                    p.badges = status.badges.clone();
+                }
+            }
+        }
+        tag.prs
+            .retain(|p| !statuses.get(&p.url).is_some_and(|s| s.finished));
         update_pane(&path, tag);
     }
 }
@@ -288,12 +313,84 @@ fn session_exists(session: &str) -> bool {
     .unwrap_or(true) // when unsure, keep the tag
 }
 
-fn pr_state(url: &str) -> Option<String> {
-    run(
+/// One GraphQL call: state, CI, reviews, threads and comments of a PR.
+fn pr_status(p: &pr::Pr) -> Option<pr::PrStatus> {
+    let (owner, name) = p.repo()?;
+    let out = run(
         "gh",
-        &["pr", "view", url, "--json", "state", "--jq", ".state"],
+        &[
+            "api",
+            "graphql",
+            "--hostname",
+            p.host(),
+            "-f",
+            &format!("query={}", pr::STATUS_QUERY),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
+            "-F",
+            &format!("number={}", p.number),
+            "--jq",
+            ".data.repository.pullRequest",
+        ],
         GH_TIMEOUT,
-    )
+    )?;
+    let status = serde_json::from_str(&out)
+        .ok()
+        .and_then(|v| pr::summarize(&v));
+    if status.is_none() {
+        log(&format!(
+            "{}: unexpected answer from gh: {}",
+            p.url,
+            out.trim()
+        ));
+    }
+    status
+}
+
+/// Refresh in a loop while any pane is tagged. Only one watcher runs at a time:
+/// it holds `.watch` for as long as it lives, and the kernel frees it if it dies.
+fn watch() {
+    let Some(dir) = pr::tags_dir() else { return };
+    let Ok(Some(_watching)) = pr::Lock::try_acquire(&dir.join(".watch")) else {
+        return;
+    };
+    log("watcher started");
+    while !tag_files(&dir).is_empty() {
+        refresh();
+        std::thread::sleep(WATCH_EVERY);
+    }
+    log("no tag left, watcher stopped");
+}
+
+/// Start a watcher in the background if tags exist and none is running.
+fn ensure_watcher() {
+    let Some(dir) = pr::tags_dir() else { return };
+    if tag_files(&dir).is_empty() {
+        return;
+    }
+    // Free right now means nobody is watching. Release it for the new watcher,
+    // which takes it again: if two of us race, one of them just exits.
+    match pr::Lock::try_acquire(&dir.join(".watch")) {
+        Ok(Some(free)) => drop(free),
+        _ => return,
+    }
+    let Ok(me) = std::env::current_exe() else {
+        return;
+    };
+    let mut command = Command::new(me);
+    command
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Its own process group, so it outlives the hook that started it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    if let Err(e) = command.spawn() {
+        log(&format!("cannot start the watcher: {e}"));
+    }
 }
 
 /// `zellij --session <s> action <args>`. Stdout on success.
