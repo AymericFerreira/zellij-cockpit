@@ -12,6 +12,17 @@ tab-bar row, so it costs no extra vertical space.
   legend:  ● needs you    ◐ working    ✓ done    ▶ command running    (no icon = idle)
 ```
 
+When a Claude session opens a pull request, its pane name shows the PR and its state.
+The tag updates as CI and reviews move, and goes away once the PR is merged or closed.
+
+```
+┌ #438 CI✓ ✓approved 💬2 · Fix camera… ──────────────────────────────
+│
+  legend:  CI…/CI✓/CI✗ checks    ✓approved/✗changes review    💬2 open threads and comments    ⚠conflict    draft
+```
+
+See [PR tags on pane names](#what-it-shows) for the details.
+
 ## What it shows
 
 - **Tabs** with the active tab highlighted, plus a per-tab **attention icon**:
@@ -55,7 +66,9 @@ always stay visible.
 
 ## How it works
 
-No long-running daemon and no lock files. Two pieces:
+No always-on daemon.
+The only long-running process is the PR watcher, and it stops once no pane is tagged.
+Three pieces:
 
 ```
  ┌─ zellij top bar (default_tab_template, 1 row) ─┐
