@@ -78,6 +78,11 @@ No long-running daemon and no lock files. Two pieces:
     So a merged PR keeps its tag until any Claude session in any pane finishes a turn.
   - It keeps one small JSON file per tagged pane in `~/.cache/zellij-cockpit/prs/`,
     and logs what it does to `~/.cache/zellij-cockpit/pr.log`.
+    PR links can name private repos, so these folders are owner-only (`0700`) and the files `0600`.
+  - A file lock covers every change to these files, so hooks that run at the same time do not
+    overwrite each other. The `gh` calls run outside the lock.
+  - It only tags links to a host `gh` is logged in to, checked with `gh auth status --hostname`.
+  - Each `gh` call stops after 20 seconds and each `zellij` call after 5 seconds.
   - If you rename a tagged pane by hand, it drops the tag and leaves your name alone.
   - It only sees PRs opened by a Bash call in the Claude session itself.
     A PR opened by another tool, for example inside a Codex run, is not tagged.

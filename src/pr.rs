@@ -18,7 +18,7 @@ pub struct Pr {
     pub number: u64,
 }
 
-/// One tagged pane. Saved as JSON in `cache_dir()/prs/<session>__<pane>.json`.
+/// One tagged pane. Saved as JSON in `tags_dir()`, see `tag_path`.
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
 pub struct PaneTag {
     pub session: String,
@@ -32,6 +32,16 @@ pub struct PaneTag {
     /// Unix seconds of the last `gh` check.
     #[serde(default)]
     pub checked_at: u64,
+}
+
+impl Pr {
+    /// `github.com` for `https://github.com/o/r/pull/1`.
+    pub fn host(&self) -> &str {
+        self.url
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("")
+    }
 }
 
 impl PaneTag {
@@ -58,7 +68,8 @@ impl PaneTag {
 /// message do not count.
 pub fn is_pr_create(command: &str) -> bool {
     const WRAPPERS: &[&str] = &[
-        "env", "command", "exec", "nohup", "time", "timeout", "sudo", "then", "do", "else", "!",
+        "env", "command", "exec", "nohup", "time", "timeout", "sudo", "if", "elif", "while",
+        "until", "then", "do", "else", "!",
     ];
     // A backslash before a new line continues the same command.
     let joined = command.replace("\\\n", " ");
@@ -152,44 +163,114 @@ pub fn is_finished(state: &str) -> bool {
     matches!(state.trim(), "MERGED" | "CLOSED")
 }
 
-pub fn cache_dir() -> PathBuf {
+/// `$XDG_CACHE_HOME/zellij-cockpit`, else `$HOME/.cache/zellij-cockpit`.
+/// None when neither is set: we never fall back to a shared folder like `/tmp`.
+pub fn cache_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join("zellij-cockpit")
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })?;
+    Some(base.join("zellij-cockpit"))
 }
 
-pub fn tags_dir() -> PathBuf {
-    cache_dir().join("prs")
+/// The tag folder, created owner-only (0700): PR links can name private repos.
+pub fn tags_dir() -> Option<PathBuf> {
+    let dir = cache_dir()?.join("prs");
+    create_private_dir(&dir).ok()?;
+    Some(dir)
 }
 
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        builder.mode(0o700);
+        builder.create(dir)?;
+        // `mode` only applies to new folders. Fix one made by an older version.
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    builder.create(dir)
+}
+
+/// `<hex of the session name>__<pane>.json`. Hex keeps every session name
+/// distinct: `a b` and `a_b` get different files.
 pub fn tag_path(dir: &Path, session: &str, pane: u32) -> PathBuf {
-    let safe: String = session
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    dir.join(format!("{safe}__{pane}.json"))
+    let hex: String = session.bytes().map(|b| format!("{b:02x}")).collect();
+    dir.join(format!("{hex}__{pane}.json"))
 }
 
 pub fn load(path: &Path) -> Option<PaneTag> {
     serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
-/// Write through a temp file, so a reader never sees half a file.
+/// Write through a new temp file, then rename it over `path`, so a reader
+/// never sees half a file. The temp file is created owner-only and must not
+/// exist yet, so a planted file or symlink makes the save fail instead of
+/// writing through it.
 pub fn save(path: &Path, tag: &PaneTag) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = private_file(fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
+    let written = file
+        .write_all(serde_json::to_string_pretty(tag)?.as_bytes())
+        .and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_string_pretty(tag)?)?;
-    fs::rename(tmp, path)
+    written
+}
+
+/// Open options that create the file as 0600 on Unix.
+pub fn private_file(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+/// An exclusive lock over all tag files, held until it is dropped.
+/// Every read-modify-write of a tag file runs under it, so two hooks never
+/// overwrite each other. The kernel releases it if the process dies.
+pub struct Lock {
+    _file: fs::File,
+}
+
+impl Lock {
+    pub fn acquire(dir: &Path) -> std::io::Result<Lock> {
+        let file = private_file(
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true),
+        )
+        .open(dir.join(".lock"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: flock only reads the descriptor, which `file` keeps open.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(Lock { _file: file })
+    }
 }
 
 #[cfg(test)]
@@ -213,6 +294,7 @@ mod tests {
         ));
         assert!(is_pr_create("GH_TOKEN=abc timeout 60 gh pr create --fill"));
         assert!(is_pr_create("git push && gh pr create --fill | tail -1"));
+        assert!(is_pr_create("if gh pr create --fill; then echo ok; fi"));
         assert!(!is_pr_create("gh pr view 12"));
         assert!(!is_pr_create("gh pr list"));
     }
@@ -274,6 +356,11 @@ mod tests {
     }
 
     #[test]
+    fn pr_host() {
+        assert_eq!(pr(1).host(), "github.com");
+    }
+
+    #[test]
     fn names_the_pane() {
         assert_eq!(pane_name("Fix camera", &[pr(438)]), "#438 · Fix camera");
         assert_eq!(
@@ -303,10 +390,12 @@ mod tests {
     #[test]
     fn save_and_load_round_trip() {
         let dir = std::env::temp_dir().join(format!("cockpit-pr-test-{}", std::process::id()));
-        let path = tag_path(&dir, "my session/1", 64);
-        assert!(path.ends_with("my_session_1__64.json"));
+        let path = tag_path(&dir, "a b", 64);
+        assert!(path.ends_with("612062__64.json"));
+        assert_ne!(path, tag_path(&dir, "a_b", 64));
+        create_private_dir(&dir).unwrap();
         let mut tag = PaneTag {
-            session: "my session/1".into(),
+            session: "a b".into(),
             pane: 64,
             base: "t".into(),
             ..Default::default()
@@ -315,6 +404,16 @@ mod tests {
         tag.applied = tag.name();
         save(&path, &tag).unwrap();
         assert_eq!(load(&path), Some(tag));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&path), 0o600);
+        }
+        // Two locks in a row work: the first is released when dropped.
+        drop(Lock::acquire(&dir).unwrap());
+        drop(Lock::acquire(&dir).unwrap());
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -2,25 +2,32 @@
 //!
 //! Called by Claude Code hooks (see `assets/cockpit-hooks.json`):
 //!
-//! - `cockpit-pr opened`: PostToolUse and PostToolUseFailure on Bash. Reads the hook JSON on stdin.
-//!   If the command ran `gh pr create`, it finds the PR URL in the output and
-//!   renames the pane to `#438 · <title>`.
+//! - `cockpit-pr opened`: PostToolUse and PostToolUseFailure on Bash.
+//!   Reads the hook JSON on stdin. If the command ran `gh pr create`, it finds
+//!   the PR URL in the output and renames the pane to `#438 · <title>`.
 //! - `cockpit-pr refresh`: Stop. Checks every tagged pane with `gh pr view`.
 //!   When all PRs of a pane are merged or closed, the pane gets its old name back.
 //!
-//! It never fails the hook: errors go to `~/.cache/zellij-cockpit/pr.log`.
+//! Every read-modify-write of a tag file runs under `pr::Lock`. The slow `gh`
+//! calls run outside the lock, so a refresh never makes `opened` wait on GitHub.
+//!
+//! It never fails the hook: problems go to `~/.cache/zellij-cockpit/pr.log`.
 
-use std::fs::{self, OpenOptions};
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use zellij_cockpit::pr::{self, PaneTag};
 
-/// Ask `gh` about a PR at most this often, so a busy session does not spam GitHub.
+/// Ask `gh` about a pane's PRs at most this often, so a busy session does not spam GitHub.
 const CHECK_EVERY_SECS: u64 = 60;
+const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
+const GH_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
@@ -45,18 +52,6 @@ fn opened() {
     if !pr::is_pr_create(command) {
         return;
     }
-    // PostToolUse puts the output in `tool_response`. PostToolUseFailure puts it
-    // in `error`, for example "a pull request for branch ... already exists: <url>".
-    // Never search `tool_input`: the PR body can link to other PRs.
-    let output = format!("{}\n{}", hook["tool_response"], hook["error"]);
-    let Some(found) = pr::last_pr_url(&output) else {
-        log(&format!(
-            "{}/{}: gh pr create ran, but no PR URL in its output",
-            std::env::var("ZELLIJ_SESSION_NAME").unwrap_or_default(),
-            std::env::var("ZELLIJ_PANE_ID").unwrap_or_default(),
-        ));
-        return;
-    };
     let (Some(session), Some(pane)) = (
         std::env::var("ZELLIJ_SESSION_NAME").ok(),
         std::env::var("ZELLIJ_PANE_ID")
@@ -65,111 +60,197 @@ fn opened() {
     ) else {
         return;
     };
+    // PostToolUse puts the output in `tool_response`. PostToolUseFailure puts it
+    // in `error`, for example "a pull request for branch ... already exists: <url>".
+    // Never search `tool_input`: the PR body can link to other PRs.
+    let output = format!("{}\n{}", hook["tool_response"], hook["error"]);
+    let Some(found) = pr::last_pr_url(&output) else {
+        log(&format!(
+            "{session}/{pane}: gh pr create ran, but no PR URL in its output"
+        ));
+        return;
+    };
+    // Only keep links to a host gh is logged in to. Anything else could make
+    // later refreshes call an unknown server.
+    if run(
+        "gh",
+        &["auth", "status", "--hostname", found.host()],
+        GH_TIMEOUT,
+    )
+    .is_none()
+    {
+        log(&format!(
+            "{session}/{pane}: gh is not logged in to {}, not tagging {}",
+            found.host(),
+            found.url
+        ));
+        return;
+    }
 
-    let path = pr::tag_path(&pr::tags_dir(), &session, pane);
+    let Some(dir) = pr::tags_dir() else { return };
+    let Ok(_lock) = pr::Lock::acquire(&dir) else {
+        log("cannot take the tag lock");
+        return;
+    };
+    let Some(title) = pane_title(&session, pane) else {
+        log(&format!("{session}/{pane}: cannot read the pane title"));
+        return;
+    };
+    let path = pr::tag_path(&dir, &session, pane);
     let mut tag = match pr::load(&path) {
-        Some(tag) => tag,
-        None => {
-            let Some(title) = pane_title(&session, pane) else {
-                log(&format!("{session}/{pane}: cannot read the pane title"));
-                return;
-            };
-            PaneTag {
-                session: session.clone(),
-                pane,
-                base: title,
-                ..Default::default()
-            }
-        }
+        // Still showing our name: add this PR to the same tag.
+        Some(tag) if tag.applied == title => tag,
+        // No tag yet, or someone renamed the pane since: start from what it shows now.
+        _ => PaneTag {
+            session: session.clone(),
+            pane,
+            base: title,
+            ..Default::default()
+        },
     };
     if !tag.add(found.clone()) {
         return;
     }
-    tag.applied = tag.name();
-    if rename(&session, pane, &tag.applied) {
-        let _ = pr::save(&path, &tag);
-        log(&format!(
+    let name = tag.name();
+    if !rename(&session, pane, &name) {
+        return;
+    }
+    tag.applied = name;
+    match pr::save(&path, &tag) {
+        Ok(()) => log(&format!(
             "{session}/{pane}: tagged {} -> {:?}",
             found.url, tag.applied
-        ));
+        )),
+        Err(e) => {
+            // Without its state, nothing would ever remove the tag. Undo it now.
+            log(&format!(
+                "{session}/{pane}: cannot save the tag ({e}), undoing the rename"
+            ));
+            zellij(
+                &session,
+                &["undo-rename-pane", "--pane-id", &pane.to_string()],
+            );
+        }
     }
 }
 
 fn refresh() {
-    let Ok(entries) = fs::read_dir(pr::tags_dir()) else {
+    let Some(dir) = pr::tags_dir() else { return };
+
+    // 1. Under the lock: claim the tags that are due, so a second refresh
+    //    running at the same time skips them.
+    let due: Vec<(PathBuf, PaneTag)> = {
+        let Ok(_lock) = pr::Lock::acquire(&dir) else {
+            log("cannot take the tag lock");
+            return;
+        };
+        let now = now();
+        tag_files(&dir)
+            .into_iter()
+            .filter_map(|path| {
+                let Some(mut tag) = pr::load(&path) else {
+                    let _ = fs::remove_file(&path);
+                    return None;
+                };
+                if now.saturating_sub(tag.checked_at) < CHECK_EVERY_SECS {
+                    return None;
+                }
+                tag.checked_at = now;
+                pr::save(&path, &tag).ok()?;
+                Some((path, tag))
+            })
+            .collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+
+    // 2. No lock: ask GitHub. These calls are the slow part.
+    let urls: HashSet<&str> = due
+        .iter()
+        .flat_map(|(_, t)| t.prs.iter().map(|p| p.url.as_str()))
+        .collect();
+    let finished: HashSet<String> = urls
+        .into_iter()
+        .filter(|url| match pr_state(url) {
+            Some(state) if pr::is_finished(&state) => {
+                log(&format!("{url} is {}", state.trim()));
+                true
+            }
+            _ => false, // open, or gh failed: keep the tag
+        })
+        .map(str::to_owned)
+        .collect();
+
+    // 3. Under the lock again: reload each tag, since `opened` may have added a
+    //    PR meanwhile, check the pane, then rename and save.
+    let Ok(_lock) = pr::Lock::acquire(&dir) else {
+        log("cannot take the tag lock");
         return;
     };
-    let now = now();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
+    let mut panes_by_session: HashMap<String, Option<Vec<Value>>> = HashMap::new();
+    for (path, _) in due {
         let Some(mut tag) = pr::load(&path) else {
-            let _ = fs::remove_file(&path);
             continue;
         };
-        if now.saturating_sub(tag.checked_at) < CHECK_EVERY_SECS {
-            continue;
-        }
-
-        // Is the pane still there, with our name on it?
-        match panes(&tag.session) {
-            Some(list) => match title_in(&list, tag.pane) {
-                Some(title) if title == tag.applied => {}
-                _ => {
-                    log(&format!(
-                        "{}/{}: pane gone or renamed, dropping the tag",
-                        tag.session, tag.pane
-                    ));
-                    let _ = fs::remove_file(&path);
-                    continue;
-                }
-            },
-            None => {
-                if !session_exists(&tag.session) {
-                    log(&format!("{}: session gone, dropping the tag", tag.session));
-                    let _ = fs::remove_file(&path);
-                }
-                continue;
-            }
-        }
-
-        let before = tag.prs.len();
-        tag.prs.retain(|p| match pr_state(&p.url) {
-            Some(state) if pr::is_finished(&state) => {
-                log(&format!(
-                    "{}/{}: {} is {}",
-                    tag.session,
-                    tag.pane,
-                    p.url,
-                    state.trim()
-                ));
-                false
-            }
-            _ => true, // open, or gh failed: keep the tag
-        });
-        tag.checked_at = now;
-
-        if tag.prs.is_empty() {
-            if zellij(
-                &tag.session,
-                &["undo-rename-pane", "--pane-id", &tag.pane.to_string()],
-            )
-            .is_some()
-            {
+        let panes = panes_by_session
+            .entry(tag.session.clone())
+            .or_insert_with(|| panes(&tag.session));
+        let Some(panes) = panes else {
+            if !session_exists(&tag.session) {
+                log(&format!("{}: session gone, dropping the tag", tag.session));
                 let _ = fs::remove_file(&path);
             }
-        } else if tag.prs.len() != before {
-            let name = tag.name();
-            if rename(&tag.session, tag.pane, &name) {
-                tag.applied = name;
-            }
-            let _ = pr::save(&path, &tag);
-        } else {
-            let _ = pr::save(&path, &tag);
+            continue;
+        };
+        if title_in(panes, tag.pane).as_deref() != Some(tag.applied.as_str()) {
+            log(&format!(
+                "{}/{}: pane gone or renamed, dropping the tag",
+                tag.session, tag.pane
+            ));
+            let _ = fs::remove_file(&path);
+            continue;
         }
+        tag.prs.retain(|p| !finished.contains(&p.url));
+        update_pane(&path, tag);
     }
+}
+
+/// Make the pane show what `tag` says, and save the tag.
+/// A failed rename keeps the old `applied`, so the next refresh tries again.
+fn update_pane(path: &Path, mut tag: PaneTag) {
+    let pane = tag.pane.to_string();
+    if tag.prs.is_empty() {
+        if zellij(&tag.session, &["undo-rename-pane", "--pane-id", &pane]).is_some() {
+            log(&format!(
+                "{}/{}: all PRs done, name restored",
+                tag.session, tag.pane
+            ));
+            let _ = fs::remove_file(path);
+        }
+        return;
+    }
+    let name = tag.name();
+    if name != tag.applied && rename(&tag.session, tag.pane, &name) {
+        tag.applied = name;
+    }
+    if let Err(e) = pr::save(path, &tag) {
+        log(&format!(
+            "{}/{}: cannot save the tag: {e}",
+            tag.session, tag.pane
+        ));
+    }
+}
+
+fn tag_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect()
 }
 
 fn rename(session: &str, pane: u32, name: &str) -> bool {
@@ -184,6 +265,7 @@ fn pane_title(session: &str, pane: u32) -> Option<String> {
     title_in(&panes(session)?, pane)
 }
 
+/// Every pane of the session, in every tab.
 fn panes(session: &str) -> Option<Vec<Value>> {
     serde_json::from_str(&zellij(session, &["list-panes", "--json"])?).ok()
 }
@@ -197,15 +279,20 @@ fn title_in(panes: &[Value], pane: u32) -> Option<String> {
 }
 
 fn session_exists(session: &str) -> bool {
-    run("zellij", &["list-sessions", "--short", "--no-formatting"])
-        .map(|out| out.lines().any(|l| l.trim() == session))
-        .unwrap_or(true) // when unsure, keep the tag
+    run(
+        "zellij",
+        &["list-sessions", "--short", "--no-formatting"],
+        ZELLIJ_TIMEOUT,
+    )
+    .map(|out| out.lines().any(|l| l.trim() == session))
+    .unwrap_or(true) // when unsure, keep the tag
 }
 
 fn pr_state(url: &str) -> Option<String> {
     run(
         "gh",
         &["pr", "view", url, "--json", "state", "--jq", ".state"],
+        GH_TIMEOUT,
     )
 }
 
@@ -213,24 +300,74 @@ fn pr_state(url: &str) -> Option<String> {
 fn zellij(session: &str, args: &[&str]) -> Option<String> {
     let mut full = vec!["--session", session, "action"];
     full.extend_from_slice(args);
-    run("zellij", &full)
+    run("zellij", &full, ZELLIJ_TIMEOUT)
 }
 
-fn run(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program)
+/// Run a command with a deadline. Stdout on success; every failure is logged.
+fn run(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let what = format!("{program} {}", args.join(" "));
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        log(&format!(
-            "{program} {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Its own process group, so a timeout also kills what it started.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            log(&format!("{what}: cannot start: {e}"));
+            return None;
+        }
+    };
+    // Read both pipes on threads, so a chatty command cannot fill a pipe and block.
+    let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
+    let out = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    let err = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                #[cfg(unix)]
+                // SAFETY: plain syscall. The child leads its own group, so -pid is that group.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                log(&format!(
+                    "{what}: no answer after {}s, killed",
+                    timeout.as_secs()
+                ));
+                return None;
+            }
+            Err(e) => {
+                log(&format!("{what}: {e}"));
+                return None;
+            }
+        }
+    };
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    if !status.success() {
+        log(&format!("{what}: {}", stderr.trim()));
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(stdout)
 }
 
 fn now() -> u64 {
@@ -241,9 +378,14 @@ fn now() -> u64 {
 }
 
 fn log(msg: &str) {
-    let path = pr::cache_dir().join("pr.log");
-    let _ = fs::create_dir_all(pr::cache_dir());
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    let Some(dir) = pr::cache_dir() else { return };
+    if pr::create_private_dir(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("pr.log");
+    if let Ok(mut f) =
+        pr::private_file(fs::OpenOptions::new().create(true).append(true)).open(&path)
+    {
         let _ = writeln!(
             f,
             "{} {msg}",
