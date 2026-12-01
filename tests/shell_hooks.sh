@@ -24,6 +24,16 @@ echo "\$*" >> "$log"
 EOF
 chmod +x "$work/bin/zellij"
 
+# The hooks only look at the words typed, never at what runs. So every program
+# the cases type is a no-op here: the suite must not start a real agent, wait on
+# a sudo password, or build a site into the repo.
+for cmd in claude codex claudette hugo sudo; do
+  printf '#!/bin/sh\nexit 0\n' > "$work/bin/$cmd"
+  chmod +x "$work/bin/$cmd"
+done
+# Anything a case still writes lands in the temp folder, not in the repo.
+cd "$work" || exit 1
+
 # Run a script in an interactive shell attached to a pty.
 #
 # The pty is the point: the hooks send their pipe in the background, and a
@@ -135,7 +145,7 @@ sudo claude"
   expect_not_sent "a wrapped agent command sends no start" "activity::start::"
 
   run_shell "$shell" ". $hook
-FOO=1 /usr/bin/claude --x"
+FOO=1 $work/bin/claude --x"
   expect_not_sent "an agent behind assignments and a path sends no start" "activity::start::"
 
   # A command whose name merely starts the same way is not an agent.
