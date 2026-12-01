@@ -40,8 +40,12 @@ tab-bar row, so it costs no extra vertical space.
   its pane is renamed to show the PR and its state, for example `#438 CI✓ 💬2 · Fix camera…`:
   - `CI…` checks running, `CI✓` all passed, `CI✗` one failed
   - `✓approved` or `✗changes` once a review decides
-  - `💬2` unresolved review threads, plus comments from people other than the author
-    (bot comments are not counted: bots post a summary on every PR)
+  - `💬2` what still waits for you: unresolved review threads, plus top-level comments
+    you have not answered yet.
+    A review thread stops counting when someone resolves it.
+    GitHub cannot resolve a top-level comment, so it stops counting once you push a commit
+    or post a comment after it.
+    Bot comments never count: bots post a summary on every PR.
   - `⚠conflict` for a merge conflict, `draft` for a draft PR
   - several PRs: `#438 CI✓ | #441 CI… · ...`
 

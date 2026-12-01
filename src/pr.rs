@@ -196,10 +196,10 @@ pub const STATUS_QUERY: &str = "query($owner: String!, $name: String!, $number: 
     pullRequest(number: $number) {
       state isDraft mergeable reviewDecision
       author { login }
-      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
       latestReviews(last: 20) { nodes { state } }
       reviewThreads(first: 100) { nodes { isResolved } }
-      comments(last: 100) { nodes { author { login __typename } } }
+      comments(last: 100) { nodes { createdAt author { login __typename } } }
     }
   }
 }";
@@ -215,8 +215,8 @@ pub struct PrStatus {
 ///
 /// - CI: `CI…` running, `CI✓` passed, `CI✗` failed.
 /// - Review: `✓approved` or `✗changes`.
-/// - `💬N`: unresolved review threads, plus top-level comments by people other
-///   than the author. Bot comments are left out: bots post a summary on every PR.
+/// - `💬N`: unresolved review threads, plus top-level comments still waiting for
+///   the author. See `waiting_comments`.
 /// - `⚠conflict` and `draft`.
 pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
     let state = pr["state"].as_str()?;
@@ -247,16 +247,10 @@ pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
         _ => {}
     }
 
-    let author = pr["author"]["login"].as_str().unwrap_or("");
     let open_threads = nodes(&pr["reviewThreads"])
         .filter(|t| t["isResolved"].as_bool() == Some(false))
         .count();
-    let comments = nodes(&pr["comments"])
-        .filter(|c| {
-            c["author"]["__typename"].as_str() != Some("Bot")
-                && c["author"]["login"].as_str() != Some(author)
-        })
-        .count();
+    let comments = waiting_comments(pr);
     if open_threads + comments > 0 {
         badges.push(format!("💬{}", open_threads + comments));
     }
@@ -271,6 +265,37 @@ pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
         finished: false,
         badges: badges.join(" "),
     })
+}
+
+/// Top-level comments still waiting for the PR author.
+///
+/// GitHub cannot resolve a top-level comment, so counting all of them would
+/// only grow. A comment counts until the author answers it: by pushing a commit
+/// or by posting a comment after it. Comments by the author and by bots never
+/// count: bots post a summary on every PR.
+fn waiting_comments(pr: &serde_json::Value) -> usize {
+    let author = pr["author"]["login"].as_str().unwrap_or("");
+    let is_author = |c: &serde_json::Value| c["author"]["login"].as_str() == Some(author);
+    let last_commit = time(&pr["commits"]["nodes"][0]["commit"]["committedDate"]);
+    let last_reply = nodes(&pr["comments"])
+        .filter(|c| is_author(c))
+        .filter_map(|c| time(&c["createdAt"]))
+        .max();
+    let answered = last_commit.max(last_reply);
+    nodes(&pr["comments"])
+        .filter(|c| c["author"]["__typename"].as_str() != Some("Bot") && !is_author(c))
+        // A comment with no readable date counts: better a stale 💬 than a missed one.
+        .filter(|c| match (time(&c["createdAt"]), answered) {
+            (Some(at), Some(answered)) => at > answered,
+            _ => true,
+        })
+        .count()
+}
+
+/// A GitHub timestamp. `committedDate` keeps the committer's own offset, so
+/// compare parsed times, never the strings.
+fn time(v: &serde_json::Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok()
 }
 
 fn nodes(v: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
@@ -539,6 +564,59 @@ mod tests {
                 finished: false,
                 badges: "CI✓ 💬2".into()
             }
+        );
+    }
+
+    #[test]
+    fn counts_only_comments_the_author_has_not_answered() {
+        let badges = |commit: &str, comments: &str| {
+            status(&format!(
+                r#"{{"state":"OPEN","author":{{"login":"me"}},
+                    "commits":{{"nodes":[{{"commit":{{"committedDate":{commit}}}}}]}},
+                    "comments":{{"nodes":[{comments}]}}}}"#
+            ))
+            .badges
+        };
+        let alice = |at: &str| {
+            format!(r#"{{"createdAt":"{at}","author":{{"login":"alice","__typename":"User"}}}}"#)
+        };
+        let me = |at: &str| {
+            format!(r#"{{"createdAt":"{at}","author":{{"login":"me","__typename":"User"}}}}"#)
+        };
+        let bot = |at: &str| {
+            format!(r#"{{"createdAt":"{at}","author":{{"login":"ci","__typename":"Bot"}}}}"#)
+        };
+
+        // Two comments after the last commit: both wait.
+        let two = format!(
+            "{},{}",
+            alice("2026-12-01T10:00:00Z"),
+            alice("2026-12-01T11:00:00Z")
+        );
+        assert_eq!(badges(r#""2026-12-01T09:00:00Z""#, &two), "💬2");
+        // A commit after the first one answers it.
+        assert_eq!(badges(r#""2026-12-01T10:30:00Z""#, &two), "💬1");
+        // A reply by the author after both answers both.
+        let replied = format!("{two},{}", me("2026-12-01T12:00:00Z"));
+        assert_eq!(badges(r#""2026-12-01T09:00:00Z""#, &replied), "");
+        // A comment after the reply waits again. Bots never count.
+        let again = format!(
+            "{replied},{},{}",
+            alice("2026-12-01T13:00:00Z"),
+            bot("2026-12-01T13:00:00Z")
+        );
+        assert_eq!(badges(r#""2026-12-01T09:00:00Z""#, &again), "💬1");
+        // committedDate keeps the committer's offset: 11:30-05:00 is 16:30Z,
+        // after both comments, even though the string sorts before them.
+        assert_eq!(badges(r#""2026-12-01T11:30:00-05:00""#, &two), "");
+        // No date to compare with: the comment counts.
+        assert_eq!(badges("null", &two), "💬2");
+        assert_eq!(
+            badges(
+                r#""2026-12-01T12:00:00Z""#,
+                r#"{"author":{"login":"alice","__typename":"User"}}"#
+            ),
+            "💬1"
         );
     }
 
