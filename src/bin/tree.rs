@@ -30,6 +30,7 @@ use ratatui::{DefaultTerminal, Frame};
 use serde_json::Value;
 
 use zellij_cockpit::link;
+use zellij_cockpit::opener::{self, Opener};
 use zellij_cockpit::pr::{self, PaneTag};
 use zellij_cockpit::preview;
 use zellij_cockpit::process;
@@ -629,13 +630,12 @@ impl App {
             .ok_or_else(|| "this PR link is not a plain https link".to_owned())
     }
 
-    /// Open the selected PR in a browser on this computer, and copy its link.
+    /// Open the selected PR in a browser, and copy its link.
     ///
     /// The copy reaches the clipboard of the computer you type on, also over
-    /// SSH. The browser opens where cockpit-tree runs: nothing tells which
-    /// attached terminal pressed the key, and the panes of a session started
-    /// over SSH have no display variables even when a browser runs here.
-    /// Over SSH, click the link or press `y` instead.
+    /// SSH. The browser opens on the computer you are attached from when
+    /// every terminal attached to this session came over SSH from it, and on
+    /// this computer otherwise. See `opener`.
     fn open_pr(&mut self, done: &mpsc::Sender<Done>) {
         let url = match self.pr_url() {
             Ok(url) => url,
@@ -650,9 +650,15 @@ impl App {
         };
         let done = done.clone();
         std::thread::spawn(move || {
-            let message = match open(&url) {
-                Ok(()) => format!("opened {url} and {copied}"),
-                Err(e) => format!("{copied}, cannot open it: {e}"),
+            let message = match opener::find() {
+                Opener::Here => match open(&url) {
+                    Ok(()) => format!("opened {url} and {copied}"),
+                    Err(e) => format!("{copied}, cannot open it: {e}"),
+                },
+                Opener::Ssh(ip) => match open_over_ssh(ip, &url) {
+                    Ok(()) => format!("opened {url} on {ip} and {copied}"),
+                    Err(e) => format!("{copied}, cannot open it on {ip}: {e}"),
+                },
             };
             let _ = done.send(Done::Open(message));
         });
@@ -1094,6 +1100,33 @@ fn open(url: &str) -> Result<(), String> {
         Ok(status) => Err(format!("{opener} {status}")),
         Err(e) => Err(format!("{opener}: {e}")),
     }
+}
+
+/// Open `url` on the computer at `ip`, a Mac, with `ssh <ip> open <url>`.
+/// No prompt can show: the tree holds the terminal. So the desktop needs a
+/// key the Mac accepts, and the Mac's host key known, from one earlier
+/// `ssh <ip>` by hand. The user name comes from `~/.ssh/config`.
+fn open_over_ssh(ip: std::net::IpAddr, url: &str) -> Result<(), String> {
+    let host = ip.to_string();
+    let url = opener::shell_word(url);
+    let args = [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        &host,
+        "open",
+        &url,
+    ];
+    // `process::run` puts the whole command in front of its error. Keep
+    // only ssh's own words, which fit the footer.
+    let command = format!("ssh {}: ", args.join(" "));
+    process::run("ssh", &args, Duration::from_secs(10))
+        .map(|_| ())
+        .map_err(|e| {
+            let said = e.strip_prefix(&command).unwrap_or(&e);
+            said.lines().last().unwrap_or("ssh failed").to_owned()
+        })
 }
 
 fn now_ms() -> u64 {
