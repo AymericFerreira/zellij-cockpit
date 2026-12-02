@@ -211,6 +211,9 @@ class World:
         # The program the bar runs for its numbers. The demo uses a fake one
         # with fixed numbers, so each clip shows the same bar.
         self.helper = "cockpit-helper"
+        # The PATH of the tree pane. None: the world's PATH. A scenario sets
+        # it to run the tree without the guard `zellij`, or with a broken one.
+        self.tree_path: str | None = None
         self.keep = False
         self.home = self.root / "home"
         self.bin = self.root / "bin"
@@ -526,7 +529,7 @@ class World:
             "        }",
             "    }",
             '    tab name="cockpit" focus=true {',
-            f'        pane name="cockpit-tree" command={kdl(str(self.bin / "cockpit-tree"))} cwd={cwd}',
+            *self.tree_pane(cwd),
             "    }",
         ]
         n = 0
@@ -546,9 +549,21 @@ class World:
         out.append("}")
         return "\n".join(out) + "\n"
 
-    def start(self, timeout: float = 30) -> None:
-        """Start the session in tmux, and wait until the tree shows every
-        agent."""
+    def tree_pane(self, cwd: str) -> list[str]:
+        """The layout lines of the tree pane."""
+        tree = kdl(str(self.bin / "cockpit-tree"))
+        if self.tree_path is None:
+            return [f'        pane name="cockpit-tree" command={tree} cwd={cwd}']
+        env = shutil.which("env") or "/usr/bin/env"
+        return [
+            f'        pane name="cockpit-tree" command={kdl(env)} cwd={cwd} {{',
+            f"            args {kdl('PATH=' + self.tree_path)} {tree}",
+            "        }",
+        ]
+
+    def start(self, timeout: float = 30, tree: bool = True) -> None:
+        """Start the session in tmux, and wait until zellij shows every agent
+        pane. With `tree`, also wait until the tree lists them."""
         layout = self.root / "layout.kdl"
         layout.write_text(self.layout())
         w, h = self.size
@@ -578,6 +593,8 @@ class World:
             timeout,
             f"zellij to show {agents} agent panes",
         )
+        if not tree:
+            return
         self.wait(
             lambda: f"{agents} agents" in self.screen(),
             timeout,

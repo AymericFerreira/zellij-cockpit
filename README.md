@@ -244,6 +244,11 @@ Folders match too, so a word like `home` can match almost every pane.
 It prints the folded row closed, with its count.
 `cockpit-tree --json` prints it as JSON instead, see [JSON for scripts](#json-for-scripts).
 
+When the tree cannot read zellij, it shows why in place of the panes.
+For example, `zellij` is not on its `PATH`, or a session does not answer.
+It tries again every 2 seconds, and `r` tries at once.
+`cockpit-tree --once` prints the same reason and exits with 1 when nothing could be read.
+
 To open it in a floating pane with a key, add a binding to your zellij config, for example in `shared_except "locked"`.
 With `--popup`, a jump or a new tab also quits the tree, so the floating pane closes once you are on the pane.
 On a Mac, Alt is the Option key (⌥): set your terminal to send Option as Alt, also when you reach zellij over SSH.
@@ -820,7 +825,7 @@ The parts worth knowing about:
 ### End-to-end tests
 
 ```bash
-just e2e                          # every scenario, about 15 seconds
+just e2e                          # every scenario, about 25 seconds
 just e2e close_pane               # one scenario
 just e2e --list                   # what each scenario checks
 just e2e answer_dialog --keep     # keep the folder of a failed scenario

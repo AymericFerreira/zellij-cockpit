@@ -64,6 +64,11 @@ fn main() {
                 for e in &snapshot.errors {
                     eprintln!("cockpit-tree: {e}");
                 }
+                // Not a single session could be read: an empty tree would
+                // say that no agent runs, which nobody knows.
+                if snapshot.none_read() {
+                    std::process::exit(1);
+                }
                 print(&snapshot.rows(false));
             }
             Err(e) => {
@@ -101,6 +106,11 @@ struct Snapshot {
 impl Snapshot {
     fn rows(&self, show_folded: bool) -> Vec<Row> {
         tree::rows(&self.tree, show_folded, self.many_sessions, self.now)
+    }
+
+    /// True when sessions were listed, but not one could be read.
+    fn none_read(&self) -> bool {
+        !self.sessions.is_empty() && self.sessions.iter().all(|s| s.error.is_some())
     }
 }
 
@@ -312,12 +322,7 @@ fn json_report(questions: bool) -> (zellij_cockpit::export::Report, i32) {
         },
     );
     report.errors.append(&mut errors);
-    let none_read = snapshot.sessions.iter().all(|s| s.error.is_some());
-    let code = if !snapshot.sessions.is_empty() && none_read {
-        1
-    } else {
-        0
-    };
+    let code = if snapshot.none_read() { 1 } else { 0 };
     (report, code)
 }
 
@@ -1156,8 +1161,11 @@ impl App {
         let [body, footer] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(footer_rows)])
                 .areas(frame.area());
+        let failing = self.failing();
         if let Some(resume) = self.resume.as_mut() {
             draw_past(frame, body, resume, now_ms());
+        } else if let Some(trouble) = &failing {
+            draw_trouble(frame, body, trouble);
         } else if !self.loaded {
             frame.render_widget(Paragraph::new("reading the zellij sessions…"), body);
         } else {
@@ -1226,8 +1234,12 @@ impl App {
                 Style::new().fg(Color::Yellow),
             ));
         }
-        if let Some(t) = &self.trouble {
-            spans.push(Span::styled(format!("{t}   "), Style::new().fg(Color::Red)));
+        // The body shows it already, in full.
+        if let Some(t) = self.trouble.as_ref().filter(|_| failing.is_none()) {
+            spans.push(Span::styled(
+                format!("{}   ", one_line(t)),
+                Style::new().fg(Color::Red),
+            ));
         }
         if self.typing || !self.filter.is_empty() {
             spans.extend(self.filter_spans(footer.width as usize / 2));
@@ -1239,6 +1251,9 @@ impl App {
             &["↑↓ choose · enter resume in a new tab · esc back"]
         } else if self.typing {
             &["enter keep · esc clear"]
+        } else if failing.is_some() {
+            // No pane to act on: only these keys do something.
+            &["r try now · q quit"]
         } else {
             &[
                 "↑↓ move · enter jump · → answer · n new Claude · R resume · o open PR · y copy link · x close · p preview · z folded · / filter · r refresh · q quit",
@@ -1257,6 +1272,16 @@ impl App {
 }
 
 impl App {
+    /// Why the tree has nothing to show: a read failed, and there is no
+    /// pane to show. The body then says why, not "reading" or "no agent".
+    fn failing(&self) -> Option<String> {
+        let nothing = self
+            .snapshot
+            .as_ref()
+            .is_none_or(|s| s.tree.panes().next().is_none());
+        self.trouble.clone().filter(|_| nothing)
+    }
+
     /// "/zen  3 of 9", with a cursor while you type it. A filter wider than
     /// `max` columns shows only its end, which is what you type.
     fn filter_spans(&self, max: usize) -> Vec<Span<'static>> {
@@ -1768,6 +1793,30 @@ fn resumed_message(c: &Conversation, repo: &str) -> String {
         (Some(place), false) => format!("resumed \"{title}\" in {repo}, in {place}"),
         (None, _) => format!("resumed \"{title}\" in {repo}"),
     }
+}
+
+/// Why the sessions cannot be read, in full, in place of the tree. The
+/// reader keeps trying, so the tree shows once zellij answers.
+fn draw_trouble(frame: &mut Frame, area: Rect, trouble: &str) {
+    let red = Style::new().fg(Color::Red);
+    let mut lines: Vec<Line> = trouble
+        .lines()
+        .map(|l| Line::from(Span::styled(preview::printable(l), red)))
+        .collect();
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        format!("trying again every {}s", REFRESH_EVERY.as_secs()),
+        Style::new().add_modifier(Modifier::DIM),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+        area,
+    );
+}
+
+/// `text` on one line, for the footer: a program's error can span several.
+fn one_line(text: &str) -> String {
+    preview::printable(&text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// The past conversations of a repo, newest first, with how long ago each

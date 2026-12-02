@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from collections.abc import Callable
 
 from fixture import DARK, ENV, GUIDE, RATE, RETRY, office, pr_url, tag
@@ -272,6 +273,103 @@ def answer_dialog(w: World) -> None:
         10,
         "the pane to work again",
     )
+
+
+def flat(screen: str) -> str:
+    """The screen as one line: no pane frame, one space between words. A
+    message that wraps over several rows reads as one."""
+    rows = [row.strip().strip("│").strip() for row in screen.splitlines()]
+    return " ".join(" ".join(rows).split())
+
+
+@scenario
+def tree_read_errors(w: World) -> None:
+    """When zellij cannot be run or read, the tree says why, and recovers.
+
+    `--once` and `--json` fail with the same reason."""
+    office(w)
+    # A narrow pane, as a popup: the reason must not be cut off.
+    w.size = (80, 30)
+    # The tree's PATH: no zellij, only what the tree and the fakes below
+    # use. The guard logs the time with `date`.
+    tree_bin = w.root / "tree-bin"
+    tree_bin.mkdir()
+    for tool in ["git", "date", "sleep"]:
+        found = shutil.which(tool)
+        check(found, f"no {tool} on PATH")
+        (tree_bin / tool).symlink_to(found)
+    w.tree_path = str(tree_bin)
+    w.start(tree=False)
+    fake = tree_bin / "zellij"
+
+    def put(script: str, mode: int = 0o755) -> None:
+        """Swap the tree's `zellij` in one rename, since the tree may run it
+        now. Then `r` asks the tree to read again at once."""
+        tmp = tree_bin / ".zellij.new"
+        tmp.write_text("#!/bin/sh\n" + script)
+        tmp.chmod(mode)
+        tmp.replace(fake)
+        w.type("r")
+
+    def shows(reason: str, timeout: float = 15) -> None:
+        w.wait(lambda: reason in flat(w.screen()), timeout, f"{reason!r} on screen")
+        check(
+            "reading the zellij sessions" not in w.screen(),
+            "the tree still says it is reading",
+        )
+        check("no coding agent" not in w.screen(), "the tree says no agent runs")
+
+    def once(reason: str) -> None:
+        out = w.run([str(w.bin / "cockpit-tree"), "--once"], PATH=str(tree_bin))
+        check(
+            out.returncode == 1 and reason in out.stderr,
+            f"--once: exit {out.returncode}, stderr {out.stderr!r}",
+        )
+        out = w.run([str(w.bin / "cockpit-tree"), "--json"], PATH=str(tree_bin))
+        report = json.loads(out.stdout)
+        messages = [e["message"] for e in report["errors"]]
+        check(
+            out.returncode == 1 and any(reason in m for m in messages),
+            f"--json: exit {out.returncode}, errors {messages}",
+        )
+
+    # No zellij on PATH at all.
+    shows("zellij not found on PATH")
+    once("zellij not found on PATH")
+
+    # A zellij that is not executable.
+    put("exit 0\n", mode=0o644)
+    shows("Permission denied")
+    once("Permission denied")
+
+    # A zellij that fails, and says why.
+    put("echo 'fake zellij: no server answers' >&2\nexit 1\n")
+    shows("fake zellij: no server answers")
+
+    # A zellij that fails without a word.
+    put("exit 3\n")
+    shows("exit status: 3")
+    once("exit status: 3")
+
+    # It lists the session, but cannot read its panes.
+    put(
+        f'case "$1" in list-sessions) echo "{w.session}"; exit 0 ;; esac\n'
+        "echo 'fake zellij: the session does not answer' >&2\nexit 1\n"
+    )
+    shows(f"cannot read session {w.session}")
+    shows("the session does not answer")
+    once("the session does not answer")
+
+    # A zellij that never answers.
+    put("exec sleep 60\n")
+    shows("no answer after 5s", timeout=20)
+
+    # Once zellij works again, the tree shows the agents.
+    link = tree_bin / ".zellij.link"
+    link.symlink_to(w.bin / "zellij")
+    link.replace(fake)
+    w.type("r")
+    w.wait(lambda: "5 agents" in w.screen(), 20, "the tree to list every agent")
 
 
 def poke(w: World) -> None:
