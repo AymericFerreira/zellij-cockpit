@@ -227,6 +227,9 @@ Requires Rust 1.88+ (edition 2024), the `wasm32-wasip1` target
 (`rustup target add wasm32-wasip1`), [`just`](https://github.com/casey/just),
 and Zellij 0.46 or newer.
 
+On Zellij 0.45 or older, use [v0.2.0](https://github.com/AymericFerreira/zellij-cockpit/releases/tag/v0.2.0): `git checkout v0.2.0`.
+It tracks commands with its own shell hooks, and has no session tree.
+
 ```bash
 just install
 ```
