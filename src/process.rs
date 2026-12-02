@@ -2,11 +2,16 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Run `program` and return its stdout. Fails with a message when it cannot
 /// start, exits non-zero, or runs past `timeout`: then its whole process group
 /// is killed, so nothing it started is left behind.
+///
+/// The timeout also covers reading the output. A program can exit and leave
+/// a child that keeps its output open (`xdg-open` leaves the browser): the
+/// pipe then never closes, and waiting for it would never end.
 pub fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
     let what = format!("{program} {}", args.join(" "));
     let mut command = Command::new(program);
@@ -23,19 +28,28 @@ pub fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, St
         Err(e) => return Err(format!("{what}: cannot start: {e}")),
     };
     // Read both pipes on threads, so a chatty command cannot fill a pipe and block.
-    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(format!("{what}: no output pipes"));
     };
-    let out = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
-    let err = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
-    });
+    let read_all = |mut pipe: Box<dyn Read + Send>| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = pipe.read_to_string(&mut s);
+            let _ = tx.send(s);
+        });
+        rx
+    };
+    let out = read_all(Box::new(stdout));
+    let err = read_all(Box::new(stderr));
+    let kill_group = |pid: u32| {
+        #[cfg(unix)]
+        // SAFETY: plain syscall. The child leads its own group, so -pid is that
+        // group, which lives on while anything it started is still running.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    };
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -43,11 +57,7 @@ pub fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, St
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
-                #[cfg(unix)]
-                // SAFETY: plain syscall. The child leads its own group, so -pid is that group.
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
+                kill_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
@@ -58,10 +68,68 @@ pub fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, St
             Err(e) => return Err(format!("{what}: {e}")),
         }
     };
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
+    let left = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
+    let (Ok(stdout), Ok(stderr)) = (
+        out.recv_timeout(left(deadline)),
+        err.recv_timeout(left(deadline)),
+    ) else {
+        kill_group(child.id());
+        return Err(format!(
+            "{what}: exited, but something it started kept its output open, killed"
+        ));
+    };
     if !status.success() {
         return Err(format!("{what}: {}", stderr.trim()));
     }
     Ok(stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returns_stdout() {
+        assert_eq!(
+            run("sh", &["-c", "echo hi"], Duration::from_secs(5)).unwrap(),
+            "hi\n"
+        );
+    }
+
+    #[test]
+    fn reports_a_failure_with_its_stderr() {
+        let err = run(
+            "sh",
+            &["-c", "echo oops >&2; exit 3"],
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.ends_with(": oops"), "{err}");
+    }
+
+    #[test]
+    fn a_child_that_keeps_the_output_open_cannot_hang_it() {
+        // `sh` exits at once, but the `sleep` it leaves behind holds stdout,
+        // like a browser started by `xdg-open`.
+        let started = Instant::now();
+        let result = run(
+            "sh",
+            &["-c", "sleep 30 & echo started"],
+            Duration::from_secs(1),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited {:?}",
+            started.elapsed()
+        );
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn a_slow_command_is_killed() {
+        let started = Instant::now();
+        let err = run("sleep", &["30"], Duration::from_millis(300)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(err.contains("killed"), "{err}");
+    }
 }

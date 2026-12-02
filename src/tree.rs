@@ -97,9 +97,12 @@ pub fn panes(session: &str, json: &Value, tags: &[PaneTag], now_ms: u64) -> Vec<
                     )
                 })
                 .collect();
+            // The tag still holds while the pane has the name cockpit-pr gave
+            // it. Renamed by hand, the pane drops the tag, like cockpit-pr does.
+            let tag = tag.filter(|t| p["title"].as_str() == Some(t.applied.as_str()));
             let title = match tag {
-                Some(t) if p["title"].as_str() == Some(t.applied.as_str()) => t.base.clone(),
-                _ => p["title"].as_str().unwrap_or("").to_owned(),
+                Some(t) => t.base.clone(),
+                None => p["title"].as_str().unwrap_or("").to_owned(),
             };
             Some(Pane {
                 session: session.to_owned(),
@@ -137,6 +140,34 @@ fn app(p: &Value) -> Option<String> {
 
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The root a pane's folder groups under, from `git rev-parse` in it:
+/// - `common_dir`: `--path-format=absolute --git-common-dir`,
+/// - `bare`: `--is-bare-repository`,
+/// - `toplevel`: `--show-toplevel`, asked only when needed.
+///
+/// A checkout and its worktrees share `<checkout>/.git`, so they group under
+/// the checkout. A bare repo groups under itself. A submodule or a checkout
+/// with its git folder elsewhere keeps its own top level.
+pub fn repo_root(
+    common_dir: &str,
+    bare: bool,
+    toplevel: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let common = std::path::Path::new(common_dir.trim());
+    if common_dir.trim().is_empty() {
+        return None;
+    }
+    if bare {
+        return Some(common.to_string_lossy().into_owned());
+    }
+    if common.file_name().is_some_and(|n| n == ".git") {
+        return common.parent().map(|p| p.to_string_lossy().into_owned());
+    }
+    toplevel()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
 }
 
 /// Panes of one repo.
@@ -222,9 +253,13 @@ pub struct Span {
     pub tone: Tone,
 }
 
+/// A span of `text`, without control characters. Titles and status texts
+/// come from the programs in the panes: an escape sequence in them must not
+/// reach the terminal, where it could redraw the tree or change the terminal.
 fn span(text: impl Into<String>, tone: Tone) -> Span {
+    let text: String = text.into();
     Span {
-        text: text.into(),
+        text: text.chars().filter(|c| !c.is_control()).collect(),
         tone,
     }
 }
@@ -532,9 +567,12 @@ mod tests {
         let got = panes("s", &json!([p.clone()]), &[other, tag.clone()], NOW);
         assert_eq!(got[0].title, "Fix camera timeout");
         assert_eq!(got[0].prs.len(), 1);
-        // Renamed by hand since: the hand-made title wins.
+        // Renamed by hand since: the hand-made title wins, and the PRs go
+        // with the tag.
         p["title"] = json!("my own name");
-        assert_eq!(panes("s", &json!([p]), &[tag], NOW)[0].title, "my own name");
+        let renamed = &panes("s", &json!([p]), &[tag], NOW)[0];
+        assert_eq!(renamed.title, "my own name");
+        assert!(renamed.prs.is_empty());
     }
 
     #[test]
@@ -674,5 +712,41 @@ mod tests {
         let text: Vec<String> = rows(&repos, false, NOW).iter().map(Row::text).collect();
         assert_eq!(text[3], "         working · 2m  claude");
         assert_eq!(text[4], format!("         ↳ {}…  0s", "x".repeat(71)));
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_terminal() {
+        let mut p = pane_json(1, "/w/a", "NeedsYou", "needs approval: \u{1b}[2Jgone");
+        p["title"] = json!("evil\u{1b}]0;new title\u{7}");
+        let repos = group(panes("s", &json!([p]), &[], NOW), |c| Some(c.to_owned()));
+        for row in rows(&repos, false, NOW) {
+            assert!(
+                !row.text().chars().any(char::is_control),
+                "{:?}",
+                row.text()
+            );
+        }
+    }
+
+    #[test]
+    fn finds_the_repo_root() {
+        let no_toplevel = || -> Option<String> { panic!("not needed") };
+        // A checkout, and a worktree of it.
+        assert_eq!(
+            repo_root("/w/app/.git\n", false, no_toplevel).as_deref(),
+            Some("/w/app")
+        );
+        // A bare repo keeps its full name.
+        assert_eq!(
+            repo_root("/w/app.git", true, no_toplevel).as_deref(),
+            Some("/w/app.git")
+        );
+        // A submodule: its git folder sits in the parent's.
+        let sub = repo_root("/w/app/.git/modules/lib", false, || {
+            Some("/w/app/lib\n".into())
+        });
+        assert_eq!(sub.as_deref(), Some("/w/app/lib"));
+        assert_eq!(repo_root("", false, no_toplevel), None);
+        assert_eq!(repo_root("/w/x/gitdir", false, || None), None);
     }
 }

@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
-use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +21,7 @@ use serde_json::Value;
 
 use zellij_cockpit::pr::{self, PaneTag};
 use zellij_cockpit::process;
-use zellij_cockpit::tree::{self, Repo, Row, Target, Tone};
+use zellij_cockpit::tree::{self, Pane, Repo, Row, Target, Tone};
 
 const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -32,9 +31,18 @@ const REFRESH_EVERY: Duration = Duration::from_secs(2);
 fn main() {
     let once = std::env::args().skip(1).any(|a| a == "--once");
     if once || !std::io::stdout().is_terminal() {
-        let mut roots = HashMap::new();
-        let snapshot = Snapshot::read(&mut roots);
-        print(&snapshot.rows());
+        match Reader::default().read() {
+            Ok(snapshot) => {
+                for e in &snapshot.errors {
+                    eprintln!("cockpit-tree: {e}");
+                }
+                print(&snapshot.rows());
+            }
+            Err(e) => {
+                eprintln!("cockpit-tree: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     let terminal = ratatui::init();
@@ -51,67 +59,98 @@ struct Snapshot {
     repos: Vec<Repo>,
     many_sessions: bool,
     now: u64,
+    /// Sessions that could not be read this time. Their last panes are kept.
+    errors: Vec<String>,
 }
 
 impl Snapshot {
-    /// Read every session. `roots` caches the repo root of each folder: a
-    /// folder does not move to another repo while it is open.
-    fn read(roots: &mut HashMap<String, Option<String>>) -> Snapshot {
-        let now = now_ms();
-        let tags = tags();
-        let sessions = sessions();
-        let mut panes = Vec::new();
-        for session in &sessions {
-            let json = process::run(
-                "zellij",
-                &[
-                    "--session",
-                    session,
-                    "action",
-                    "list-panes",
-                    "--json",
-                    "--all",
-                ],
-                ZELLIJ_TIMEOUT,
-            )
-            .ok()
-            .and_then(|out| serde_json::from_str::<Value>(&out).ok());
-            if let Some(json) = json {
-                panes.extend(tree::panes(session, &json, &tags, now));
-            }
-        }
-        let repos = tree::group(panes, |cwd| {
-            roots
-                .entry(cwd.to_owned())
-                .or_insert_with(|| repo_root(cwd))
-                .clone()
-        });
-        Snapshot {
-            repos,
-            many_sessions: sessions.len() > 1,
-            now,
-        }
-    }
-
     fn rows(&self) -> Vec<Row> {
         tree::rows(&self.repos, self.many_sessions, self.now)
     }
 }
 
-fn sessions() -> Vec<String> {
-    process::run(
+/// Reads the sessions, and keeps what helps the next read.
+#[derive(Default)]
+struct Reader {
+    /// The repo root of each folder. Only found roots are kept, so a failed
+    /// lookup is tried again next time.
+    roots: HashMap<String, String>,
+    /// The last panes read from each session, shown again when a read fails:
+    /// one slow `zellij` call must not empty the tree.
+    last: HashMap<String, Vec<Pane>>,
+}
+
+impl Reader {
+    /// Fails only when the sessions cannot be listed at all.
+    fn read(&mut self) -> Result<Snapshot, String> {
+        let now = now_ms();
+        let tags = tags();
+        let sessions = sessions()?;
+        let mut panes = Vec::new();
+        let mut errors = Vec::new();
+        for session in &sessions {
+            match session_panes(session, &tags, now) {
+                Ok(read) => {
+                    self.last.insert(session.clone(), read.clone());
+                    panes.extend(read);
+                }
+                Err(e) => {
+                    errors.push(e);
+                    panes.extend(self.last.get(session).cloned().unwrap_or_default());
+                }
+            }
+        }
+        self.last.retain(|s, _| sessions.contains(s));
+        let roots = &mut self.roots;
+        let repos = tree::group(panes, |cwd| {
+            if let Some(root) = roots.get(cwd) {
+                return Some(root.clone());
+            }
+            let root = repo_root(cwd)?;
+            roots.insert(cwd.to_owned(), root.clone());
+            Some(root)
+        });
+        Ok(Snapshot {
+            repos,
+            many_sessions: sessions.len() > 1,
+            now,
+            errors,
+        })
+    }
+}
+
+fn sessions() -> Result<Vec<String>, String> {
+    let out = process::run(
         "zellij",
         &["list-sessions", "--short", "--no-formatting"],
         ZELLIJ_TIMEOUT,
     )
-    .map(|out| {
-        out.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect()
-    })
-    .unwrap_or_default()
+    .map_err(|e| format!("cannot list the zellij sessions: {e}"))?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn session_panes(session: &str, tags: &[PaneTag], now: u64) -> Result<Vec<Pane>, String> {
+    let out = process::run(
+        "zellij",
+        &[
+            "--session",
+            session,
+            "action",
+            "list-panes",
+            "--json",
+            "--all",
+        ],
+        ZELLIJ_TIMEOUT,
+    )
+    .map_err(|e| format!("cannot read session {session}: {e}"))?;
+    let json: Value =
+        serde_json::from_str(&out).map_err(|e| format!("cannot read session {session}: {e}"))?;
+    Ok(tree::panes(session, &json, tags, now))
 }
 
 fn tags() -> Vec<PaneTag> {
@@ -129,31 +168,25 @@ fn tags() -> Vec<PaneTag> {
         .collect()
 }
 
-/// The main checkout of the repo `cwd` is in, so worktrees group with it.
+/// The root the folder `cwd` groups under. See `tree::repo_root`.
 fn repo_root(cwd: &str) -> Option<String> {
     if cwd.is_empty() {
         return None;
     }
-    let out = process::run(
-        "git",
-        &[
-            "-C",
-            cwd,
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-        ],
-        GIT_TIMEOUT,
-    )
-    .ok()?;
-    let common = Path::new(out.trim());
-    let root = if common.file_name()? == ".git" {
-        common.parent()?.to_path_buf()
-    } else {
-        // A bare repo, like `app.git`: name the group after it.
-        common.with_extension("")
+    let git = |args: &[&str]| {
+        let mut all = vec!["-C", cwd, "rev-parse"];
+        all.extend_from_slice(args);
+        process::run("git", &all, GIT_TIMEOUT).ok()
     };
-    Some(root.to_string_lossy().into_owned())
+    let out = git(&[
+        "--path-format=absolute",
+        "--git-common-dir",
+        "--is-bare-repository",
+    ])?;
+    let mut lines = out.lines();
+    let common = lines.next()?;
+    let bare = lines.next() == Some("true");
+    tree::repo_root(common, bare, || git(&["--show-toplevel"]))
 }
 
 /// Print the whole tree in one write. A closed pipe, as with `| head`, is fine.
@@ -187,6 +220,8 @@ struct App {
     list: ListState,
     /// Shown in the footer until the next key: what a jump did, or why not.
     message: Option<String>,
+    /// Shown in the footer until a read works again: why it failed.
+    trouble: Option<String>,
     loaded: bool,
 }
 
@@ -194,12 +229,12 @@ impl App {
     fn run(mut self, mut terminal: DefaultTerminal) -> std::io::Result<()> {
         // Read the sessions on a thread: a slow `zellij` or `git` call must
         // never freeze the keys.
-        let (tx, rx) = mpsc::channel::<Snapshot>();
+        let (tx, rx) = mpsc::channel::<Result<Snapshot, String>>();
         let (wake, woken) = mpsc::channel::<()>();
         std::thread::spawn(move || {
-            let mut roots = HashMap::new();
+            let mut reader = Reader::default();
             loop {
-                if tx.send(Snapshot::read(&mut roots)).is_err() {
+                if tx.send(reader.read()).is_err() {
                     return;
                 }
                 // Refresh on time, or right away when asked.
@@ -210,9 +245,22 @@ impl App {
             }
         });
 
+        // Jumping and opening a PR run on threads too, and report back here.
+        let (done, results) = mpsc::channel::<String>();
+
         loop {
-            while let Ok(snapshot) = rx.try_recv() {
-                self.show(snapshot.rows());
+            while let Ok(read) = rx.try_recv() {
+                match read {
+                    Ok(snapshot) => {
+                        self.trouble = snapshot.errors.first().cloned();
+                        self.show(snapshot.rows());
+                    }
+                    // Keep the last rows: they are better than nothing.
+                    Err(e) => self.trouble = Some(e),
+                }
+            }
+            while let Ok(result) = results.try_recv() {
+                self.message = Some(result);
             }
             terminal.draw(|frame| self.draw(frame))?;
             let deadline = Instant::now() + Duration::from_millis(200);
@@ -240,8 +288,8 @@ impl App {
                     KeyCode::End | KeyCode::Char('G') => {
                         self.select(tree::step(&self.rows, None, false));
                     }
-                    KeyCode::Enter => self.jump(),
-                    KeyCode::Char('o') => self.open_pr(),
+                    KeyCode::Enter => self.jump(&done),
+                    KeyCode::Char('o') => self.open_pr(&done),
                     KeyCode::Char('r') => {
                         let _ = wake.send(());
                     }
@@ -278,29 +326,30 @@ impl App {
         }
     }
 
-    fn jump(&mut self) {
+    fn jump(&mut self, done: &mpsc::Sender<String>) {
         let Some(target) = self.target().cloned() else {
             return;
         };
-        self.message = Some(match jump(&target) {
-            Ok(()) => format!("jumped to {} pane {}", target.session, target.pane),
-            Err(e) => format!("cannot jump: {e}"),
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(match jump(&target) {
+                Ok(()) => format!("jumped to {} pane {}", target.session, target.pane),
+                Err(e) => format!("cannot jump: {e}"),
+            });
         });
     }
 
-    fn open_pr(&mut self) {
+    fn open_pr(&mut self, done: &mpsc::Sender<String>) {
         let Some(url) = self.target().and_then(|t| t.url.clone()) else {
             self.message = Some("select a PR row to open it".to_owned());
             return;
         };
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        self.message = Some(match process::run(opener, &[&url], ZELLIJ_TIMEOUT) {
-            Ok(_) => format!("opened {url}"),
-            Err(e) => format!("cannot open the PR: {e}"),
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(match open(&url) {
+                Ok(()) => format!("opened {url}"),
+                Err(e) => format!("cannot open the PR: {e}"),
+            });
         });
     }
 
@@ -326,16 +375,18 @@ impl App {
             frame.render_stateful_widget(list, body, &mut self.list);
         }
         let help = "↑↓ move · enter jump · o open PR · r refresh · q quit";
-        let text = match &self.message {
-            Some(m) => Line::from(vec![
-                Span::styled(m.clone(), Style::new().fg(Color::Yellow)),
-                Span::styled(
-                    format!("   {help}"),
-                    Style::new().add_modifier(Modifier::DIM),
-                ),
-            ]),
-            None => Line::styled(help, Style::new().add_modifier(Modifier::DIM)),
-        };
+        let mut spans = Vec::new();
+        if let Some(m) = &self.message {
+            spans.push(Span::styled(
+                format!("{m}   "),
+                Style::new().fg(Color::Yellow),
+            ));
+        }
+        if let Some(t) = &self.trouble {
+            spans.push(Span::styled(format!("{t}   "), Style::new().fg(Color::Red)));
+        }
+        spans.push(Span::styled(help, Style::new().add_modifier(Modifier::DIM)));
+        let text = Line::from(spans);
         frame.render_widget(Paragraph::new(text), footer);
     }
 }
@@ -380,6 +431,30 @@ fn jump(target: &Target) -> Result<(), String> {
         ],
     };
     process::run("zellij", &args, ZELLIJ_TIMEOUT).map(|_| ())
+}
+
+/// Open `url` in the browser. Not through `process::run`: the opener can
+/// leave the browser running with its output, and `run` would wait for it,
+/// then kill it. Its own process group keeps the browser alive after we quit.
+fn open(url: &str) -> Result<(), String> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut command = std::process::Command::new(opener);
+    command
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    match command.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{opener} {status}")),
+        Err(e) => Err(format!("{opener}: {e}")),
+    }
 }
 
 fn now_ms() -> u64 {

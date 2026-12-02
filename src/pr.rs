@@ -706,6 +706,23 @@ mod tests {
         assert_eq!(summarize(&serde_json::json!(null)), None);
     }
 
+    /// Is the lock at `path` free, at most 2 seconds after it was dropped?
+    /// Other tests start processes, and a new process holds a copy of every
+    /// open file, locks included, until it starts its own program. So a lock
+    /// can stay held for a moment after this process lets go of it.
+    fn frees_up(path: &Path) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if Lock::try_acquire(path).unwrap().is_some() {
+                return true;
+            }
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn a_tag_added_while_the_watcher_stops_is_still_watched() {
         use std::cell::Cell;
@@ -736,7 +753,7 @@ mod tests {
         );
         assert_eq!(ticks.get(), 1, "the new tag was never refreshed");
         // And the watcher let go of the lock when it stopped.
-        assert!(Lock::try_acquire(&path).unwrap().is_some());
+        assert!(frees_up(&path));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -787,7 +804,7 @@ mod tests {
         assert!(held.is_some());
         assert!(Lock::try_acquire(&watch).unwrap().is_none());
         drop(held);
-        assert!(Lock::try_acquire(&watch).unwrap().is_some());
+        assert!(frees_up(&watch));
         let _ = fs::remove_dir_all(dir);
     }
 }

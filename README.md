@@ -226,7 +226,7 @@ program - a build from inside your editor, for example - is invisible to it.
 
 ## Build & install
 
-Requires Rust 1.85+ (edition 2024), the `wasm32-wasip1` target
+Requires Rust 1.88+ (edition 2024), the `wasm32-wasip1` target
 (`rustup target add wasm32-wasip1`), [`just`](https://github.com/casey/just),
 and Zellij.
 
