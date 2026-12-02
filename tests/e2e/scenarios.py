@@ -14,7 +14,7 @@ import shutil
 from collections.abc import Callable
 
 from fixture import DARK, ENV, GUIDE, RATE, RETRY, office, pr_url, tag
-from kit import Failure, World, flock
+from kit import Failure, World, flock, kdl
 
 SCENARIOS: dict[str, Callable[[World], None]] = {}
 
@@ -447,6 +447,12 @@ def pr_tags_and_notify(w: World) -> None:
     poke(w)
     w.run(["cockpit-pr", "refresh"], timeout=60)
     w.wait(lambda: title() == GUIDE, 15, "the pane name to come back")
+    # The title comes from the fake claude again, not from a name we set:
+    # a name set now would freeze it.
+    check(
+        f"name={kdl(GUIDE)}" not in w.zellij("dump-layout"),
+        "the pane got a fixed name",
+    )
     w.wait(lambda: len(events(w)) == 3, 15, "the merged event")
     merged = events(w)[-1]
     check(
@@ -456,3 +462,42 @@ def pr_tags_and_notify(w: World) -> None:
     tags = list((w.cache / "zellij-cockpit" / "prs").glob("*.json"))
     check(tags == [], f"the tag file stays: {tags}")
     w.wait_gone("PR #212")
+
+
+@scenario
+def pr_keeps_hand_name(w: World) -> None:
+    """A pane named by hand gets that name back once its PR is merged."""
+    office(w)
+    w.start()
+    # Name the pane by hand, with the keys: Ctrl+p, then c, then the name.
+    w.zellij("go-to-tab-name", "ashgrove-docs")
+    w.wait(lambda: w.tab_name() == "ashgrove-docs", 10, "the ashgrove-docs tab")
+    w.wait(lambda: w.pane(GUIDE)["is_focused"], 10, "the pane to have focus")
+    pane = w.pane(GUIDE)["id"]
+    w.keys("C-p")
+    w.type("c")
+    w.type("Fix camera")
+    w.keys("Enter")
+
+    def title() -> str:
+        return next(
+            p["title"] for p in w.panes() if p["id"] == pane and not p["is_plugin"]
+        )
+
+    w.wait(lambda: title() == "Fix camera", 10, "the name set by hand")
+
+    w.pr_answer(212, ci="PENDING")
+    tag(w, "Fix camera", "ashgrove-docs", 212)
+    w.wait(lambda: title() == "#212 CI… · Fix camera", 15, "the CI… badge")
+
+    w.pr_answer(212, state="MERGED")
+    poke(w)
+    w.run(["cockpit-pr", "refresh"], timeout=60)
+    w.wait(
+        lambda: not list((w.cache / "zellij-cockpit" / "prs").glob("*.json")),
+        15,
+        "the tag file to go",
+    )
+    # The fake claude still sets its own title: only the name set by hand
+    # can show "Fix camera".
+    check(title() == "Fix camera", f"the pane shows {title()!r}, not 'Fix camera'")

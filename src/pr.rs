@@ -79,6 +79,13 @@ pub struct PaneTag {
     pub pane: u32,
     /// The pane title before we tagged it.
     pub base: String,
+    /// True when `base` was the pane's name, set by hand or by the layout,
+    /// and not the title its program set. Once the PRs are done, a name
+    /// comes back with `rename-pane`. A program title comes back with
+    /// `undo-rename-pane`, which takes our name away, so the program's
+    /// title shows again and keeps changing. See `is_pane_name`.
+    #[serde(default)]
+    pub named: bool,
     pub prs: Vec<Pr>,
     /// The name we gave the pane. If the pane shows something else, someone
     /// renamed it (or the pane id was reused), so we leave it alone.
@@ -545,6 +552,46 @@ pub fn parse_pr_url(url: &str) -> Option<Pr> {
         ),
         number,
     ))
+}
+
+/// Whether `title`, what zellij shows for a pane of the tab `tab`, is the
+/// pane's name: set by hand (`rename-pane`, or Ctrl+p then c) or by the
+/// layout. Else it is the title the pane's program set, as Claude Code does.
+/// `layout` is the output of `zellij action dump-layout`. None when it
+/// cannot be read.
+///
+/// zellij 0.46 shows a pane's name when it has one, and the program's title
+/// otherwise. `list-panes --json` does not say which. `dump-layout` writes
+/// `name=` on a pane only when it has a name, but gives no pane ids. So this
+/// looks for a pane with that name in a tab with that name. A program title
+/// equal to a name another pane of such a tab has would count as a name.
+pub fn is_pane_name(layout: &str, tab: &str, title: &str) -> Option<bool> {
+    let doc: kdl::KdlDocument = layout.parse().ok()?;
+    let text = |node: &kdl::KdlNode, key: &str| {
+        node.get(key)
+            .and_then(|e| e.value().as_string())
+            .map(str::to_owned)
+    };
+    fn has_pane(doc: &kdl::KdlDocument, found: &dyn Fn(&kdl::KdlNode) -> bool) -> bool {
+        doc.nodes().iter().any(|n| {
+            (n.name().value() == "pane" && found(n))
+                || n.children().is_some_and(|c| has_pane(c, found))
+        })
+    }
+    let layout = doc
+        .nodes()
+        .iter()
+        .find(|n| n.name().value() == "layout")?
+        .children()?;
+    let named = |n: &kdl::KdlNode| text(n, "name").as_deref() == Some(title);
+    Some(
+        layout
+            .nodes()
+            .iter()
+            .filter(|n| n.name().value() == "tab" && text(n, "name").as_deref() == Some(tab))
+            .filter_map(|t| t.children())
+            .any(|panes| has_pane(panes, &named)),
+    )
 }
 
 /// The pane's own text is cut to this many characters. The PR part matters
@@ -2011,5 +2058,75 @@ mod tests {
         drop(held);
         assert!(frees_up(&watch));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// What `zellij action dump-layout` printed in the E2E world, cut down.
+    const DUMPED: &str = r#"layout {
+    cwd "/home/me"
+    tab name="cockpit" focus=true hide_floating_panes=true {
+        pane size=1 borderless=true {
+            plugin location="zellij:tab-bar"
+        }
+        pane command="/bin/cockpit-tree" name="cockpit-tree" focus=true
+    }
+    tab name="mossgate-web" hide_floating_panes=true {
+        pane split_direction="vertical" {
+            pane command="/bin/claude" name="Fix \"camera\"" cwd="code/mossgate-web" {
+                args "--resume" "c-1"
+                start_suspended true
+            }
+            pane command="/bin/claude" cwd="code/mossgate-web" {
+                start_suspended true
+            }
+        }
+        floating_panes {
+            pane command="htop" name="Watch it" x=10 y=5
+        }
+    }
+    new_tab_template {
+        pane name="Rewrite the guide"
+    }
+}
+"#;
+
+    #[test]
+    fn a_name_set_by_hand_or_by_the_layout_is_a_pane_name() {
+        assert_eq!(
+            is_pane_name(DUMPED, "mossgate-web", "Fix \"camera\""),
+            Some(true)
+        );
+        assert_eq!(is_pane_name(DUMPED, "cockpit", "cockpit-tree"), Some(true));
+        // Floating panes count too.
+        assert_eq!(is_pane_name(DUMPED, "mossgate-web", "Watch it"), Some(true));
+    }
+
+    #[test]
+    fn a_program_title_is_not_a_pane_name() {
+        // A pane without `name=` shows its program's title.
+        assert_eq!(
+            is_pane_name(DUMPED, "mossgate-web", "Rewrite the guide"),
+            Some(false)
+        );
+        // A name in another tab, or in a template, is not this pane's.
+        assert_eq!(
+            is_pane_name(DUMPED, "mossgate-web", "cockpit-tree"),
+            Some(false)
+        );
+        assert_eq!(is_pane_name(DUMPED, "gone", "Fix \"camera\""), Some(false));
+    }
+
+    #[test]
+    fn a_layout_that_cannot_be_read_says_so() {
+        assert_eq!(is_pane_name("layout {", "t", "x"), None);
+        assert_eq!(is_pane_name("", "t", "x"), None);
+    }
+
+    #[test]
+    fn a_tag_saved_before_named_existed_restores_as_before() {
+        let tag: PaneTag = serde_json::from_str(
+            r#"{"session":"s","pane":3,"base":"Fix camera","prs":[],"applied":"x"}"#,
+        )
+        .unwrap();
+        assert!(!tag.named);
     }
 }

@@ -454,7 +454,7 @@ mod tests {
             base: "Fix login".into(),
             prs: vec![pr, fresh],
             applied: "#453 Fix login".into(),
-            checked_at: 0,
+            ..Default::default()
         }];
         let panes = tree::panes("work", &json!([needs, done, old]), &tags, NOW);
         let repos = tree::group(panes, |cwd| Some(cwd.to_owned()));

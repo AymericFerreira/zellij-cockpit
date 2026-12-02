@@ -120,7 +120,8 @@ fn opened() -> bool {
         log("cannot take the tag lock");
         return false;
     };
-    let Some(title) = pane_title(&session, pane) else {
+    let panes = panes(&session).unwrap_or_default();
+    let Some(title) = title_in(&panes, pane) else {
         log(&format!("{session}/{pane}: cannot read the pane title"));
         return false;
     };
@@ -132,6 +133,7 @@ fn opened() -> bool {
         _ => PaneTag {
             session: session.clone(),
             pane,
+            named: is_named(&session, &panes, pane, &title),
             base: title,
             ..Default::default()
         },
@@ -289,7 +291,13 @@ fn refresh() -> Vec<JoinHandle<()>> {
 fn update_pane(path: &Path, mut tag: PaneTag) {
     let pane = tag.pane.to_string();
     if tag.prs.is_empty() {
-        if zellij(&tag.session, &["undo-rename-pane", "--pane-id", &pane]).is_some() {
+        // The name the pane had, or no name, so its program's title shows.
+        let restored = if tag.named {
+            rename(&tag.session, tag.pane, &tag.base)
+        } else {
+            zellij(&tag.session, &["undo-rename-pane", "--pane-id", &pane]).is_some()
+        };
+        if restored {
             log(&format!(
                 "{}/{}: all PRs done, name restored",
                 tag.session, tag.pane
@@ -336,8 +344,24 @@ fn rename(session: &str, pane: u32, name: &str) -> bool {
     .is_some()
 }
 
-fn pane_title(session: &str, pane: u32) -> Option<String> {
-    title_in(&panes(session)?, pane)
+/// Whether `title`, what the pane shows, is its name, set by hand or by the
+/// layout, and not its program's title. See `pr::is_pane_name`. When zellij
+/// cannot tell, false: the pane then gets `undo-rename-pane`, as before.
+fn is_named(session: &str, panes: &[Value], pane: u32, title: &str) -> bool {
+    let Some(tab) = tab_in(panes, pane) else {
+        log(&format!(
+            "{session}/{pane}: no tab, taking the title as the program's"
+        ));
+        return false;
+    };
+    let named =
+        zellij(session, &["dump-layout"]).and_then(|layout| pr::is_pane_name(&layout, &tab, title));
+    named.unwrap_or_else(|| {
+        log(&format!(
+            "{session}/{pane}: cannot read the layout, taking the title as the program's"
+        ));
+        false
+    })
 }
 
 /// Every pane of the session, in every tab.
