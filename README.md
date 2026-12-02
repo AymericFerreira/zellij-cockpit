@@ -176,7 +176,8 @@ What it cannot keep:
 - Panes and tabs without Claude Code are not reopened.
 - Background Claude sessions are not in a pane, so it does not reopen them.
   The plan lists each one with the command to resume it.
-- The exact pane sizes. zellij splits a tab with two panes in its own way.
+- The exact pane sizes.
+  zellij splits a tab with two panes in its own way.
 
 How it works:
 

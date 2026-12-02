@@ -32,7 +32,9 @@ const CLIENT_WAIT: Duration = Duration::from_secs(60);
 /// The pause after the client attached, so the default layout is up.
 const SETTLE: Duration = Duration::from_secs(2);
 /// The pause between two new panes, so zellij is not flooded.
-const BETWEEN: Duration = Duration::from_millis(500);
+const BETWEEN: Duration = Duration::from_secs(1);
+/// Killing a session whose server is in trouble can be slow.
+const KILL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const USAGE: &str = "\
 Usage:
@@ -211,12 +213,31 @@ fn go(record: &Record, saved: &Path) -> ! {
     let session = &record.session;
     println!("\nRestarting '{session}'...");
     // Both fail when the session is already gone. That is fine.
-    let _ = process::run("zellij", &["kill-session", session], ZELLIJ_TIMEOUT);
+    let _ = process::run("zellij", &["kill-session", session], KILL_TIMEOUT);
     let _ = process::run(
         "zellij",
         &["delete-session", "--force", session],
-        ZELLIJ_TIMEOUT,
+        KILL_TIMEOUT,
     );
+    // If the old session survived, the attach below would join it, and the
+    // reopen step would close its tabs. Stop here instead.
+    match process::run(
+        "zellij",
+        &["list-sessions", "--no-formatting"],
+        ZELLIJ_TIMEOUT,
+    ) {
+        Ok(out) if !restart::is_listed(&out, session) => {}
+        Ok(_) => fail(&format!(
+            "'{session}' is still there after kill-session and delete-session. \
+             Nothing was reopened. Kill it yourself, then run: cockpit-restart --go --from {}",
+            saved.display()
+        )),
+        // zellij fails to list when no session is left at all.
+        Err(e) if e.contains("No active zellij sessions found") => {}
+        Err(e) => fail(&format!(
+            "cannot check that '{session}' is gone: {e}. Nothing was reopened."
+        )),
+    }
 
     // The background copy writes to a log: the client owns this terminal.
     let log_path = state_dir()

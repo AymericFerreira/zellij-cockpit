@@ -345,6 +345,14 @@ pub fn tab_ids(list_tabs: &Value) -> Vec<u64> {
         .collect()
 }
 
+/// True when `zellij list-sessions --no-formatting` lists `session`. Each
+/// line is a name, then details like `[Created 2m ago]`.
+pub fn is_listed(list_sessions: &str, session: &str) -> bool {
+    list_sessions
+        .lines()
+        .any(|l| l == session || l.starts_with(&format!("{session} ")))
+}
+
 /// True when `zellij action list-clients` shows a client. Its output is a
 /// header line, then one line per client.
 pub fn has_client(list_clients: &str) -> bool {
@@ -724,6 +732,17 @@ mod tests {
                 "exec claude --resume c-1"
             ]
         );
+    }
+
+    #[test]
+    fn a_session_is_listed_by_its_exact_name() {
+        let out = "cockpit [Created 9days ago] (current)\n\
+                   work-2 [Created 1h ago] (EXITED - attach to resurrect)\n";
+        assert!(is_listed(out, "cockpit"));
+        assert!(is_listed(out, "work-2"));
+        assert!(!is_listed(out, "work"));
+        assert!(!is_listed(out, "cock"));
+        assert!(!is_listed("", "cockpit"));
     }
 
     #[test]
