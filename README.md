@@ -116,8 +116,10 @@ On a narrow window, the preview goes under the tree.
 
 When the selected pane waits on a numbered choice, such as Claude Code's permission prompt, the preview title shows `→ answer`.
 Press `→` to see the question and its choices, pick one with `↑` `↓` and `Enter`, or press its number.
-The tree reads the pane again before it presses the key, and presses it only if the same question is still on screen.
-So a question that changed in the meantime is never answered by mistake.
+The tree reads the pane again right before it presses the key, and presses it only if the same question is still on screen.
+Then it waits up to 5 seconds for the question to go away, and says what happened.
+zellij cannot read a pane and press a key in one step, so a new question that appears in the few milliseconds between that last read and the key press could still get it.
+Only choices 1 to 9 can be answered from the tree.
 
 It refreshes every 2 seconds. Keys:
 

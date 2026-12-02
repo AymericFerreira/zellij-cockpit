@@ -255,8 +255,9 @@ struct App {
     answering: Option<Answer>,
     /// An answer is being pressed. Only one at a time.
     pressing: bool,
-    /// `→` came before the selected pane was read: answer once it is.
-    answer_wanted: bool,
+    /// `→` came before this pane was read: answer once it is, if it is
+    /// still the selected one.
+    answer_wanted: Option<PaneKey>,
 }
 
 /// What the preview read from a pane.
@@ -360,8 +361,10 @@ impl App {
             }
             while let Ok((pane, read)) = reads.try_recv() {
                 if self.previewing.as_ref() == Some(&pane) {
+                    let wanted = self.answer_wanted.as_ref() == Some(&pane);
                     self.preview = Some((pane, read));
-                    if std::mem::take(&mut self.answer_wanted) {
+                    if wanted {
+                        self.answer_wanted = None;
                         self.start_answer();
                     }
                 }
@@ -370,11 +373,21 @@ impl App {
                 .target()
                 .filter(|_| self.preview_on)
                 .map(|t| (t.session.clone(), t.pane));
+            // A `→` or an open answer belongs to one pane. When a refresh
+            // moves the selection away from it, drop it: the key must never
+            // go to a pane you do not see.
+            let selected_key = self.target().map(|t| (t.session.clone(), t.pane));
+            if self.answer_wanted.is_some() && self.answer_wanted != selected_key {
+                self.answer_wanted = None;
+            }
+            if !self.pressing
+                && let Some(answer) = &self.answering
+                && selected_key.as_ref() != Some(&answer.pane)
+            {
+                self.answering = None;
+                self.message = Some("the pane moved or closed, answer it again".to_owned());
+            }
             if selected != self.previewing {
-                // A `→` for the pane you left is not for this one.
-                if self.answering.is_none() && self.previewing.is_some() {
-                    self.answer_wanted = false;
-                }
                 self.previewing = selected.clone();
                 let _ = want.send(selected);
             }
@@ -499,16 +512,23 @@ impl App {
             (Some(want), Some((pane, read))) if pane == want => Some(read),
             _ => None,
         };
-        if read.is_none() && self.target().is_some() {
+        if read.is_none() {
             // Still reading the pane, or the preview is hidden: show it, and
             // answer when the read arrives.
-            self.preview_on = true;
-            self.answer_wanted = true;
+            if let Some(t) = self.target() {
+                self.answer_wanted = Some((t.session.clone(), t.pane));
+                self.preview_on = true;
+            }
             return;
         }
-        let dialog = read
-            .and_then(|r| r.as_ref().ok())
-            .and_then(|r| r.dialog.clone());
+        let dialog = match read {
+            Some(Err(e)) => {
+                self.message = Some(preview::printable(&format!("cannot read the pane: {e}")));
+                return;
+            }
+            Some(Ok(r)) => r.dialog.clone(),
+            None => None,
+        };
         match (self.previewing.clone(), dialog) {
             (Some(pane), Some(dialog)) if !dialog.choices.is_empty() => {
                 self.preview_on = true;
@@ -555,6 +575,11 @@ impl App {
         let Some(answer) = &self.answering else {
             return;
         };
+        if answer.choice >= 9 {
+            self.message =
+                Some("only choices 1 to 9 can be answered here, answer it in the pane".to_owned());
+            return;
+        }
         if self.pressing {
             self.message = Some("still answering".to_owned());
             return;
@@ -568,8 +593,7 @@ impl App {
         let done = done.clone();
         std::thread::spawn(move || {
             let _ = done.send(Done::Answer(match press_choice(&pane, &dialog, number) {
-                Ok(choice) => format!("answered \"{choice}\""),
-                Err(e) => format!("not answered: {e}"),
+                Ok(message) | Err(message) => message,
             }));
         });
     }
@@ -655,9 +679,13 @@ impl App {
             (&self.previewing, &self.preview),
             (Some(want), Some((pane, Ok(read)))) if pane == want && read.dialog.is_some()
         );
-        let title = self
-            .previewing
+        // The answer view is about its own pane, whatever is selected.
+        let shown = self
+            .answering
             .as_ref()
+            .map(|a| &a.pane)
+            .or(self.previewing.as_ref());
+        let title = shown
             .and_then(|pane| self.about.get(pane))
             .map(|about| match (&self.answering, asks) {
                 (Some(_), _) => format!(" answer · {about} "),
@@ -712,7 +740,11 @@ impl App {
             .map(Line::from)
             .collect();
         lines.push(Line::from(""));
+        let mut selected = 0..0;
         for (i, choice) in answer.dialog.choices.iter().enumerate() {
+            if i == answer.choice {
+                selected.start = lines.len();
+            }
             let text = format!(
                 "{} {}. {choice}",
                 if i == answer.choice { "❯" } else { " " },
@@ -726,6 +758,9 @@ impl App {
             for row in preview::wrap(&[text], width) {
                 lines.push(Line::from(Span::styled(row, style)));
             }
+            if i == answer.choice {
+                selected.end = lines.len();
+            }
         }
         lines.push(Line::from(""));
         let keys = if self.pressing {
@@ -737,9 +772,19 @@ impl App {
             keys,
             Style::new().add_modifier(Modifier::DIM),
         )));
-        // Keep the choices in view: drop lines from the top when it is too long.
-        let skip = lines.len().saturating_sub(area.height as usize);
-        frame.render_widget(Paragraph::new(lines.split_off(skip)), area);
+        // When it is too long, drop lines from the top, but always keep the
+        // highlighted choice in view: Enter sends that one.
+        let height = area.height as usize;
+        let mut skip = lines.len().saturating_sub(height);
+        if selected.start < skip {
+            skip = selected.start;
+        }
+        if selected.end > skip + height {
+            skip = selected.end.saturating_sub(height);
+        }
+        let mut lines = lines.split_off(skip.min(lines.len()));
+        lines.truncate(height);
+        frame.render_widget(Paragraph::new(lines), area);
     }
 }
 
@@ -761,16 +806,27 @@ fn about(repos: &[Repo]) -> HashMap<PaneKey, String> {
 
 /// The screen of a pane, cut to what is worth showing.
 fn read_pane(pane: &PaneKey) -> Result<PaneRead, String> {
-    dump_pane(pane).map(|screen| PaneRead {
+    let screen = dump_pane(pane, false)?;
+    Ok(PaneRead {
         lines: preview::screen_lines(&screen),
-        dialog: preview::dialog(&screen),
+        dialog: dialog_in(pane, &screen)?,
     })
 }
 
-/// The text on a pane's screen.
-fn dump_pane((session, pane): &PaneKey) -> Result<String, String> {
+/// The dialog `screen` waits on. A long dialog in a short pane has its top
+/// scrolled off the screen: then it is read from the scrollback.
+fn dialog_in(pane: &PaneKey, screen: &str) -> Result<Option<preview::Dialog>, String> {
+    match preview::dialog(screen) {
+        Some(dialog) => Ok(Some(dialog)),
+        None if preview::ends_like_a_dialog(screen) => Ok(preview::dialog(&dump_pane(pane, true)?)),
+        None => Ok(None),
+    }
+}
+
+/// The text on a pane's screen, with its scrollback when `full`.
+fn dump_pane((session, pane): &PaneKey, full: bool) -> Result<String, String> {
     let pane = format!("terminal_{pane}");
-    let args = [
+    let mut args = vec![
         "--session",
         session.as_str(),
         "action",
@@ -778,22 +834,30 @@ fn dump_pane((session, pane): &PaneKey) -> Result<String, String> {
         "--pane-id",
         pane.as_str(),
     ];
+    if full {
+        args.push("--full");
+    }
     process::run("zellij", &args, ZELLIJ_TIMEOUT)
 }
 
-/// Time for a pane to draw its next screen after a key press.
-const SETTLE: Duration = Duration::from_millis(1500);
+/// How long to wait for a pane to show what an answer did.
+const SETTLE: Duration = Duration::from_secs(5);
 
 /// Press choice `number` in `pane`, only if it still shows `seen`: the
 /// question may have changed since you read it, and the key would then
-/// answer another one. Returns the choice's text.
+/// answer another one. zellij cannot read and press in one step, so this
+/// reads right before it presses. Returns what happened, as a message.
 fn press_choice(pane: &PaneKey, seen: &preview::Dialog, number: usize) -> Result<String, String> {
     let choice = seen
         .choices
         .get(number.wrapping_sub(1))
-        .ok_or_else(|| format!("choose a number from 1 to {}", seen.choices.len()))?;
-    if preview::dialog(&dump_pane(pane)?).as_ref() != Some(seen) {
-        return Err("the question on screen changed, look again".to_owned());
+        .filter(|_| number <= 9)
+        .ok_or_else(|| "only choices 1 to 9 can be answered here".to_owned())?;
+    let now = dump_pane(pane, false)
+        .and_then(|screen| dialog_in(pane, &screen))
+        .map_err(|e| format!("not answered, cannot read the pane: {e}"))?;
+    if now.as_ref() != Some(seen) {
+        return Err("not answered: the question on screen changed, look again".to_owned());
     }
     let id = format!("terminal_{}", pane.1);
     let key = number.to_string();
@@ -806,14 +870,36 @@ fn press_choice(pane: &PaneKey, seen: &preview::Dialog, number: usize) -> Result
         id.as_str(),
         key.as_str(),
     ];
-    process::run("zellij", &args, ZELLIJ_TIMEOUT)?;
-    std::thread::sleep(SETTLE);
-    if preview::dialog(&dump_pane(pane)?).as_ref() == Some(seen) {
+    if let Err(e) = process::run("zellij", &args, ZELLIJ_TIMEOUT) {
         return Err(format!(
-            "{number} was pressed, but the question is still on screen"
+            "cannot tell if {number} reached the pane, look at it: {e}"
         ));
     }
-    Ok(choice.clone())
+    // Watch the pane until the question goes away. A slow pane or a failed
+    // read is not a failed answer: keep looking until SETTLE.
+    let deadline = Instant::now() + SETTLE;
+    let mut last = Err(String::new());
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(300));
+        last = dump_pane(pane, false).and_then(|screen| dialog_in(pane, &screen));
+        match &last {
+            Ok(None) => return Ok(format!("answered \"{choice}\"")),
+            Ok(Some(other)) if other != seen => {
+                return Ok(format!(
+                    "answered \"{choice}\", and it asks something else now"
+                ));
+            }
+            _ => {}
+        }
+    }
+    match last {
+        Err(e) => Err(format!(
+            "pressed {number}, but cannot read the pane to check: {e}"
+        )),
+        _ => Err(format!(
+            "pressed {number}, but the question is still on screen"
+        )),
+    }
 }
 
 fn style(tone: Tone) -> Style {

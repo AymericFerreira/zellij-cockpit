@@ -231,12 +231,21 @@ pub fn dialog(dump: &str) -> Option<Dialog> {
     })
 }
 
+/// The screen ends like a dialog ("Esc to cancel"). When `dialog` finds
+/// none there, its top scrolled off the screen: read the scrollback too.
+pub fn ends_like_a_dialog(dump: &str) -> bool {
+    dump.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .is_some_and(|l| l.contains("Esc to cancel"))
+}
+
 /// `1. Yes` or `❯ 1. Yes` as (1, "Yes").
 fn choice(line: &str) -> Option<(usize, &str)> {
     let line = line.strip_prefix('❯').map_or(line, str::trim_start);
-    let mut chars = line.chars();
-    let number = chars.next()?.to_digit(10)? as usize;
-    let rest = chars.as_str().strip_prefix('.')?;
+    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let number = line[..digits].parse().ok()?;
+    let rest = line[digits..].strip_prefix('.')?;
     let text = rest.trim_start();
     (text.len() < rest.len() && !text.is_empty()).then_some((number, text))
 }
@@ -340,6 +349,29 @@ mod tests {
         );
         let other = BASH_DIALOG.replace("git push origin main\n", "git push --force\n");
         assert_ne!(dialog(BASH_DIALOG), dialog(&other));
+    }
+
+    #[test]
+    fn a_dialog_cut_at_the_top_ends_like_one() {
+        let cut = BASH_DIALOG.split_once("╌\n").unwrap().1;
+        assert_eq!(dialog(cut), None);
+        assert!(ends_like_a_dialog(cut));
+        assert!(!ends_like_a_dialog("● Done.\n❯\n"));
+    }
+
+    #[test]
+    fn choices_from_ten_on_are_their_own_choices() {
+        let mut text = format!("{RULE}\n Pick one\n");
+        for n in 1..=11 {
+            text.push_str(&format!(
+                " {}{n}. option {n}\n",
+                if n == 1 { "❯ " } else { "  " }
+            ));
+        }
+        text.push_str("\n Esc to cancel\n");
+        let d = dialog(&text).unwrap();
+        assert_eq!(d.choices.len(), 11);
+        assert_eq!(d.choices[9], "option 10");
     }
 
     #[test]
