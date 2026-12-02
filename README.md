@@ -146,6 +146,10 @@ Only choices 1 to 9 can be answered from the tree.
 PR links and the http and https links in the preview are clickable, also when the text is cut or wrapped.
 A click opens the browser of the computer you sit at, so it works from a Mac attached over SSH.
 Your terminal must support OSC 8 hyperlinks, and decides which click opens one, often Cmd+click on a Mac or Ctrl+click on Linux.
+Inside zellij, also hold Shift: zellij takes the mouse, so the terminal sends it the plain click, and zellij does not open links.
+With Shift, the terminal handles the click itself.
+In Ghostty on a Mac, that is Shift+Cmd+click.
+It does not work if your Ghostty config sets `mouse-shift-capture = true`.
 Only plain links get through: http or https, made of printable ASCII, without `;`.
 zellij links the other URLs it sees on screen on its own.
 
