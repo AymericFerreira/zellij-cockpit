@@ -57,6 +57,8 @@ pub struct Pane {
     pub session: String,
     pub id: u32,
     pub tab: String,
+    /// The tab's place in its session, from 0. None when zellij does not say.
+    pub tab_position: Option<u32>,
     /// The pane's own title, without the PR tag `cockpit-pr` puts in front.
     pub title: String,
     pub cwd: String,
@@ -137,6 +139,7 @@ pub fn panes(session: &str, json: &Value, tags: &[PaneTag], now_ms: u64) -> Vec<
                 session: session.to_owned(),
                 id,
                 tab: p["tab_name"].as_str().unwrap_or("").to_owned(),
+                tab_position: p["tab_position"].as_u64().map(|t| t as u32),
                 title: one_line(&title),
                 cwd: p["pane_cwd"].as_str().unwrap_or("").to_owned(),
                 app,
