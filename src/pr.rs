@@ -7,6 +7,7 @@
 //! This module holds the pure parts (parsing and naming) and the state file.
 //! The zellij and gh calls live in `src/bin/pr.rs`.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -73,6 +74,31 @@ impl PaneTag {
         }
         self.prs.push(pr);
         true
+    }
+
+    /// Take the new state of each PR, keyed by URL. A merged or closed PR
+    /// leaves the tag. A PR with no entry (`gh` failed) keeps its old badges.
+    /// Returns what changed, for the log.
+    ///
+    /// When no PR is left, the pane gets its old name back: see `update_pane`
+    /// in `src/bin/pr.rs`.
+    pub fn apply(&mut self, statuses: &HashMap<String, PrStatus>) -> Vec<String> {
+        let mut changes = Vec::new();
+        self.prs.retain_mut(|p| match statuses.get(&p.url) {
+            Some(status) if status.finished => {
+                changes.push(format!("{} is merged or closed", p.url));
+                false
+            }
+            Some(status) => {
+                if status.badges != p.badges {
+                    changes.push(format!("{}: {:?} -> {:?}", p.url, p.badges, status.badges));
+                    p.badges = status.badges.clone();
+                }
+                true
+            }
+            None => true,
+        });
+        changes
     }
 }
 
@@ -194,7 +220,7 @@ pub fn pane_name(base: &str, prs: &[Pr]) -> String {
 pub const STATUS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      state isDraft mergeable reviewDecision
+      state isDraft mergeable mergeStateStatus reviewDecision
       author { login }
       commits(last: 1) { nodes { commit {
         committedDate author { user { login } } committer { user { login } }
@@ -218,7 +244,9 @@ pub struct PrStatus {
 /// Turn the `pullRequest` object of `STATUS_QUERY` into badges:
 ///
 /// - CI: `CI…` running, `CI✓` passed, `CI✗` failed.
-/// - Review: `✓approved` or `✗changes`.
+/// - Review: `✓ready` approved and nothing blocks the merge, `✓approved`
+///   approved but something still blocks it, `✗changes` changes requested.
+///   See `ready_to_merge`.
 /// - `💬N`: unresolved review threads, plus top-level comments still waiting for
 ///   the author. See `waiting_comments`.
 /// - `⚠conflict` and `draft`.
@@ -232,23 +260,19 @@ pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
     }
     let mut badges: Vec<String> = Vec::new();
 
-    match pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str() {
+    let ci = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str();
+    match ci {
         Some("SUCCESS") => badges.push("CI✓".into()),
         Some("FAILURE" | "ERROR") => badges.push("CI✗".into()),
         Some("PENDING" | "EXPECTED") => badges.push("CI…".into()),
         _ => {}
     }
 
-    let reviews: Vec<&str> = nodes(&pr["latestReviews"])
-        .filter_map(|r| r["state"].as_str())
-        .collect();
-    match pr["reviewDecision"].as_str() {
-        Some("CHANGES_REQUESTED") => badges.push("✗changes".into()),
-        Some("APPROVED") => badges.push("✓approved".into()),
-        // No required review: go by the latest reviews themselves.
-        _ if reviews.contains(&"CHANGES_REQUESTED") => badges.push("✗changes".into()),
-        _ if reviews.contains(&"APPROVED") => badges.push("✓approved".into()),
-        _ => {}
+    match review(pr) {
+        Some(Review::ChangesRequested) => badges.push("✗changes".into()),
+        Some(Review::Approved) if ready_to_merge(pr, ci) => badges.push("✓ready".into()),
+        Some(Review::Approved) => badges.push("✓approved".into()),
+        None => {}
     }
 
     let open_threads = nodes(&pr["reviewThreads"])
@@ -269,6 +293,55 @@ pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
         finished: false,
         badges: badges.join(" "),
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Review {
+    Approved,
+    ChangesRequested,
+}
+
+/// What the reviews decided, if anything.
+///
+/// `reviewDecision` is the answer when the repo requires reviews. It is null
+/// when the repo requires none: then the latest reviews decide. When a review
+/// is still required (`REVIEW_REQUIRED`), nothing is decided yet, even if one
+/// reviewer already approved.
+fn review(pr: &serde_json::Value) -> Option<Review> {
+    match pr["reviewDecision"].as_str() {
+        Some("CHANGES_REQUESTED") => Some(Review::ChangesRequested),
+        Some("APPROVED") => Some(Review::Approved),
+        Some(_) => None,
+        None => {
+            let latest: Vec<&str> = nodes(&pr["latestReviews"])
+                .filter_map(|r| r["state"].as_str())
+                .collect();
+            if latest.contains(&"CHANGES_REQUESTED") {
+                Some(Review::ChangesRequested)
+            } else if latest.contains(&"APPROVED") {
+                Some(Review::Approved)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// True when an approved PR can be merged right now.
+///
+/// GitHub says so with `mergeStateStatus`: `CLEAN`, or `HAS_HOOKS` when the
+/// server runs its own hooks on merge. Every other value blocks: `BLOCKED`
+/// (a required review or check is missing), `BEHIND` (the branch must be
+/// updated first), `UNSTABLE` (a check failed), `DIRTY` (conflict), and
+/// `UNKNOWN` (GitHub has not computed it yet).
+///
+/// CI must also be green or absent, so `✓ready` never shows next to `CI✗` or
+/// `CI…`. A draft is never ready: GitHub reports drafts as `CLEAN` too.
+fn ready_to_merge(pr: &serde_json::Value, ci: Option<&str>) -> bool {
+    matches!(pr["mergeStateStatus"].as_str(), Some("CLEAN" | "HAS_HOOKS"))
+        && pr["mergeable"].as_str() == Some("MERGEABLE")
+        && matches!(ci, None | Some("SUCCESS"))
+        && pr["isDraft"].as_bool() != Some(true)
 }
 
 /// Top-level comments still waiting for the PR author.
@@ -696,6 +769,192 @@ mod tests {
             r#"{"state":"OPEN","commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}"#,
         );
         assert_eq!(s.badges, "");
+    }
+
+    /// A `pullRequest` answer shaped like the real one, as `gh api graphql`
+    /// gives it for an open PR with a passing CI and no comments.
+    fn answer(
+        merge_state: &str,
+        decision: Option<&str>,
+        ci: &str,
+        latest: &[&str],
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "mergeable": if merge_state == "DIRTY" { "CONFLICTING" } else { "MERGEABLE" },
+            "mergeStateStatus": merge_state,
+            "reviewDecision": decision,
+            "author": {"login": "me"},
+            "commits": {"nodes": [{"commit": {
+                "committedDate": "2026-12-01T09:00:00Z",
+                "author": {"user": {"login": "me"}},
+                "committer": {"user": {"login": "me"}},
+                "statusCheckRollup": {"state": ci}
+            }}]},
+            "latestReviews": {"nodes": latest.iter().map(|s| serde_json::json!({"state": s})).collect::<Vec<_>>()},
+            "reviews": {"nodes": []},
+            "reviewThreads": {"nodes": []},
+            "comments": {"nodes": []}
+        })
+    }
+
+    fn badges_of(v: serde_json::Value) -> String {
+        summarize(&v).unwrap().badges
+    }
+
+    #[test]
+    fn approved_and_clean_is_ready_to_merge() {
+        let ready = answer("CLEAN", Some("APPROVED"), "SUCCESS", &["APPROVED"]);
+        assert_eq!(badges_of(ready.clone()), "CI✓ ✓ready");
+        // GitHub runs its own hooks on merge: still ready.
+        let hooks = answer("HAS_HOOKS", Some("APPROVED"), "SUCCESS", &["APPROVED"]);
+        assert_eq!(badges_of(hooks), "CI✓ ✓ready");
+        // No CI at all: nothing to wait for.
+        let mut no_ci = ready.clone();
+        no_ci["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = serde_json::Value::Null;
+        assert_eq!(badges_of(no_ci), "✓ready");
+        // A repo with no required review: an approving review is enough.
+        let optional = answer("CLEAN", None, "SUCCESS", &["COMMENTED", "APPROVED"]);
+        assert_eq!(badges_of(optional), "CI✓ ✓ready");
+        // Open threads still show, next to the badge.
+        let mut thread = ready;
+        thread["reviewThreads"]["nodes"] = serde_json::json!([{"isResolved": false}]);
+        assert_eq!(badges_of(thread), "CI✓ ✓ready 💬1");
+    }
+
+    #[test]
+    fn approved_but_blocked_is_only_approved() {
+        let approved =
+            |merge_state, ci| badges_of(answer(merge_state, Some("APPROVED"), ci, &["APPROVED"]));
+        // CI failed, or still runs.
+        assert_eq!(approved("UNSTABLE", "FAILURE"), "CI✗ ✓approved");
+        assert_eq!(approved("CLEAN", "FAILURE"), "CI✗ ✓approved");
+        assert_eq!(approved("BLOCKED", "PENDING"), "CI… ✓approved");
+        assert_eq!(approved("CLEAN", "PENDING"), "CI… ✓approved");
+        // A required check or review is missing, or the branch is behind.
+        assert_eq!(approved("BLOCKED", "SUCCESS"), "CI✓ ✓approved");
+        assert_eq!(approved("BEHIND", "SUCCESS"), "CI✓ ✓approved");
+        // A merge conflict.
+        assert_eq!(approved("DIRTY", "SUCCESS"), "CI✓ ✓approved ⚠conflict");
+        // GitHub has not computed it yet, or an old answer has no such field.
+        assert_eq!(approved("UNKNOWN", "SUCCESS"), "CI✓ ✓approved");
+        let mut old = answer("CLEAN", Some("APPROVED"), "SUCCESS", &["APPROVED"]);
+        old.as_object_mut().unwrap().remove("mergeStateStatus");
+        assert_eq!(badges_of(old), "CI✓ ✓approved");
+        // A draft: GitHub calls it CLEAN, but it cannot be merged.
+        let mut draft = answer("CLEAN", Some("APPROVED"), "SUCCESS", &["APPROVED"]);
+        draft["isDraft"] = serde_json::json!(true);
+        assert_eq!(badges_of(draft), "CI✓ ✓approved draft");
+    }
+
+    #[test]
+    fn changes_requested_shows_changes() {
+        let changes = answer(
+            "BLOCKED",
+            Some("CHANGES_REQUESTED"),
+            "SUCCESS",
+            &["COMMENTED", "CHANGES_REQUESTED"],
+        );
+        assert_eq!(badges_of(changes), "CI✓ ✗changes");
+        // Even when GitHub would let it merge: the request wins.
+        let clean = answer("CLEAN", Some("CHANGES_REQUESTED"), "SUCCESS", &[]);
+        assert_eq!(badges_of(clean), "CI✓ ✗changes");
+        // No required review: the latest reviews decide, and a request wins
+        // over an approval.
+        let optional = answer("CLEAN", None, "SUCCESS", &["APPROVED", "CHANGES_REQUESTED"]);
+        assert_eq!(badges_of(optional), "CI✓ ✗changes");
+    }
+
+    #[test]
+    fn review_required_shows_no_review_badge() {
+        // Waiting for its first review.
+        let waiting = answer("BLOCKED", Some("REVIEW_REQUIRED"), "SUCCESS", &[]);
+        assert_eq!(badges_of(waiting), "CI✓");
+        // One approval out of two required: not approved yet.
+        let half = answer("BLOCKED", Some("REVIEW_REQUIRED"), "SUCCESS", &["APPROVED"]);
+        assert_eq!(badges_of(half), "CI✓");
+        // No review needed and none given: clean, but nobody approved it.
+        let unreviewed = answer("CLEAN", None, "SUCCESS", &["COMMENTED"]);
+        assert_eq!(badges_of(unreviewed), "CI✓");
+    }
+
+    #[test]
+    fn merged_and_closed_answers_are_finished() {
+        // As GitHub answers for a merged or closed PR: everything else is
+        // still filled in, and must not matter.
+        for state in ["MERGED", "CLOSED"] {
+            let mut v = answer("UNKNOWN", Some("APPROVED"), "SUCCESS", &["APPROVED"]);
+            v["state"] = serde_json::json!(state);
+            v["mergeable"] = serde_json::json!("UNKNOWN");
+            v["reviewThreads"]["nodes"] = serde_json::json!([{"isResolved": false}]);
+            assert_eq!(
+                summarize(&v),
+                Some(PrStatus {
+                    finished: true,
+                    badges: String::new()
+                }),
+                "{state}"
+            );
+        }
+    }
+
+    fn statuses(list: &[(&Pr, PrStatus)]) -> HashMap<String, PrStatus> {
+        list.iter()
+            .map(|(p, s)| (p.url.clone(), s.clone()))
+            .collect()
+    }
+
+    fn open(badges: &str) -> PrStatus {
+        PrStatus {
+            finished: false,
+            badges: badges.into(),
+        }
+    }
+
+    fn done() -> PrStatus {
+        PrStatus {
+            finished: true,
+            badges: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_finished_pr_leaves_the_tag() {
+        let (a, b) = (pr(438), pr(441));
+        let mut tag = PaneTag {
+            session: "s".into(),
+            pane: 3,
+            base: "Fix camera".into(),
+            ..Default::default()
+        };
+        tag.add(a.clone());
+        tag.add(b.clone());
+
+        // Both open: new badges, and the name shows them.
+        let log = tag.apply(&statuses(&[(&a, open("CI✓ ✓ready")), (&b, open("CI…"))]));
+        assert_eq!(log.len(), 2);
+        assert_eq!(tag.name(), "#438 CI✓ ✓ready | #441 CI… · Fix camera");
+
+        // `gh` failed for both: no entry, nothing changes.
+        assert!(tag.apply(&HashMap::new()).is_empty());
+        assert_eq!(tag.prs.len(), 2);
+
+        // #438 is merged: only #441 is left in the name.
+        let log = tag.apply(&statuses(&[(&a, done()), (&b, open("CI✓ ✗changes"))]));
+        assert_eq!(
+            log,
+            vec![
+                "https://github.com/o/r/pull/438 is merged or closed".to_owned(),
+                "https://github.com/o/r/pull/441: \"CI…\" -> \"CI✓ ✗changes\"".to_owned(),
+            ]
+        );
+        assert_eq!(tag.name(), "#441 CI✓ ✗changes · Fix camera");
+
+        // #441 is closed without a merge: no PR left, so the pane gets its
+        // old name back.
+        tag.apply(&statuses(&[(&b, done())]));
+        assert!(tag.prs.is_empty());
     }
 
     #[test]

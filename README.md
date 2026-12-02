@@ -16,9 +16,9 @@ When a Claude session opens a pull request, its pane name shows the PR and its s
 The tag updates as CI and reviews move, and goes away once the PR is merged or closed.
 
 ```
-┌ #438 CI✓ ✓approved 💬2 · Fix camera… ──────────────────────────────
+┌ #438 CI✓ ✓ready 💬2 · Fix camera… ─────────────────────────────────
 │
-  legend:  CI…/CI✓/CI✗ checks    ✓approved/✗changes review    💬2 open threads and comments    ⚠conflict    draft
+  legend:  CI…/CI✓/CI✗ checks    ✓ready/✓approved/✗changes review    💬2 open threads and comments    ⚠conflict    draft
 ```
 
 See [PR tags on pane names](#what-it-shows) for the details.
@@ -62,7 +62,11 @@ See [Session tree](#session-tree).
 - **PR tags on pane names**: when a Claude session opens a pull request with `gh pr create`,
   its pane is renamed to show the PR and its state, for example `#438 CI✓ 💬2 · Fix camera…`:
   - `CI…` checks running, `CI✓` all passed, `CI✗` one failed
-  - `✓approved` or `✗changes` once a review decides
+  - the review:
+    - `✓ready` approved, and nothing blocks the merge: CI passed, no conflict, no other required check or review missing
+    - `✓approved` approved, but something still blocks the merge, such as CI or an out-of-date branch
+    - `✗changes` a reviewer asked for changes
+    - nothing while the PR still waits for a review
   - `💬2` what still waits for you: unresolved review threads, plus top-level comments
     you have not answered yet.
     A review thread stops counting when someone resolves it.
@@ -74,6 +78,7 @@ See [Session tree](#session-tree).
 
   The PR part comes first. The pane's own text is cut to 24 characters, because zellij cuts
   long names in the middle. The tag goes away once the PR is merged or closed.
+  Its PR row in `cockpit-tree` goes away with it.
   Pane names show in the pane frames, so keep pane frames on (`Ctrl+p` then `z` toggles them).
 
 A provider is shown only when it's enabled *and* has data, so you get Claude-only, Codex-only,
