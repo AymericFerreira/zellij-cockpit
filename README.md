@@ -9,7 +9,7 @@ tab-bar row, so it costs no extra vertical space.
 ```
  1 edit ●  2 build ▶ ◐  3 logs ✓   CPU 12%  MEM 9.4/16G  SWAP 0  Claude $4.21·312k  5h ▓▓▓░░ 2h09m left  Codex $0.01·27k  5h ▓░░░ 3h25m left
  └──────── tabs + attention ──────┘   └───────────────────────── system + per-agent usage ─────────────────────────┘
-  legend:  ● needs you    ◐ working    ✓ done    ▶ command running    (no icon = idle)
+  legend:  ● needs you    ◐ working    ✓ done    ✗ failed    ▶ command running    (no icon = idle)
 ```
 
 When a Claude session opens a pull request, its pane name shows the PR and its state.
@@ -25,13 +25,21 @@ See [PR tags on pane names](#what-it-shows) for the details.
 
 ## What it shows
 
-- **Tabs** with the active tab highlighted, plus a per-tab **attention icon**:
-  - `◐` working — Claude is running in a pane on that tab
-  - `●` needs you — Claude is waiting for input/permission
-  - `✓` done — Claude finished
-  - the icon clears when you focus the tab
+- **Tabs** with the active tab highlighted, plus a per-tab **attention icon**.
+  The icons come from zellij itself, which tracks each pane (zellij 0.46 or newer).
+  Coding agents such as Claude Code and Codex report their state to zellij on their own.
+  A tab shows its most urgent pane:
+  - `●` needs you: an agent waits for your answer or permission, or a program rang the bell
+  - `✗` failed: an agent reported an error
+  - `✓` done: an agent finished, or a command that ran 10 seconds or more ended
+  - `◐` working: an agent is working
   - `▶` a shell command is running in a pane on that tab.
     This one stays on the tab you are looking at: it tells you the command has not finished yet.
+
+  The active tab never shows an attention icon.
+  `✓`, `✗` and a bell clear once you have looked at the pane.
+  `●` for a question stays until the agent gets its answer.
+  A pane muted in zellij (`zellij action mute-pane`) shows no icon.
 - **CPU %** and **Memory** (used/total), color-coded by load
 - **Swap** used, and on macOS the **memory pressure** that colors the MEM number.
   Used memory is a poor health signal on a Mac: the kernel keeps caches and compressible
@@ -78,9 +86,9 @@ Three pieces:
  ┌─ zellij top bar (default_tab_template, 1 row) ─┐
  │  zellij-cockpit.wasm  (renders the bar)        │
  └──────────────┬─────────────────────────────────┘
-   Timer ~3s →  │ run_command("cockpit-helper")        ← system + Claude metrics, as JSON
-   pipe      ←  │ "cockpit::attention::<state>::<pane>" ← from Claude Code hooks
-   pipe      ←  │ "cockpit::activity::<start|end>::…"   ← from shell preexec/precmd
+   Timer ~3s →  │ run_command("cockpit-helper")   ← system + Claude metrics, as JSON
+   event     ←  │ PaneUpdate                      ← zellij: each pane's attention and command
+   event     ←  │ CommandStarted / CommandFinished ← zellij: a command starts or ends
 ```
 
 - **`cockpit-helper`** (native binary) reads CPU/MEM via `sysinfo` and computes per-agent
@@ -90,8 +98,8 @@ Three pieces:
 
   It's short-lived — the plugin runs it on a timer; the log scans are cached for ~30s.
   The today/window aggregation is shared (`src/usage.rs`); each agent just parses its own logs.
-- **`zellij-cockpit.wasm`** (the plugin) renders the row, polls the helper, and listens for
-  attention and activity pipes sent by Claude Code hooks and by your shell.
+- **`zellij-cockpit.wasm`** (the plugin) renders the row, polls the helper, and reads the
+  attention and command state that zellij keeps for every pane.
 - **`cockpit-pr`** (native binary) handles the PR tags. Claude Code hooks call it directly:
   - `cockpit-pr opened` runs after each Bash call.
     If the command ran `gh pr create`, it reads the PR URL from the output and renames the pane
@@ -117,53 +125,34 @@ Three pieces:
 
 ### Running-command marker
 
-Zellij's plugin API does not expose what a pane is running, so the shell has to say it.
-`assets/cockpit-shell.sh` hooks `preexec` and `precmd` (zsh) or `DEBUG` and `PROMPT_COMMAND`
-(bash) and fires one `zellij pipe` around each foreground command. The pipe runs in the
-background, so your prompt never waits on it.
+zellij 0.46 tracks the command that runs in each pane.
+It finds it from the shell's OSC 133 markers when the shell sends them, and from the pane's foreground process otherwise.
+It tells the plugin when a command starts and finishes, and every pane update carries the current state.
+So no shell setup is needed.
 
-The pipe is sent with stdin on `/dev/null`. `zellij pipe` reads stdin for its payload, and a
-background process that reads the terminal is stopped with `SIGTTIN`, so without that redirect
-the message never arrives.
+Two rules keep the marker honest:
 
-Two details keep the marker honest:
+- **No flicker.** A command draws the marker only if it is still running two refreshes later (about 6 seconds).
+  `ls` and `cd` never show up.
+- **Coding agents are skipped.** An agent session is one command that runs for hours.
+  It would keep its tab marked the whole time, and the attention icons already cover it.
+  An agent is a command whose pane reports its state to zellij.
+  The plugin checks two things that zellij gives it.
+  zellij "remembers" a pane whose program reports its state, and forgets it when that program exits.
+  And a status report that came after the command started means the command is the one reporting.
+  So `claude`, `codex` or any agent that reports never gets the marker, whatever you typed to start it.
+  A plain command started after the agent exits gets the marker again.
 
-- **No flicker.** A command only draws the marker if it is still running at the next refresh
-  (~3s). `ls` and `cd` never show up.
-- **No stuck marker.** Background pipes can arrive out of order, so each message carries the
-  shell's start time (its *era*) and a command counter. Within one era the bar ignores an older
-  counter. A *different* era just means a new shell in that pane, and the bar believes it
-  whatever the value - eras are never compared. That matters: if the bar ranked eras, one bad
-  value (a clock jump, a stray message) would make every later message look old and silence the
-  pane for good. If a pane closes mid-command, its tab drops the marker on the next pane update.
+The plugin never sees the command text.
+zellij shows it only to plugins with the stronger `ReadPaneContents` permission, and the marker does not need it.
 
-If a marker ever gets stuck anyway, clear every one of them by hand:
-
-```sh
-zellij pipe --name "cockpit::activity::reset" </dev/null
-```
-
-**Coding agents are skipped.** `claude` and `codex` never mark a tab: an agent session is one
-foreground command that runs for hours, so it would keep its tab marked the whole time, and the
-bar already reports those with their own attention icons. The check looks at the command word you
-typed, past leading `VAR=value` assignments and wrappers like `sudo`, so `sudo claude` is skipped
-too. Set your own list before sourcing the file:
-
-```sh
-COCKPIT_SKIP="claude codex aider vim"
-```
-
-If you launch an agent through an alias of your own (`cc`, say), add that alias to the list - the
-check sees the word you typed, not what it expands to.
-
-The marker only covers commands the shell itself starts. Something launched inside a full-screen
-program - a build from inside your editor, for example - is invisible to it.
+If a pane closes mid-command, its tab drops the marker on the next pane update.
 
 ## Build & install
 
-Requires Rust 1.85+ (edition 2024), the `wasm32-wasip1` target
+Requires Rust 1.88+ (edition 2024), the `wasm32-wasip1` target
 (`rustup target add wasm32-wasip1`), [`just`](https://github.com/casey/just),
-and Zellij.
+and Zellij 0.46 or newer.
 
 ```bash
 just install
@@ -175,25 +164,27 @@ This builds the binaries and copies them to `~/.config/zellij/plugins/`
 1. **Add the top bar.** Put the `default_tab_template` block from
    [`assets/layout.kdl`](assets/layout.kdl) into your Zellij config or a layout file.
 
-2. **Enable attention hooks.** Merge [`assets/cockpit-hooks.json`](assets/cockpit-hooks.json)
-   into `~/.claude/settings.json` (merge — don't overwrite any hooks you already have). The
-   hooks fire `zellij pipe` on `UserPromptSubmit` / `Notification` / `Stop`.
-   They also call `cockpit-pr` on `PostToolUse` / `PostToolUseFailure` (Bash) and `Stop`
-   for the PR tags. The PR tags need the [`gh`](https://cli.github.com) CLI, logged in.
+2. **Enable the PR tags (optional).** Merge [`assets/cockpit-hooks.json`](assets/cockpit-hooks.json)
+   into `~/.claude/settings.json`.
+   Merge it, and keep any hooks you already have.
+   The hooks call `cockpit-pr` on `PostToolUse` / `PostToolUseFailure` (Bash) and `Stop`.
+   The PR tags need the [`gh`](https://cli.github.com) CLI, logged in.
 
-3. **Enable the running-command marker.** Source the shell integration from your
-   `~/.zshrc` (zsh) or `~/.bashrc` (bash):
+The attention icons and the running-command marker need no setup: zellij provides them.
 
-   ```sh
-   [ -f ~/.config/zellij/plugins/cockpit-shell.sh ] && . ~/.config/zellij/plugins/cockpit-shell.sh
-   ```
+**Upgrading from a cockpit older than zellij 0.46?** Two old pieces are no longer used:
 
-   `just install` copies that file next to the plugin. See
-   [Running-command marker](#running-command-marker).
+- The attention hooks in `~/.claude/settings.json`: the ones that run `zellij pipe --name "cockpit::attention::..."` on `UserPromptSubmit`, `Notification` and `Stop`.
+  Remove them.
+  They do no harm, but each one starts a `zellij` process for nothing.
+- The line that sources `cockpit-shell.sh` in your `~/.zshrc` or `~/.bashrc`.
+  `just install` deletes that file, so a line guarded with `[ -f ... ]` already does nothing.
+  You can remove it.
 
 On first run, Zellij prompts to grant the plugin **RunCommands** and
-**ReadApplicationState** permissions — accept them, or the helper can't run and the
-plugin can't map panes to tabs for attention icons.
+**ReadApplicationState** permissions.
+Accept them.
+Without them the helper can't run, and the plugin can't read the tabs, the attention state or the running commands.
 
 ### Platform support
 
@@ -245,27 +236,19 @@ Changes to the **helper** alone need no reload at all: the plugin re-spawns it o
 ## Tests
 
 ```bash
-just test          # the library and the helper
-just test-shell    # the shell hooks, in real zsh and bash
-just test-all      # both
+just test          # the library and the helpers
 ```
 
-`just test` is the fast one, and it is what CI runs on every push, along with `cargo fmt
---check`, clippy on both targets, and a build of the WASM plugin. The shell suite stays manual:
-it drives interactive shells with real timing, which is too slow and too timing-dependent to be
-a useful gate.
+CI runs it on every push, along with `cargo fmt --check`, clippy on both targets, and a build of
+the WASM plugin.
 
 The parts worth knowing about:
 
-- **`src/activity.rs`** owns what a hook message means: when a marker appears, when it clears,
-  which message wins when two disagree. That logic is invisible when it breaks - a wrong state
-  draws nothing at all - so it is tested directly rather than through the bar.
+- **`src/activity.rs`** decides which panes get the running-command marker: when it appears,
+  when it clears, and which commands are coding agents. That logic is invisible when it breaks -
+  a wrong state draws nothing at all - so it is tested directly rather than through the bar.
 - **`src/bar.rs`** renders the tab strip. Tests strip the color codes from the output and
   assert the exact text, so " edit ▶  build " is checked the way you read it.
-- **`tests/shell_hooks.sh`** runs zsh and bash under a pty with a stub `zellij` on `PATH`, and
-  asserts the pipe names they send. The pty is the point: the hooks send their pipe in the
-  background, and a background process that reads the terminal is stopped with `SIGTTIN`. That
-  bug made the marker never appear, and without a controlling terminal a test cannot see it.
 
 ## Configuration
 
@@ -307,8 +290,8 @@ Glyph and threshold keys:
 
 | Key | Meaning |
 |-----|---------|
-| `ascii` | use ASCII-safe default glyphs (`~`, `!`, `+`, `>`) |
-| `glyph_working`, `glyph_waiting`, `glyph_done` | override attention glyphs |
+| `ascii` | use ASCII-safe default glyphs (`~`, `!`, `+`, `x`, `>`) |
+| `glyph_working`, `glyph_waiting`, `glyph_done`, `glyph_failed` | override attention glyphs |
 | `glyph_running` | override the running-command marker (default `▶`, `>` with `ascii`) |
 | `cpu_warn`, `cpu_crit`, `mem_warn`, `mem_crit`, `window_warn`, `window_crit` | warning/critical percentages |
 | `pressure_warn`, `pressure_crit` | memory-pressure percentages that color MEM on macOS (default `50` / `75`) |
@@ -396,9 +379,11 @@ them there when prices change.
   print one JSON line. If not, check the helper path in your plugin config.
 - **Install/config uncertainty** — run `just doctor`; it checks the helper, cache
   directory, Zellij on PATH, installed plugin files, Claude settings, and local agent logs.
-- **Attention icons never appear** — confirm the hooks are in `~/.claude/settings.json` and that
-  `zellij` is on PATH inside Claude Code. Test manually:
-  `zellij pipe --name "cockpit::attention::waiting::$ZELLIJ_PANE_ID"`.
+- **Attention icons never appear**: check that you run zellij 0.46 or newer (`zellij --version`).
+  Then check that zellij sees the agent: `zellij action list-panes --json` shows an `attention`
+  and a `program_status` for each pane.
+  Claude Code turns its reporting off if zellij answers its first query too late.
+  `claude --debug` logs `Terminal capabilities: programStatus=yes|no`.
 - **A PR did not tag its pane**: read `~/.cache/zellij-cockpit/pr.log`.
   The PR tags need `zellij` 0.46+ (for `rename-pane --pane-id`) and `gh` on PATH inside Claude Code.
 - **Permission errors** — reload the plugin and accept the RunCommands and

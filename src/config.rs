@@ -38,8 +38,8 @@ pub struct DisplayConfig {
     /// them from local logs. Turning this off keeps the helper fully offline.
     pub live: bool,
     pub show_provider_labels: bool,
-    /// Show a marker on tabs where a shell command is running (fed by the
-    /// shell hooks in `assets/cockpit-shell.sh`).
+    /// Show a marker on tabs where a shell command is running (zellij tracks
+    /// the commands, see `activity.rs`).
     pub show_activity: bool,
     pub glyphs: Glyphs,
     pub thresholds: Thresholds,
@@ -138,6 +138,7 @@ pub struct Glyphs {
     pub working: String,
     pub waiting: String,
     pub done: String,
+    pub failed: String,
     /// Marks a tab where a shell command is running.
     pub running: String,
 }
@@ -148,6 +149,7 @@ impl Default for Glyphs {
             working: "◐".to_string(),
             waiting: "●".to_string(),
             done: "✓".to_string(),
+            failed: "✗".to_string(),
             running: "▶".to_string(),
         }
     }
@@ -160,6 +162,7 @@ impl Glyphs {
                 working: "~".to_string(),
                 waiting: "!".to_string(),
                 done: "+".to_string(),
+                failed: "x".to_string(),
                 running: ">".to_string(),
             }
         } else {
@@ -175,6 +178,10 @@ impl Glyphs {
                 .cloned()
                 .unwrap_or(defaults.waiting),
             done: config.get("glyph_done").cloned().unwrap_or(defaults.done),
+            failed: config
+                .get("glyph_failed")
+                .cloned()
+                .unwrap_or(defaults.failed),
             running: config
                 .get("glyph_running")
                 .cloned()
@@ -311,6 +318,7 @@ mod tests {
         assert_eq!(cfg.glyphs.working, "~");
         assert_eq!(cfg.glyphs.waiting, "WAIT");
         assert_eq!(cfg.glyphs.done, "+");
+        assert_eq!(cfg.glyphs.failed, "x");
     }
 
     #[test]

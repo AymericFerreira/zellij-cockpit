@@ -41,3 +41,22 @@ jobs:
 
       - name: Clippy the plugin
         run: cargo clippy --target wasm32-wasip1 --features plugin --bin zellij-cockpit -- -D warnings
+
+  # The oldest Rust the README promises. Stable alone never notices when a
+  # dependency starts to need a newer one.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.88
+        with:
+          targets: wasm32-wasip1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test on the oldest supported Rust
+        run: cargo test --features native
+
+      - name: Build the plugin on the oldest supported Rust
+        run: cargo build --target wasm32-wasip1 --release --bin zellij-cockpit --features plugin
