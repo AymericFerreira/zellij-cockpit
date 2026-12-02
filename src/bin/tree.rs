@@ -233,12 +233,15 @@ struct App {
     loaded: bool,
     /// Quit after a jump: the tree runs in a floating pane opened by a shortcut.
     popup: bool,
+    /// A jump is running. Only one runs at a time: a second one could land
+    /// after the first and leave you on the wrong pane.
+    jumping: bool,
 }
 
 /// What a jump or an open reports back to the screen.
-struct Done {
-    message: String,
-    jumped: bool,
+enum Done {
+    Jump { worked: bool, message: String },
+    Open(String),
 }
 
 impl App {
@@ -276,11 +279,17 @@ impl App {
                 }
             }
             while let Ok(result) = results.try_recv() {
-                // The pane has focus now, so the popup has nothing left to do.
-                if result.jumped && self.popup {
-                    return Ok(());
+                match result {
+                    Done::Jump { worked, message } => {
+                        self.jumping = false;
+                        // The pane has focus now, so the popup has nothing left to do.
+                        if worked && self.popup {
+                            return Ok(());
+                        }
+                        self.message = Some(message);
+                    }
+                    Done::Open(message) => self.message = Some(message),
                 }
-                self.message = Some(result.message);
             }
             terminal.draw(|frame| self.draw(frame))?;
             let deadline = Instant::now() + Duration::from_millis(200);
@@ -347,19 +356,24 @@ impl App {
     }
 
     fn jump(&mut self, done: &mpsc::Sender<Done>) {
+        if self.jumping {
+            self.message = Some("still jumping to the last pane".to_owned());
+            return;
+        }
         let Some(target) = self.target().cloned() else {
             return;
         };
+        self.jumping = true;
         let done = done.clone();
         std::thread::spawn(move || {
             let _ = done.send(match jump(&target) {
-                Ok(()) => Done {
+                Ok(()) => Done::Jump {
+                    worked: true,
                     message: format!("jumped to {} pane {}", target.session, target.pane),
-                    jumped: true,
                 },
-                Err(e) => Done {
+                Err(e) => Done::Jump {
+                    worked: false,
                     message: format!("cannot jump: {e}"),
-                    jumped: false,
                 },
             });
         });
@@ -376,10 +390,7 @@ impl App {
                 Ok(()) => format!("opened {url}"),
                 Err(e) => format!("cannot open the PR: {e}"),
             };
-            let _ = done.send(Done {
-                message,
-                jumped: false,
-            });
+            let _ = done.send(Done::Open(message));
         });
     }
 
