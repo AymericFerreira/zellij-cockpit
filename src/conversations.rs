@@ -113,12 +113,20 @@ pub fn find_folder<'a>(cwd: &str, names: impl IntoIterator<Item = &'a str>) -> O
 /// every folder whose name starts like the repo's, for its sub-folders and
 /// deleted worktrees. Some of these are another repo's, like `repo-old`:
 /// `belongs` tells them apart by the `cwd` inside the files.
+///
+/// No worktree at all means `repo` is not a git repo: a git repo lists at
+/// least its main checkout. Then `repo` is just a folder, like the home
+/// folder, and only its exact folder counts: the folders below it are not
+/// one project.
 pub fn candidates<'a>(repo: &str, worktrees: &[String], names: &'a [String]) -> Vec<&'a str> {
     let names_str = || names.iter().map(String::as_str);
     let mut found: Vec<&str> = std::iter::once(repo)
         .chain(worktrees.iter().map(String::as_str))
         .filter_map(|path| find_folder(path, names_str()))
         .collect();
+    if worktrees.is_empty() {
+        return found;
+    }
     let full = project_folder(repo);
     let start = format!("{}-", &full[..full.len().min(FOLDER_CHARS)]);
     found.extend(names_str().filter(|n| n.starts_with(&start)));
@@ -142,6 +150,31 @@ pub fn within(path: &str, folder: &str) -> bool {
         || path
             .strip_prefix(folder)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Leave out the conversations that started in a repo of its own inside the
+/// repo folder, like a vendored repo: they go with that repo, as its panes
+/// do. `root_of` gives the repo root a folder groups under, None when git
+/// cannot tell. For a folder that is gone, it should answer for the nearest
+/// folder above it that still exists.
+pub fn without_inner_repos(
+    mut list: Vec<Conversation>,
+    repo: &str,
+    worktrees: &[String],
+    mut root_of: impl FnMut(&str) -> Option<String>,
+) -> Vec<Conversation> {
+    let repo = repo.trim_end_matches('/');
+    list.retain(|c| {
+        let cwd = c.cwd.trim_end_matches('/');
+        // A worktree is the repo's for sure. The main checkout is in the
+        // list too, but a folder inside it can be another repo.
+        let in_worktree = worktrees
+            .iter()
+            .map(|w| w.trim_end_matches('/'))
+            .any(|w| w != repo && within(cwd, w));
+        cwd == repo || in_worktree || root_of(cwd).is_none_or(|r| r.trim_end_matches('/') == repo)
+    });
+    list
 }
 
 /// Where a conversation started, short, to show beside its title. None for
@@ -344,16 +377,21 @@ pub fn read(
     let mut list = Vec::new();
     for folder in candidates(repo, worktrees, &names) {
         let dir = projects.join(folder);
-        let in_own = Some(folder) == own;
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             // The repo's own folder must be readable. Another one, maybe
             // not even this repo's, is skipped.
-            Err(e) if in_own => return Err(format!("cannot read {}: {e}", dir.display())),
+            Err(e) if Some(folder) == own => {
+                return Err(format!("cannot read {}: {e}", dir.display()));
+            }
             Err(_) => continue,
         };
+        // The repo or the worktree whose own folder this is, if any.
+        let named = std::iter::once(repo)
+            .chain(worktrees.iter().map(String::as_str))
+            .find(|path| find_folder(path, [folder]).is_some());
         for entry in entries.flatten() {
-            if let Some(found) = conversation(&entry, repo, worktrees, running, in_own) {
+            if let Some(found) = conversation(&entry, repo, worktrees, running, named) {
                 list.push(found);
             }
         }
@@ -362,14 +400,14 @@ pub fn read(
 }
 
 /// The conversation in the file `entry`, if it is one of the repo's.
-/// `in_own`: the file is in the repo's own folder, so a file with no `cwd`
-/// at all is the repo's too.
+/// `named`: the repo or the worktree whose own folder holds the file. A
+/// file with no `cwd` at all started there.
 fn conversation(
     entry: &std::fs::DirEntry,
     repo: &str,
     worktrees: &[String],
     running: &HashSet<String>,
-    in_own: bool,
+    named: Option<&str>,
 ) -> Option<Conversation> {
     let path = entry.path();
     if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -387,8 +425,7 @@ fn conversation(
         // Another folder with the same name, like `/w/repo_old` for
         // `/w/repo-old`, or one that only `cd`ed into the repo later.
         Some(_) => return None,
-        None if in_own => repo.to_owned(),
-        None => return None,
+        None => named?.to_owned(),
     };
     let title = title(&head, &tail)?;
     let modified_ms = meta
@@ -645,13 +682,57 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_outside_git_takes_only_its_exact_folder() {
+        let names: Vec<String> = ["-home-me", "-home-me-Work", "-home-me-Work-repo"]
+            .map(String::from)
+            .into();
+        assert_eq!(candidates("/home/me", &[], &names), ["-home-me"]);
+    }
+
+    #[test]
+    fn without_inner_repos_leaves_out_a_repo_inside_the_repo() {
+        let mut c = |id: &str, cwd: &str| {
+            let mut c = at(id, 1);
+            c.cwd = cwd.into();
+            c
+        };
+        let list = vec![
+            c("main", "/w/repo"),
+            c("src", "/w/repo/src"),
+            c("vendored", "/w/repo/vendor/lib"),
+            c("vendored-gone", "/w/repo/vendor/lib/.claude/worktrees/x"),
+            c("gone", "/w/repo/.claude/worktrees/old"),
+            c("side", "/w/repo-feat/src"),
+            c("unknown", "/w/repo/odd"),
+        ];
+        let worktrees = ["/w/repo".to_owned(), "/w/repo-feat".to_owned()];
+        let mut asked = Vec::new();
+        let got = without_inner_repos(list, "/w/repo/", &worktrees, |cwd| {
+            asked.push(cwd.to_owned());
+            match cwd {
+                "/w/repo/odd" => None,
+                c if c.starts_with("/w/repo/vendor/lib") => Some("/w/repo/vendor/lib".into()),
+                _ => Some("/w/repo".into()),
+            }
+        });
+        let ids: Vec<&str> = got.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["main", "src", "gone", "side", "unknown"]);
+        // The repo folder and a worktree other than the main one need no git.
+        assert!(
+            !asked
+                .iter()
+                .any(|a| a == "/w/repo" || a.starts_with("/w/repo-feat"))
+        );
+    }
+
+    #[test]
     fn candidates_find_long_names_by_their_cut_start() {
         let repo = format!("/w/{}", "x".repeat(250));
         let start = &project_folder(&repo)[..FOLDER_CHARS];
         let own = format!("{start}-h1");
         let worktree = format!("{start}-h2");
         let names = vec![own.clone(), worktree.clone(), "-w-x".to_owned()];
-        assert_eq!(candidates(&repo, &[], &names), [own, worktree]);
+        assert_eq!(candidates(&repo, &[repo.clone()], &names), [own, worktree]);
     }
 
     #[test]
@@ -753,6 +834,19 @@ mod tests {
         // The same id in two folders: the newest file wins.
         write(&repo, &repo, "twice", &[]);
         write(&live, &live, "twice", &[]);
+        // No cwd at all: it started in the folder its file is in, when that
+        // is the repo's or a worktree's. The newest file.
+        let titled = lines(&[json!({"type": "ai-title", "aiTitle": "No cwd"})]);
+        std::fs::write(
+            projects.join(project_folder(&live)).join("nocwd.jsonl"),
+            &titled,
+        )
+        .unwrap();
+        std::fs::write(
+            projects.join(project_folder(&old)).join("nocwd2.jsonl"),
+            &titled,
+        )
+        .unwrap();
         // A subagent's transcript is not a conversation to resume.
         let subagents = projects.join(project_folder(&repo)).join("main/subagents");
         std::fs::create_dir_all(&subagents).unwrap();
@@ -775,6 +869,7 @@ mod tests {
         assert_eq!(
             got,
             [
+                row("nocwd", &live, Some("repo-feat"), false),
                 row("twice", &live, Some("repo-feat"), false),
                 row("slash", &format!("{repo}/a/b"), Some("a/b"), false),
                 row("dash", &format!("{repo}/a-b"), Some("a-b"), false),
