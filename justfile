@@ -30,7 +30,7 @@ install: build-all
     @# zellij 0.46 tracks commands itself. Removing the old shell script turns a
     @# leftover `[ -f ... ] && . .../cockpit-shell.sh` line in a shell rc into a no-op.
     rm -f "{{plugins_dir}}/cockpit-shell.sh"
-    @# The theme does nothing until `theme_dark "cockpit"` is in the zellij config.
+    @# The theme does nothing until `theme "cockpit"` is in the zellij config.
     mkdir -p "{{themes_dir}}"
     cp assets/themes/cockpit.kdl "{{themes_dir}}/cockpit.kdl"
     @echo ""
@@ -39,7 +39,7 @@ install: build-all
     @echo "Next:"
     @echo "  1. Add the default_tab_template from assets/layout.kdl to your zellij config/layout."
     @echo "  2. For the PR tags, merge assets/cockpit-hooks.json into ~/.claude/settings.json (keep your existing hooks)."
-    @echo "  3. Optional, for readable pane titles: add theme_dark \"cockpit\" to your zellij config."
+    @echo "  3. Optional, for readable pane titles: add theme \"cockpit\" to your zellij config."
 
 [group("install")]
 uninstall:

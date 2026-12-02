@@ -11,7 +11,11 @@
 // `just install` copies this file to ~/.config/zellij/themes/. Turn it on in
 // your zellij config with:
 //
-//     theme_dark "cockpit"
+//     theme "cockpit"
+//
+// Use `theme`, not `theme_dark`. When a terminal reports light mode, zellij
+// skips `theme_dark` and uses its light theme, which is hard to read on a
+// dark background.
 themes {
     cockpit {
         frame_selected {
