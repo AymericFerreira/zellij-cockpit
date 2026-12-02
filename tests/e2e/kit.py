@@ -228,6 +228,7 @@ class World:
         user: str = "tester",
         size: tuple[int, int] = (180, 48),
         bar: bool = False,
+        popup: bool = False,
         world_id: str | None = None,
     ):
         self.build = build
@@ -238,6 +239,10 @@ class World:
         self.user = user
         self.size = size
         self.bar = bar
+        # The setup of a real user, for the demo: the tree is no tab, but a
+        # floating pane that Alt t opens. Only the cockpit bar, no zellij
+        # status bar, and the cockpit theme with full pane frames.
+        self.popup = popup
         # The program the bar runs for its numbers. The demo uses a fake one
         # with fixed numbers, so each clip shows the same bar.
         self.helper = "cockpit-helper"
@@ -299,6 +304,9 @@ class World:
             "FAKE_CLAUDE_LOG": str(self.claude_log),
             "FAKE_NOTIFY_LOG": str(self.notify_log),
             "FAKE_OPEN_LOG": str(self.open_log),
+            # Live changes for demo clips: see `run.py demo cue`.
+            "FAKE_CLAUDE_CUES": str(self.root / "cues"),
+            "FAKE_METRICS": str(self.root / "metrics.json"),
         }
         env.update(extra)
         return env
@@ -319,6 +327,7 @@ class World:
             self.scenes,
             self.root / "state",
             self.root / "run",
+            self.root / "cues",
             self.root / "t",
             self.sock,
         ]:
@@ -383,7 +392,7 @@ class World:
             "show_release_notes false\n"
             "session_serialization false\n"
             "pane_frames true\n"
-            'attention {\n    startup_card "never"\n}\n'
+            'attention {\n    startup_card "never"\n}\n' + self.popup_config()
         )
         # Without this, zellij opens its first-run setup screen.
         (self.data / "zellij").mkdir(parents=True, exist_ok=True)
@@ -527,17 +536,53 @@ class World:
         tmp.write_text(json.dumps(answer))
         tmp.replace(self.gh_dir / f"pr-{number}.json")
 
+    def popup_config(self) -> str:
+        """With `popup`: the cockpit theme, full frames, and the Alt t
+        binding that cockpit-setup adds, which opens the tree."""
+        if not self.popup:
+            return ""
+        themes = self.config / "zellij" / "themes"
+        themes.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / "assets" / "themes" / "cockpit.kdl", themes / "cockpit.kdl")
+        tree = kdl(str(self.bin / "cockpit-tree"))
+        return (
+            'theme "cockpit"\n'
+            'pane_frame_style "full"\n'
+            "keybinds {\n"
+            '    shared_except "locked" {\n'
+            '        bind "Alt t" {\n'
+            f'            Run {tree} "--popup" {{\n'
+            '                name "cockpit-tree"\n'
+            "                floating true\n"
+            "                close_on_exit true\n"
+            '                x "5%"\n'
+            '                y "5%"\n'
+            '                width "90%"\n'
+            '                height "90%"\n'
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+
     # ---- starting
 
     def layout(self) -> str:
-        """The layout: one tab with the tree, then the agent tabs."""
+        """The layout: one tab with the tree, then the agent tabs. With
+        `popup`, only the agent tabs: Alt t opens the tree."""
         cwd = kdl(str(self.home))
         if self.bar and "zellij-cockpit.wasm" in self.build.files:
             bar = (
                 f"plugin location={kdl('file:' + str(self.bin / 'zellij-cockpit.wasm'))} {{\n"
                 f"                helper {kdl(str(self.bin / self.helper))}\n"
                 '                live "false"\n'
-                "            }"
+                # A demo clip changes the numbers: show them soon.
+                + (
+                    '                pane_title "false"\n                interval "1"\n'
+                    if self.popup
+                    else ""
+                )
+                + "            }"
             )
             # The bar asks for permissions once. Grant them up front.
             (self.cache / "zellij" / "permissions.kdl").write_text(
@@ -554,17 +599,24 @@ class World:
             f"            {bar}",
             "        }",
             "        children",
-            "        pane size=1 borderless=true {",
-            '            plugin location="zellij:status-bar"',
-            "        }",
-            "    }",
-            '    tab name="cockpit" focus=true {',
-            *self.tree_pane(cwd),
-            "    }",
         ]
+        if not self.popup:
+            out += [
+                "        pane size=1 borderless=true {",
+                '            plugin location="zellij:status-bar"',
+                "        }",
+            ]
+        out.append("    }")
+        if not self.popup:
+            out += [
+                '    tab name="cockpit" focus=true {',
+                *self.tree_pane(cwd),
+                "    }",
+            ]
         n = 0
-        for tab in self.tabs:
-            out.append(f"    tab name={kdl(tab.name)} {{")
+        for i, tab in enumerate(self.tabs):
+            focus = " focus=true" if self.popup and i == 0 else ""
+            out.append(f"    tab name={kdl(tab.name)}{focus} {{")
             for agent in tab.agents:
                 n += 1
                 scene = self.scenes / f"{n}.scene"

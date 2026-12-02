@@ -3,8 +3,8 @@
 
     run.py [--keep] [--list] [scenario ...]   run the scenarios, all by default
     run.py demo start                         start the demo session, detached
-    run.py demo attach [--click TAB ...]      attach this terminal to it
-    run.py demo click                         click the next --click tab
+    run.py demo attach [--cue CUE ...]        attach this terminal to it
+    run.py demo cue                           play the next cue, on Ctrl+]
     run.py demo shell                         a bash in the demo world
     run.py demo stop                          stop it and remove it
     run.py demo check                         fail if real names show on screen
@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import signal
 import sys
 import time
@@ -132,6 +133,7 @@ def demo_world(build: kit.Build | None, world_id: str | None = None) -> kit.Worl
         user="demo",
         size=DEMO_SIZE,
         bar=True,
+        popup=True,
         world_id=world_id,
     )
     w.helper = "demo-helper"
@@ -156,14 +158,16 @@ def demo_stop() -> None:
 
 def demo_start() -> int:
     """A fresh demo session in a fixed state: same repos, panes, tabs,
-    titles, PR badges and past conversations each time."""
+    titles, PR badges and past conversations each time. It looks like the
+    zellij of a real user: agent panes in tabs, the cockpit bar on top, and
+    Alt t opens the tree over them."""
     demo_stop()
     build = kit.build(wasm=True)
     w = demo_world(build)
     w.setup()
     try:
         fixture.office(w)
-        w.start()
+        w.start(tree=False)
         for title, repo, number, answer in fixture.DEMO_PRS:
             w.pr_answer(number, **answer)
             fixture.tag(w, title, repo, number)
@@ -176,13 +180,10 @@ def demo_start() -> int:
                 20,
                 f"the badges of PR #{number}",
             )
-        w.go_to_tree()
-        # Each clip starts with the tree on the first pane, no filter, and
-        # every PR row drawn.
-        w.keys("g")
-        for _, _, number, _ in fixture.DEMO_PRS:
-            w.wait_screen(f"PR #{number} ", 10)
-        w.wait_screen("done, not seen yet", 10)
+        # Each clip starts on the first tab, with its PR tag in the frame.
+        w.zellij("go-to-tab", "1")
+        w.wait(lambda: w.tab_name() == fixture.DEMO_PRS[0][1], 10, "the first tab")
+        w.wait_screen(f"#{fixture.DEMO_PRS[0][2]} CI", 10)
     except BaseException:
         w.cleanup()
         raise
@@ -208,18 +209,24 @@ def demo_tmux(env: dict[str, str], *args: str) -> str:
     return out.stdout
 
 
-def demo_attach(click: list[str]) -> int:
-    """Attach this terminal. With `click`, each Ctrl+] clicks the next of
-    these tabs on the bar: vhs has no mouse, so a tape presses Ctrl+]."""
+def demo_attach(cues: list[str]) -> int:
+    """Attach this terminal. Each Ctrl+] then plays the next cue: from
+    `--cue`, then from the file that $DEMO_CUES names, one per line. vhs
+    can only press keys, so a tape presses Ctrl+] for a click or a change
+    that happens on its own, like an agent that finishes. See demo_cue."""
     env = demo_env()
-    clicks = DEMO_ROOT / "clicks.json"
-    clicks.write_text(json.dumps(click))
-    if click:
+    listed = os.environ.get("DEMO_CUES")
+    if listed:
+        cues = cues + [
+            line.strip()
+            for line in Path(listed).read_text().splitlines()
+            if line.strip()
+        ]
+    (DEMO_ROOT / "cues.json").write_text(json.dumps(cues))
+    if cues:
         # Quiet: tmux would show the output of run-shell over the pane.
-        log = DEMO_ROOT / "click.log"
-        cmd = (
-            f"'{sys.executable}' '{Path(__file__).resolve()}' demo click >>'{log}' 2>&1"
-        )
+        log = DEMO_ROOT / "cue.log"
+        cmd = f"'{sys.executable}' '{Path(__file__).resolve()}' demo cue >>'{log}' 2>&1"
         demo_tmux(env, "bind-key", "-n", "C-]", "run-shell", "-b", cmd)
     os.execve(
         "/usr/bin/env",
@@ -228,26 +235,99 @@ def demo_attach(click: list[str]) -> int:
     )
 
 
-def demo_click() -> int:
-    """Click the next tab of `attach --click` on the bar, the first row.
-    tmux passes the mouse report to zellij as if the terminal sent it."""
+def demo_cue() -> int:
+    """Play the next cue of `attach`:
+
+    click TAB                 click the tab named TAB on the bar
+    agent SESSION key=value   send the fake claude of that conversation a
+                              cue: state=, kind=, msg=, and line= (many)
+    usage key=value           change the bar numbers: cpu=, mem= (GB used),
+                              cost=, tokens=, used= (5h window, 0 to 1),
+                              left= (minutes)
+    """
     env = demo_env()
-    clicks = DEMO_ROOT / "clicks.json"
-    todo = json.loads(clicks.read_text())
+    cues = DEMO_ROOT / "cues.json"
+    todo = json.loads(cues.read_text())
     if not todo:
-        print("demo click: no tab left to click")
+        print("demo cue: no cue left")
         return 1
-    tab, rest = todo[0], todo[1:]
-    clicks.write_text(json.dumps(rest))
+    cue, rest = todo[0], todo[1:]
+    cues.write_text(json.dumps(rest))
+    words = shlex.split(cue)
+    action, args = words[0], words[1:]
+    if action == "click":
+        return cue_click(env, " ".join(args))
+    pairs = [a.partition("=") for a in args if "=" in a]
+    if action == "agent":
+        return cue_agent(env, args[0], [(k, v) for k, _, v in pairs])
+    if action == "usage":
+        return cue_usage(env, {k: v for k, _, v in pairs})
+    print(f"demo cue: unknown cue {cue!r}")
+    return 1
+
+
+def cue_click(env: dict[str, str], tab: str) -> int:
+    """tmux passes the mouse report to zellij as if the terminal sent it."""
     bar = demo_tmux(env, "capture-pane", "-p", "-t", "main").splitlines()[0]
     at = bar.find(f" {tab} ")
     if at < 0:
-        print(f"demo click: no tab {tab!r} on the bar: {bar!r}")
+        print(f"demo cue: no tab {tab!r} on the bar: {bar!r}")
         return 1
     # Mouse reports count columns from 1. Click the middle of the name.
     col = at + 1 + 1 + len(tab) // 2
     press = f"\x1b[<0;{col};1M\x1b[<0;{col};1m"
     demo_tmux(env, "send-keys", "-t", "main", "-l", press)
+    return 0
+
+
+def cue_agent(env: dict[str, str], session: str, keys: list[tuple[str, str]]) -> int:
+    """Write the cue file of the fake claude, then wake it with SIGUSR1."""
+    sessions = Path(env["HOME"]) / ".claude" / "sessions"
+    pid = next(
+        (
+            int(f.stem)
+            for f in sessions.glob("*.json")
+            if json.loads(f.read_text()).get("sessionId") == session
+        ),
+        None,
+    )
+    if pid is None:
+        print(f"demo cue: no fake claude runs conversation {session!r}")
+        return 1
+    cue = Path(env["FAKE_CLAUDE_CUES"]) / session
+    cue.write_text("".join(f"{k} {v}\n" for k, v in keys))
+    os.kill(pid, signal.SIGUSR1)
+    return 0
+
+
+def cue_usage(env: dict[str, str], keys: dict[str, str]) -> int:
+    """The numbers of fakes/demo-helper, with some changed."""
+    gib = 1073741824
+    metrics = {
+        "cpu": float(keys.get("cpu", 23.0)),
+        "mem_used": int(float(keys.get("mem", 9.4)) * gib),
+        "mem_total": 32 * gib,
+        "swap_used": 0,
+        "swap_total": 0,
+        "mem_pressure": None,
+        "claude": {
+            "present": True,
+            "today_cost": float(keys.get("cost", 4.82)),
+            "today_tokens": int(float(keys.get("tokens", 1250000))),
+            "block_active": True,
+            "block_cost": 2.1,
+            "block_tokens": 610000,
+            "block_elapsed_frac": float(keys.get("used", 0.38)),
+            "block_is_quota": True,
+            "block_remaining_min": float(keys.get("left", 142.0)),
+            "block_window_min": 300.0,
+        },
+        "codex": {"present": False},
+    }
+    path = Path(env["FAKE_METRICS"])
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(metrics))
+    tmp.replace(path)
     return 0
 
 
@@ -336,13 +416,12 @@ def demo_main(argv: list[str]) -> int:
     sub.add_parser("start", help="start the demo session, detached")
     attach = sub.add_parser("attach", help="attach this terminal to it")
     attach.add_argument(
-        "--click",
+        "--cue",
         action="append",
         default=[],
-        metavar="TAB",
-        help="each Ctrl+] clicks the next of these tabs on the bar",
+        help="each Ctrl+] plays the next cue, see `demo cue`",
     )
-    sub.add_parser("click", help="click the next tab given to attach --click")
+    sub.add_parser("cue", help="play the next cue given to attach")
     sub.add_parser("shell", help="a bash in the demo world")
     sub.add_parser("stop", help="stop it and remove it")
     sub.add_parser("check", help="fail if real names show on screen")
@@ -350,9 +429,9 @@ def demo_main(argv: list[str]) -> int:
     if args.action == "start":
         return demo_start()
     if args.action == "attach":
-        return demo_attach(args.click)
-    if args.action == "click":
-        return demo_click()
+        return demo_attach(args.cue)
+    if args.action == "cue":
+        return demo_cue()
     if args.action == "shell":
         return demo_shell()
     if args.action == "stop":

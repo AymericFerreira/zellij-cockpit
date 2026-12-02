@@ -1,7 +1,11 @@
 #!/bin/sh
 # Stands in for cockpit-helper in the demo: the bar shows the same made-up
 # numbers in every clip, not the load of the computer that records it.
+# A clip can change them: `run.py demo cue usage ...` writes $FAKE_METRICS.
 # The fields are `Metrics` in src/types.rs. GiB = 1073741824 bytes.
+if [ -n "${FAKE_METRICS-}" ] && [ -f "$FAKE_METRICS" ]; then
+  exec cat "$FAKE_METRICS"
+fi
 cat <<'EOF'
 {"cpu":23.0,"mem_used":10092646400,"mem_total":34359738368,"swap_used":0,"swap_total":0,"mem_pressure":null,"claude":{"present":true,"today_cost":4.82,"today_tokens":1250000,"block_active":true,"block_cost":2.1,"block_tokens":610000,"block_elapsed_frac":0.38,"block_is_quota":true,"block_remaining_min":142.0,"block_window_min":300.0},"codex":{"present":false}}
 EOF
