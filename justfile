@@ -1,4 +1,5 @@
 plugins_dir := env_var('HOME') / ".config/zellij/plugins"
+themes_dir := env_var('HOME') / ".config/zellij/themes"
 
 [group("build")]
 build-all:
@@ -29,14 +30,20 @@ install: build-all
     @# zellij 0.46 tracks commands itself. Removing the old shell script turns a
     @# leftover `[ -f ... ] && . .../cockpit-shell.sh` line in a shell rc into a no-op.
     rm -f "{{plugins_dir}}/cockpit-shell.sh"
+    @# The theme does nothing until `theme_dark "cockpit"` is in the zellij config.
+    mkdir -p "{{themes_dir}}"
+    cp assets/themes/cockpit.kdl "{{themes_dir}}/cockpit.kdl"
     @echo ""
     @echo "Installed plugin, helper, cockpit-pr, cockpit-tree and cockpit-restart to {{plugins_dir}}"
+    @echo "Installed the cockpit theme to {{themes_dir}}"
     @echo "Next:"
     @echo "  1. Add the default_tab_template from assets/layout.kdl to your zellij config/layout."
     @echo "  2. For the PR tags, merge assets/cockpit-hooks.json into ~/.claude/settings.json (keep your existing hooks)."
+    @echo "  3. Optional, for readable pane titles: add theme_dark \"cockpit\" to your zellij config."
 
 [group("install")]
 uninstall:
+    rm -f "{{themes_dir}}/cockpit.kdl"
     rm -f "{{plugins_dir}}/zellij-cockpit.wasm" "{{plugins_dir}}/cockpit-helper" "{{plugins_dir}}/cockpit-shell.sh" "{{plugins_dir}}/cockpit-pr" "{{plugins_dir}}/cockpit-tree" "{{plugins_dir}}/cockpit-restart"
 
 # Rebuild + install, then hot-reload the bar in the running zellij session (no restart).

@@ -1,0 +1,42 @@
+// zellij-cockpit theme: zellij's default theme, with pane frames and their
+// titles in the terminal's own colors.
+//
+// zellij's default theme draws frame titles in fixed colors: dark green for
+// the focused pane and gray for the others. On some dark backgrounds, and
+// through some terminals, they are hard to read. Here they use the
+// terminal's palette instead, like cockpit's bar does: its green for the
+// focused pane, its normal light gray for the others. Every other part stays
+// zellij's default theme.
+//
+// `just install` copies this file to ~/.config/zellij/themes/. Turn it on in
+// your zellij config with:
+//
+//     theme_dark "cockpit"
+themes {
+    cockpit {
+        frame_selected {
+            base 2
+            background 11 11 11
+            emphasis_0 3
+            emphasis_1 4
+            emphasis_2 5
+            emphasis_3 1
+        }
+        frame_unselected {
+            base 7
+            background 11 11 11
+            emphasis_0 3
+            emphasis_1 4
+            emphasis_2 5
+            emphasis_3 5
+        }
+        frame_highlight {
+            base 3
+            background 11 11 11
+            emphasis_0 6
+            emphasis_1 5
+            emphasis_2 3
+            emphasis_3 3
+        }
+    }
+}
