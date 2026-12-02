@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use zellij_cockpit::process;
-use zellij_cockpit::restart::{self, Found, Record, RegistryEntry};
+use zellij_cockpit::restart::{self, Record};
 
 const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the background copy waits for the new client.
@@ -151,60 +151,10 @@ fn read_session(session: &str) -> Result<Record, String> {
         .map_err(|e| format!("cannot read session '{session}': {e}"))?;
     let panes: Value =
         serde_json::from_str(&out).map_err(|e| format!("cannot read session '{session}': {e}"))?;
-    Ok(restart::build(session, &panes, &running_claudes()))
-}
-
-/// Every live process in Claude Code's registry, `~/.claude/sessions`.
-fn running_claudes() -> Vec<Found> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Vec::new();
-    };
-    let Ok(files) = fs::read_dir(PathBuf::from(home).join(".claude/sessions")) else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for file in files.flatten() {
-        let path = file.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(pid) = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Some(entry) = fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<RegistryEntry>(&t).ok())
-        else {
-            continue;
-        };
-        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-        let stat = fs::read_to_string(proc_dir.join("stat")).ok();
-        if !restart::is_live(&entry, stat.as_deref()) {
-            continue;
-        }
-        let env = fs::read(proc_dir.join("environ"))
-            .map(|raw| restart::parse_environ(&raw))
-            .unwrap_or_default();
-        let exe = fs::read_link(proc_dir.join("exe"))
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
-        found.push(Found {
-            pid,
-            id: entry.session_id,
-            name: entry.name,
-            cwd: entry.cwd,
-            kind: entry.kind,
-            started_at: entry.started_at,
-            program: restart::choose_program(exe.as_deref()),
-            zellij_session: env.get("ZELLIJ_SESSION_NAME").cloned(),
-            pane_id: env.get("ZELLIJ_PANE_ID").cloned(),
-        });
-    }
-    found
+    let found = std::env::var_os("HOME")
+        .map(|home| restart::running(Path::new(&home)))
+        .unwrap_or_default();
+    Ok(restart::build(session, &panes, &found))
 }
 
 /// Kill the session, start the background copy that reopens the tabs, and

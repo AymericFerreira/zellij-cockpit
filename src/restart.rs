@@ -8,8 +8,8 @@
 //! environment. Together with `zellij action list-panes --json`, they tell
 //! which conversation runs in which pane of which tab.
 //!
-//! The reads of `/proc`, the files and the zellij calls live in
-//! `src/bin/restart.rs`.
+//! `running` reads the registry and `/proc`. The other reads of files and
+//! the zellij calls live in `src/bin/restart.rs`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -119,6 +119,58 @@ pub struct RegistryEntry {
     /// Field 22 of `/proc/<pid>/stat` when Claude Code started.
     #[serde(default, deserialize_with = "null_as_empty")]
     pub proc_start: String,
+}
+
+/// Every live process in Claude Code's registry, `<home>/.claude/sessions`.
+/// `cockpit-restart` reopens them, and `cockpit-tree` leaves them out of the
+/// past conversations.
+pub fn running(home: &Path) -> Vec<Found> {
+    let Ok(files) = std::fs::read_dir(home.join(".claude/sessions")) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for file in files.flatten() {
+        let path = file.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(pid) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(entry) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<RegistryEntry>(&t).ok())
+        else {
+            continue;
+        };
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let stat = std::fs::read_to_string(proc_dir.join("stat")).ok();
+        if !is_live(&entry, stat.as_deref()) {
+            continue;
+        }
+        let env = std::fs::read(proc_dir.join("environ"))
+            .map(|raw| parse_environ(&raw))
+            .unwrap_or_default();
+        let exe = std::fs::read_link(proc_dir.join("exe"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        found.push(Found {
+            pid,
+            id: entry.session_id,
+            name: entry.name,
+            cwd: entry.cwd,
+            kind: entry.kind,
+            started_at: entry.started_at,
+            program: choose_program(exe.as_deref()),
+            zellij_session: env.get("ZELLIJ_SESSION_NAME").cloned(),
+            pane_id: env.get("ZELLIJ_PANE_ID").cloned(),
+        });
+    }
+    found
 }
 
 /// The `KEY=value` pairs of a `/proc/<pid>/environ` file.
@@ -298,6 +350,16 @@ pub fn command(program: &str, id: &str) -> Vec<String> {
         "bash".into(),
         "-lc".into(),
         format!("exec {} --resume {}", quote(program), quote(id)),
+    ]
+}
+
+/// The command a pane runs to start a new conversation. A login shell too,
+/// like `command`.
+pub fn start_command(program: &str) -> Vec<String> {
+    vec![
+        "bash".into(),
+        "-lc".into(),
+        format!("exec {}", quote(program)),
     ]
 }
 
@@ -698,6 +760,45 @@ mod tests {
             command("/opt/my claude", "c-1"),
             ["bash", "-lc", "exec '/opt/my claude' --resume c-1"]
         );
+    }
+
+    #[test]
+    fn start_command_execs_the_program_in_a_login_shell() {
+        assert_eq!(start_command("claude"), ["bash", "-lc", "exec claude"]);
+        assert_eq!(
+            start_command("/opt/my claude"),
+            ["bash", "-lc", "exec '/opt/my claude'"]
+        );
+    }
+
+    // It reads the start time of this process from /proc.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn running_reads_only_live_entries() {
+        let home = std::env::temp_dir().join(format!("cockpit-running-{}", std::process::id()));
+        let sessions = home.join(".claude/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        // This test process is alive, with a real start time.
+        let me = std::process::id();
+        let stat = std::fs::read_to_string(format!("/proc/{me}/stat")).unwrap();
+        let start = start_time(&stat).unwrap().to_owned();
+        std::fs::write(
+            sessions.join(format!("{me}.json")),
+            format!(r#"{{"sessionId":"live","kind":"interactive","procStart":"{start}"}}"#),
+        )
+        .unwrap();
+        // Same pid, other start time: the pid went to another process.
+        std::fs::write(
+            sessions.join("1.json"),
+            r#"{"sessionId":"reused","procStart":"1"}"#,
+        )
+        .unwrap();
+        // Not a registry entry.
+        std::fs::write(sessions.join("2.json"), r#"{"peerToken":"x"}"#).unwrap();
+        std::fs::write(sessions.join("notes.txt"), "x").unwrap();
+        let ids: Vec<String> = running(&home).into_iter().map(|f| f.id).collect();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(ids, ["live"]);
     }
 
     #[test]

@@ -56,3 +56,7 @@ pub mod opener;
 /// The record and the plan of `cockpit-restart`.
 #[cfg(feature = "native")]
 pub mod restart;
+
+/// The past Claude Code conversations of a folder, for `cockpit-tree`.
+#[cfg(feature = "native")]
+pub mod conversations;

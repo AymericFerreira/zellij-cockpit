@@ -165,10 +165,23 @@ It refreshes every 2 seconds. Keys:
 | `x` | close the selected pane, after you press `y` to confirm; on a PR row, its pane. This stops the agent in it. The footer says when its tab or session closes too. Any other key keeps the pane |
 | `p` | show or hide the preview |
 | `→` | answer the question the selected pane waits on; `←` goes back |
+| `n` | open a new tab with a new Claude Code conversation in the selected row's repo |
+| `R` | list the past Claude Code conversations of the selected row's repo, to resume one in a new tab; `Esc` goes back |
 | `z` | show or hide the panes idle for more than a day |
 | `/` | filter the panes, see below |
 | `r` | refresh now |
 | `q` or `Esc` | quit; with a filter, `Esc` clears it first |
+
+`n` and `R` work on any pane or PR row, and act on that row's repo.
+`n` opens a tab named after the repo, in the repo folder, that runs `claude`.
+`R` lists the repo's past conversations, newest first, with their title and how long ago they last changed.
+The title is the name you gave with `/rename`, else the title Claude Code made, else your first message.
+Conversations that run right now, in a pane or not, are left out.
+Pick one with `↑` `↓` and `Enter`: a new tab runs `claude --resume <id>` in the repo folder.
+The list only holds conversations started in the repo folder itself, not in its worktrees.
+Both start Claude Code through a login shell, `bash -lc`, so it gets your usual environment, like `cockpit-restart` does.
+The new tab opens in the session the tree runs in, so both keys need the tree inside zellij.
+With `--popup`, the tree closes once the tab is open.
 
 `x` closes only the pane you saw.
 Right before it closes, the tree reads the session again.
@@ -220,7 +233,7 @@ Folders match too, so a word like `home` can match almost every pane.
 It prints the folded row closed, with its count.
 
 To open it in a floating pane with a key, add a binding to your zellij config, for example in `shared_except "locked"`.
-With `--popup`, a jump also quits the tree, so the floating pane closes once you are on the pane.
+With `--popup`, a jump or a new tab also quits the tree, so the floating pane closes once you are on the pane.
 On a Mac, Alt is the Option key (⌥): set your terminal to send Option as Alt, also when you reach zellij over SSH.
 
 ```kdl

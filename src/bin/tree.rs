@@ -5,10 +5,12 @@
 //! arrows or j/k, Enter jumps to the pane, → answers its question, o opens
 //! a PR, y copies its link, x closes the pane once you say yes, z shows the
 //! panes idle for more than a day, / filters the panes by what you type,
-//! q quits. PR links and the URLs in the preview are clickable. With
-//! `--once`, or when its output is not a terminal, it prints the tree once.
-//! With `--popup`, a jump also quits, so a floating pane opened by a
-//! shortcut closes once it has done its job.
+//! q quits. `n` opens a new tab with Claude Code in the selected pane's
+//! repo, and `R` lists the repo's past conversations to resume one. PR links
+//! and the URLs in the preview are clickable. With `--once`, or when its
+//! output is not a terminal, it prints the tree once. With `--popup`, a jump
+//! or a new tab also quits, so a floating pane opened by a shortcut closes
+//! once it has done its job.
 //!
 //! Beside the tree, a preview shows the last lines of the selected pane, so
 //! you can read what an agent asks without jumping to it. `p` hides it.
@@ -31,11 +33,13 @@ use ratatui::{DefaultTerminal, Frame};
 use serde_json::Value;
 
 use zellij_cockpit::close::{self, Closing};
+use zellij_cockpit::conversations::{self, Conversation};
 use zellij_cockpit::link;
 use zellij_cockpit::opener::{self, Opener};
 use zellij_cockpit::pr::{self, PaneTag};
 use zellij_cockpit::preview;
 use zellij_cockpit::process;
+use zellij_cockpit::restart;
 use zellij_cockpit::tree::{self, Closes, Pane, Row, Target, Tone, Tree};
 
 const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -273,6 +277,10 @@ struct App {
     /// `→` came before this pane was read: answer once it is, if it is
     /// still the selected one.
     answer_wanted: Option<PaneKey>,
+    /// The past conversations `R` lists, in place of the tree.
+    resume: Option<Resume>,
+    /// A new tab is being opened. Only one at a time.
+    opening: bool,
     /// `x` asks in the footer whether to close this pane.
     closing: Option<Closing>,
     /// The pane being closed. Only one at a time.
@@ -283,6 +291,22 @@ struct App {
     typing: bool,
     /// How many panes match the filter, and how many there are.
     matched: (usize, usize),
+}
+
+/// A repo, as `n` and `R` use it.
+#[derive(Clone)]
+struct RepoAt {
+    name: String,
+    path: String,
+}
+
+/// The past conversations of a repo, to resume one.
+struct Resume {
+    /// Kept here: a refresh can move the selection in the tree meanwhile.
+    repo: RepoAt,
+    /// None while they are read.
+    list: Option<Result<Vec<Conversation>, String>>,
+    chosen: ListState,
 }
 
 /// What the preview read from a pane.
@@ -309,9 +333,22 @@ type PaneKey = (String, u32);
 /// What a jump or an open reports back to the screen. A close gives the
 /// pane too, when it is gone.
 enum Done {
-    Jump { worked: bool, message: String },
+    Jump {
+        worked: bool,
+        message: String,
+    },
     Open(String),
     Answer(String),
+    /// A new tab opened, or why not.
+    Tab {
+        worked: bool,
+        message: String,
+    },
+    /// The past conversations of the repo at `path`.
+    Past {
+        path: String,
+        list: Result<Vec<Conversation>, String>,
+    },
     Close(Option<PaneKey>, String),
 }
 
@@ -444,6 +481,26 @@ impl App {
                         self.previewing = None;
                         self.message = Some(message);
                     }
+                    Done::Tab { worked, message } => {
+                        self.opening = false;
+                        // The new tab has focus, so the popup has nothing left to do.
+                        if worked && self.popup {
+                            return Ok(());
+                        }
+                        if worked {
+                            self.resume = None;
+                        }
+                        self.message = Some(message);
+                    }
+                    Done::Past { path, list } => {
+                        if let Some(resume) = self.resume.as_mut()
+                            && resume.repo.path == path
+                        {
+                            let any = list.as_ref().is_ok_and(|l| !l.is_empty());
+                            resume.chosen.select(any.then_some(0));
+                            resume.list = Some(list);
+                        }
+                    }
                     Done::Close(closed, message) => {
                         self.closing_now = None;
                         self.message = Some(message);
@@ -487,6 +544,10 @@ impl App {
                     self.answer_key(key.code, &done);
                     break;
                 }
+                if self.resume.is_some() {
+                    self.resume_key(key.code, &done);
+                    break;
+                }
                 if self.typing {
                     if key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -514,6 +575,8 @@ impl App {
                         self.select(tree::step(&self.rows, None, false));
                     }
                     KeyCode::Enter => self.jump(&done),
+                    KeyCode::Char('n') => self.new_conversation(&done),
+                    KeyCode::Char('R') => self.list_past(&done),
                     KeyCode::Char('o') => self.open_pr(&done),
                     KeyCode::Char('y') => self.copy_link(),
                     KeyCode::Char('x') => self.ask_close(),
@@ -722,6 +785,147 @@ impl App {
         });
     }
 
+    /// The repo of the selected pane or PR row, or why there is none.
+    fn selected_repo(&self) -> Result<RepoAt, String> {
+        let target = self.target().ok_or("select a pane or PR row first")?;
+        self.snapshot
+            .as_ref()
+            .and_then(|s| {
+                s.tree
+                    .panes()
+                    .find(|(_, p)| p.session == target.session && p.id == target.pane)
+            })
+            .map(|(repo, _)| RepoAt {
+                name: repo.name.clone(),
+                path: repo.path.clone(),
+            })
+            .ok_or_else(|| "this pane is gone, select another one".to_owned())
+    }
+
+    /// `n`: a new tab with Claude Code in the selected row's repo.
+    fn new_conversation(&mut self, done: &mpsc::Sender<Done>) {
+        let repo = match self.selected_repo() {
+            Ok(repo) => repo,
+            Err(e) => {
+                self.message = Some(e);
+                return;
+            }
+        };
+        let command = restart::start_command(restart::DEFAULT_PROGRAM);
+        let message = format!("opened a new Claude Code in {}", repo.name);
+        self.open_tab(repo, command, message, done);
+    }
+
+    /// `R`: list the past conversations of the selected row's repo.
+    fn list_past(&mut self, done: &mpsc::Sender<Done>) {
+        // Resuming one needs a tab in this session: say so now, not after
+        // the list is read.
+        if let Err(e) = here() {
+            self.message = Some(e);
+            return;
+        }
+        let repo = match self.selected_repo() {
+            Ok(repo) => repo,
+            Err(e) => {
+                self.message = Some(e);
+                return;
+            }
+        };
+        // A `→` still waiting on its read must not open the answer view
+        // behind the list: the list's keys would go to a pane you do not see.
+        self.answer_wanted = None;
+        let path = repo.path.clone();
+        self.resume = Some(Resume {
+            repo,
+            list: None,
+            chosen: ListState::default(),
+        });
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let list = past(&path);
+            let _ = done.send(Done::Past { path, list });
+        });
+    }
+
+    /// Keys while the past conversations show: move, resume, or go back.
+    fn resume_key(&mut self, code: KeyCode, done: &mpsc::Sender<Done>) {
+        let Some(resume) = self.resume.as_mut() else {
+            return;
+        };
+        let count = match &resume.list {
+            Some(Ok(list)) => list.len(),
+            _ => 0,
+        };
+        let at = resume.chosen.selected();
+        match code {
+            KeyCode::Down | KeyCode::Char('j') if count > 0 => {
+                let next = at.map_or(0, |i| (i + 1).min(count - 1));
+                resume.chosen.select(Some(next));
+            }
+            KeyCode::Up | KeyCode::Char('k') if count > 0 => {
+                resume
+                    .chosen
+                    .select(Some(at.map_or(0, |i| i.saturating_sub(1))));
+            }
+            KeyCode::Home | KeyCode::Char('g') if count > 0 => resume.chosen.select(Some(0)),
+            KeyCode::End | KeyCode::Char('G') if count > 0 => {
+                resume.chosen.select(Some(count - 1));
+            }
+            KeyCode::Enter => {
+                let chosen = match (&resume.list, at) {
+                    (Some(Ok(list)), Some(i)) => list.get(i).cloned(),
+                    _ => None,
+                };
+                if let Some(chosen) = chosen {
+                    let repo = resume.repo.clone();
+                    let command = restart::command(restart::DEFAULT_PROGRAM, &chosen.id);
+                    let message = format!("resumed \"{}\" in {}", chosen.title, repo.name);
+                    self.open_tab(repo, command, message, done);
+                }
+            }
+            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('q') => {
+                self.resume = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Open a tab named after `repo`, in its folder, that runs `command`,
+    /// in the session the tree runs in. On a thread, like a jump.
+    fn open_tab(
+        &mut self,
+        repo: RepoAt,
+        command: Vec<String>,
+        message: String,
+        done: &mpsc::Sender<Done>,
+    ) {
+        let session = match here() {
+            Ok(session) => session,
+            Err(e) => {
+                self.message = Some(e);
+                return;
+            }
+        };
+        if self.opening {
+            self.message = Some("still opening the last tab".to_owned());
+            return;
+        }
+        self.opening = true;
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(match open_tab(&session, &repo, &command) {
+                Ok(()) => Done::Tab {
+                    worked: true,
+                    message,
+                },
+                Err(e) => Done::Tab {
+                    worked: false,
+                    message: format!("cannot open a tab: {e}"),
+                },
+            });
+        });
+    }
+
     /// `x`: ask in the footer whether to close the selected pane. On a PR
     /// row, that is the pane the PR belongs to.
     fn ask_close(&mut self) {
@@ -829,7 +1033,9 @@ impl App {
         let [body, footer] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(footer_rows)])
                 .areas(frame.area());
-        if !self.loaded {
+        if let Some(resume) = self.resume.as_mut() {
+            draw_past(frame, body, resume, now_ms());
+        } else if !self.loaded {
             frame.render_widget(Paragraph::new("reading the zellij sessions…"), body);
         } else {
             let body = if self.preview_on {
@@ -906,12 +1112,15 @@ impl App {
         // The short help still fits a floating pane in an 80-column terminal.
         // The shortest one leaves room for a filter.
         let room = (footer.width as usize).saturating_sub(Line::from(spans.clone()).width());
-        let helps: &[&str] = if self.typing {
+        let helps: &[&str] = if self.resume.is_some() {
+            &["↑↓ choose · enter resume in a new tab · esc back"]
+        } else if self.typing {
             &["enter keep · esc clear"]
         } else {
             &[
-                "↑↓ move · enter jump · → answer · o open PR · y copy link · x close · p preview · z folded · / filter · r refresh · q quit",
-                "↑↓ move · enter jump · → answer · o open · y copy · x close · / filter · q quit",
+                "↑↓ move · enter jump · → answer · n new Claude · R resume · o open PR · y copy link · x close · p preview · z folded · / filter · r refresh · q quit",
+                "↑↓ move · enter jump · → answer · n new · R resume · o open · y copy · x close · / filter · q quit",
+                "↑↓ move · enter · → answer · n new · R resume · x close · / filter · q quit",
                 "↑↓ move · enter jump · / filter · q quit",
             ]
         };
@@ -1350,6 +1559,90 @@ fn jump(target: &Target) -> Result<(), String> {
         ],
     };
     process::run("zellij", &args, ZELLIJ_TIMEOUT).map(|_| ())
+}
+
+/// The zellij session the tree runs in. New tabs open there.
+fn here() -> Result<String, String> {
+    std::env::var("ZELLIJ_SESSION_NAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "n and R need zellij: run the tree inside a zellij session".to_owned())
+}
+
+/// Open a tab in `session`, named after the repo, in its folder, that runs
+/// `command`. zellij gives the new tab the focus.
+fn open_tab(session: &str, repo: &RepoAt, command: &[String]) -> Result<(), String> {
+    if !std::path::Path::new(&repo.path).is_dir() {
+        return Err(format!("{} is not a folder", repo.path));
+    }
+    let action = restart::new_tab_args(&repo.name, &repo.path, command);
+    let mut args = vec!["--session", session, "action"];
+    args.extend(action.iter().map(String::as_str));
+    process::run("zellij", &args, ZELLIJ_TIMEOUT).map(|_| ())
+}
+
+/// The past Claude Code conversations of the folder `path`, without the
+/// ones that run now.
+fn past(path: &str) -> Result<Vec<Conversation>, String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    let home = std::path::Path::new(&home);
+    let running = restart::running(home).into_iter().map(|f| f.id).collect();
+    conversations::read(&home.join(".claude/projects"), path, &running)
+}
+
+/// The past conversations of a repo, newest first, with how long ago each
+/// one last changed.
+fn draw_past(frame: &mut Frame, area: Rect, resume: &mut Resume, now: u64) {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let [head, body] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(area);
+    let repo = &resume.repo;
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw("resume a conversation of "),
+            Span::styled(
+                preview::printable(&repo.name),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(preview::printable(&repo.path), dim),
+        ])),
+        head,
+    );
+    let list = match &resume.list {
+        None => {
+            frame.render_widget(
+                Paragraph::new("reading the conversations…").style(dim),
+                body,
+            );
+            return;
+        }
+        Some(Err(e)) => {
+            frame.render_widget(
+                Paragraph::new(preview::printable(e)).style(Style::new().fg(Color::Red)),
+                body,
+            );
+            return;
+        }
+        Some(Ok(list)) if list.is_empty() => {
+            frame.render_widget(
+                Paragraph::new("no past Claude Code conversation to resume here").style(dim),
+                body,
+            );
+            return;
+        }
+        Some(Ok(list)) => list,
+    };
+    let items: Vec<ListItem> = list
+        .iter()
+        .map(|c| {
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{:>4}  ", tree::ago(now, c.modified_ms)), dim),
+                Span::raw(preview::printable(&c.title)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items).highlight_style(Style::new().bg(Color::DarkGray));
+    frame.render_stateful_widget(list, body, &mut resume.chosen);
 }
 
 /// Put `url` on the clipboard of the terminal with OSC 52. zellij sends it on
