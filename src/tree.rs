@@ -576,6 +576,49 @@ mod tests {
     }
 
     #[test]
+    fn a_merged_pr_leaves_the_tree() {
+        use crate::pr::PrStatus;
+        use std::collections::HashMap;
+        let mut p = pane_json(3, "/w/a", "Idle", "");
+        p["title"] = json!("#438 | #441 · Fix camera");
+        let mut tag = PaneTag {
+            session: "s".into(),
+            pane: 3,
+            base: "Fix camera".into(),
+            applied: "#438 | #441 · Fix camera".into(),
+            ..Default::default()
+        };
+        tag.add(Pr::new("https://github.com/o/r/pull/438".into(), 438));
+        tag.add(Pr::new("https://github.com/o/r/pull/441".into(), 441));
+        let pr_rows = |tag: &PaneTag| -> Vec<String> {
+            let repos = group(
+                panes("s", &json!([p.clone()]), std::slice::from_ref(tag), NOW),
+                |c| Some(c.to_owned()),
+            );
+            rows(&repos, false, NOW)
+                .iter()
+                .map(Row::text)
+                .filter(|t| t.contains("PR #"))
+                .collect()
+        };
+        assert_eq!(pr_rows(&tag).len(), 2);
+        // #438 is merged. The refresh drops it, but has not renamed the pane yet.
+        let finished = PrStatus {
+            finished: true,
+            badges: String::new(),
+        };
+        let merged = HashMap::from([(tag.prs[0].url.clone(), finished.clone())]);
+        tag.apply(&merged);
+        let left = pr_rows(&tag);
+        assert_eq!(left.len(), 1);
+        assert!(left[0].contains("PR #441"));
+        // #441 is closed: no PR row is left.
+        let closed = HashMap::from([(tag.prs[0].url.clone(), finished)]);
+        tag.apply(&closed);
+        assert!(pr_rows(&tag).is_empty());
+    }
+
+    #[test]
     fn groups_by_repo_most_urgent_first() {
         let list = json!([
             pane_json(1, "/w/zenith", "Idle", ""),
