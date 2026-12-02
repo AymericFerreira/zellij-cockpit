@@ -71,10 +71,26 @@ demo-attach:
 demo-stop:
     python3 tests/e2e/run.py demo stop
 
+# A bash in the demo world, with a made-up prompt and a new user's HOME.
+[group("demo")]
+demo-shell:
+    python3 tests/e2e/run.py demo shell
+
 # Start a demo, fail if a real user, host or path shows on any tab, then stop it.
 [group("demo")]
 demo-check:
     python3 tests/e2e/run.py demo check
+
+# Record every clip of demo/clips.txt with vhs, then join them into one video.
+# Each clip also gives a GIF. Everything goes to demo/out/.
+[group("demo")]
+video:
+    python3 demo/record.py
+
+# Record only these clips, and their GIFs, without the video: `just clip filter`.
+[group("demo")]
+clip +names:
+    python3 demo/record.py {{names}}
 
 # Build, then copy the wasm plugin and native helper into the zellij plugins dir.
 [group("install")]

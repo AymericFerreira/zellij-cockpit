@@ -3,7 +3,9 @@
 
     run.py [--keep] [--list] [scenario ...]   run the scenarios, all by default
     run.py demo start                         start the demo session, detached
-    run.py demo attach                        attach this terminal to it
+    run.py demo attach [--click TAB ...]      attach this terminal to it
+    run.py demo click                         click the next --click tab
+    run.py demo shell                         a bash in the demo world
     run.py demo stop                          stop it and remove it
     run.py demo check                         fail if real names show on screen
 
@@ -15,11 +17,9 @@ either way.
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import os
 import signal
-import socket
 import sys
 import time
 import traceback
@@ -192,12 +192,110 @@ def demo_start() -> int:
     return 0
 
 
-def demo_attach() -> int:
-    env = json.loads((DEMO_ROOT / "env.json").read_text())
+def demo_env() -> dict[str, str]:
+    return json.loads((DEMO_ROOT / "env.json").read_text())
+
+
+def demo_tmux(env: dict[str, str], *args: str) -> str:
+    out = kit.subprocess.run(
+        ["tmux", "-L", DEMO_ROOT.name, *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    return out.stdout
+
+
+def demo_attach(click: list[str]) -> int:
+    """Attach this terminal. With `click`, each Ctrl+] clicks the next of
+    these tabs on the bar: vhs has no mouse, so a tape presses Ctrl+]."""
+    env = demo_env()
+    clicks = DEMO_ROOT / "clicks.json"
+    clicks.write_text(json.dumps(click))
+    if click:
+        # Quiet: tmux would show the output of run-shell over the pane.
+        log = DEMO_ROOT / "click.log"
+        cmd = (
+            f"'{sys.executable}' '{Path(__file__).resolve()}' demo click >>'{log}' 2>&1"
+        )
+        demo_tmux(env, "bind-key", "-n", "C-]", "run-shell", "-b", cmd)
     os.execve(
         "/usr/bin/env",
         ["env", "tmux", "-L", DEMO_ROOT.name, "attach", "-t", "main"],
         env,
+    )
+
+
+def demo_click() -> int:
+    """Click the next tab of `attach --click` on the bar, the first row.
+    tmux passes the mouse report to zellij as if the terminal sent it."""
+    env = demo_env()
+    clicks = DEMO_ROOT / "clicks.json"
+    todo = json.loads(clicks.read_text())
+    if not todo:
+        print("demo click: no tab left to click")
+        return 1
+    tab, rest = todo[0], todo[1:]
+    clicks.write_text(json.dumps(rest))
+    bar = demo_tmux(env, "capture-pane", "-p", "-t", "main").splitlines()[0]
+    at = bar.find(f" {tab} ")
+    if at < 0:
+        print(f"demo click: no tab {tab!r} on the bar: {bar!r}")
+        return 1
+    # Mouse reports count columns from 1. Click the middle of the name.
+    col = at + 1 + 1 + len(tab) // 2
+    press = f"\x1b[<0;{col};1M\x1b[<0;{col};1m"
+    demo_tmux(env, "send-keys", "-t", "main", "-l", press)
+    return 0
+
+
+def demo_shell() -> int:
+    """A bash in the demo world, with a made-up prompt, for clips that run
+    commands. It reaches the demo session like the tree does. Its HOME is a
+    new user's folder, with the cockpit binaries in place but not set up,
+    so `cockpit-setup` only sees made-up files."""
+    env = demo_env()
+    home = DEMO_ROOT / "fresh"
+    fresh_home(home, DEMO_ROOT / "bin")
+    env["HOME"] = str(home)
+    # Setup then finds ~/.config/zellij, as on a new computer.
+    env.pop("ZELLIJ_CONFIG_DIR", None)
+    env.pop("XDG_CONFIG_HOME", None)
+    env["PATH"] = f"{home / '.local' / 'bin'}:{env['PATH']}"
+    env["PS1"] = r"\[\e[1;32m\]demo@cockpit\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]$ "
+    env["HISTFILE"] = "/dev/null"
+    os.chdir(home)
+    os.execve("/usr/bin/env", ["env", "bash", "--noprofile", "--norc", "-i"], env)
+
+
+def fresh_home(home: Path, bin_dir: Path) -> None:
+    """A user who ran `just install`, and has a short zellij config and
+    Claude Code settings of their own."""
+    plugins = home / ".config" / "zellij" / "plugins"
+    plugins.mkdir(parents=True, exist_ok=True)
+    (home / ".local" / "bin").mkdir(parents=True, exist_ok=True)
+    for name in [
+        "zellij-cockpit.wasm",
+        "cockpit-helper",
+        "cockpit-pr",
+        "cockpit-tree",
+        "cockpit-restart",
+        "cockpit-setup",
+    ]:
+        target = plugins / name
+        if not target.exists():
+            target.symlink_to(bin_dir / name)
+    (home / ".config" / "zellij" / "config.kdl").write_text(
+        "// My zellij config\n"
+        "pane_frames true\n"
+        "copy_on_select true\n"
+        'scrollback_editor "vim"\n'
+    )
+    (home / ".claude").mkdir(exist_ok=True)
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"permissions": {"allow": ["Bash(cargo test:*)"]}}, indent=2) + "\n"
     )
 
 
@@ -213,12 +311,7 @@ def demo_check() -> int:
 
 
 def check_tabs(w: kit.World) -> int:
-    secrets = {getpass.getuser(), socket.gethostname(), str(Path.home()), str(kit.REPO)}
-    for line in kit.subprocess.run(
-        ["git", "config", "user.name"], capture_output=True, text=True, cwd=kit.REPO
-    ).stdout.splitlines():
-        secrets.add(line.strip())
-    secrets.discard("")
+    secrets = kit.real_names()
     tabs = [t["name"] for t in json.loads(w.zellij("list-tabs", "--json"))]
     found = []
     for i, name in enumerate(tabs):
@@ -237,7 +330,41 @@ def check_tabs(w: kit.World) -> int:
     return 0
 
 
+def demo_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="run.py demo")
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("start", help="start the demo session, detached")
+    attach = sub.add_parser("attach", help="attach this terminal to it")
+    attach.add_argument(
+        "--click",
+        action="append",
+        default=[],
+        metavar="TAB",
+        help="each Ctrl+] clicks the next of these tabs on the bar",
+    )
+    sub.add_parser("click", help="click the next tab given to attach --click")
+    sub.add_parser("shell", help="a bash in the demo world")
+    sub.add_parser("stop", help="stop it and remove it")
+    sub.add_parser("check", help="fail if real names show on screen")
+    args = parser.parse_args(argv)
+    if args.action == "start":
+        return demo_start()
+    if args.action == "attach":
+        return demo_attach(args.click)
+    if args.action == "click":
+        return demo_click()
+    if args.action == "shell":
+        return demo_shell()
+    if args.action == "stop":
+        demo_stop()
+        return 0
+    return demo_check()
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["demo"]:
+        stop_on_signals()
+        return demo_main(sys.argv[2:])
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -252,18 +379,6 @@ def main() -> int:
         for name, fn in SCENARIOS.items():
             print(f"{name:<22} {fn.__doc__.splitlines()[0]}")
         return 0
-    if args.names[:1] == ["demo"]:
-        action = args.names[1] if len(args.names) > 1 else ""
-        actions = {
-            "start": demo_start,
-            "attach": demo_attach,
-            "stop": lambda: demo_stop() or 0,
-            "check": demo_check,
-        }
-        if action not in actions:
-            print("usage: run.py demo start|attach|stop|check")
-            return 2
-        return actions[action]()
     return run_tests(args.names, args.keep)
 
 

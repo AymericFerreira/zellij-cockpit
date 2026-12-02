@@ -19,12 +19,14 @@ Only the Python standard library is used. Linux only: cleanup reads /proc.
 from __future__ import annotations
 
 import fcntl
+import getpass
 import json
 import os
 import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import time
 from collections.abc import Callable
@@ -42,6 +44,28 @@ PREFIX = "zc-e2e-"
 
 class Failure(Exception):
     """A scenario check that did not hold."""
+
+
+def real_names() -> set[str]:
+    """Words that must never show in the demo: the user, the host, the home
+    folder, this checkout's path, the git name and email, and the GitHub
+    owner of this repo. Checked without case."""
+    names = {getpass.getuser(), socket.gethostname(), str(Path.home()), str(REPO)}
+    for key in ["user.name", "user.email"]:
+        names.add(git_config(key))
+    remote = git_config("remote.origin.url")
+    found = re.search(r"github\.com[:/]([^/]+)/", remote)
+    if found:
+        names.add(found.group(1))
+    names.discard("")
+    return names
+
+
+def git_config(key: str) -> str:
+    out = subprocess.run(
+        ["git", "config", key], capture_output=True, text=True, cwd=REPO, check=False
+    )
+    return out.stdout.strip()
 
 
 # ---------------------------------------------------------------- building
@@ -91,7 +115,13 @@ class Build:
 def build(wasm: bool = False) -> Build:
     """Build the cockpit binaries and the fake claude once per run."""
     zellij = real_zellij()
-    bins = ["cockpit-tree", "cockpit-pr", "cockpit-helper", "cockpit-restart"]
+    bins = [
+        "cockpit-tree",
+        "cockpit-pr",
+        "cockpit-helper",
+        "cockpit-restart",
+        "cockpit-setup",
+    ]
     cmd = ["cargo", "build", "--quiet", "--features", "native"]
     for b in bins:
         cmd += ["--bin", b]

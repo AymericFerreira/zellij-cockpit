@@ -202,6 +202,9 @@ int main(int argc, char **argv) {
     }
     register_session(sid, cwd);
 
+    // Claude Code hides the terminal cursor. So does this fake, so a demo
+    // clip shows no stray block under its text.
+    printf("\033[?25l");
     if (title[0]) printf("\033]0;%s\007", title);
     for (int i = 0; i < nlines; i++) printf("%s\r\n", lines[i]);
     for (int i = 0; i < ntasks; i++) report("working", NULL, NULL, tasks[i][0], tasks[i][1]);
