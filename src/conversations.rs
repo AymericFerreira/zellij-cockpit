@@ -691,7 +691,7 @@ mod tests {
 
     #[test]
     fn without_inner_repos_leaves_out_a_repo_inside_the_repo() {
-        let mut c = |id: &str, cwd: &str| {
+        let c = |id: &str, cwd: &str| {
             let mut c = at(id, 1);
             c.cwd = cwd.into();
             c
@@ -732,7 +732,10 @@ mod tests {
         let own = format!("{start}-h1");
         let worktree = format!("{start}-h2");
         let names = vec![own.clone(), worktree.clone(), "-w-x".to_owned()];
-        assert_eq!(candidates(&repo, &[repo.clone()], &names), [own, worktree]);
+        assert_eq!(
+            candidates(&repo, std::slice::from_ref(&repo), &names),
+            [own, worktree]
+        );
     }
 
     #[test]
