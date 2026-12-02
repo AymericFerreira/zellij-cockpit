@@ -843,7 +843,10 @@ impl App {
         } else {
             Style::new()
         };
-        spans.push(Span::styled(format!("  {count} of {all}"), count_style));
+        // Before the first read, there is nothing to count yet.
+        if self.loaded {
+            spans.push(Span::styled(format!("  {count} of {all}"), count_style));
+        }
         if !self.typing {
             spans.push(Span::styled(
                 " · esc clear",
