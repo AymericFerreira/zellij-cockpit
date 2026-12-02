@@ -26,7 +26,7 @@ pub struct Report {
     pub generated_unix: u64,
     /// True when the waiting panes' dialogs were read (`--questions`).
     /// Without it, every `question` is null because nobody looked.
-    pub questions: bool,
+    pub questions_read: bool,
     pub sessions: Vec<Session>,
     pub repos: Vec<Repo>,
     pub panes: Vec<Pane>,
@@ -39,8 +39,8 @@ pub struct Session {
     pub name: String,
     /// False when its panes could not be read: see `errors`.
     pub read: bool,
-    /// Its agent panes.
-    pub panes: usize,
+    /// How many agent panes it has.
+    pub pane_count: usize,
 }
 
 /// A repo, or a folder outside git, with agent panes in it.
@@ -50,9 +50,9 @@ pub struct Repo {
     pub path: String,
     /// The most urgent state of its panes, folded ones too.
     pub state: &'static str,
-    pub panes: usize,
+    pub pane_count: usize,
     /// How many of its panes are folded.
-    pub folded: usize,
+    pub folded_count: usize,
 }
 
 /// An agent pane.
@@ -80,7 +80,7 @@ pub struct Pane {
     pub state_seconds: Option<u64>,
     pub cwd: String,
     /// The `path` of its repo in `repos`.
-    pub repo: String,
+    pub repo_path: String,
     /// The git branch checked out in `cwd`. Null outside git or on a
     /// detached HEAD.
     pub branch: Option<String>,
@@ -110,7 +110,7 @@ pub struct Pr {
     pub number: u64,
     pub url: String,
     /// `owner/name`, from the URL.
-    pub repo: Option<String>,
+    pub github_repo: Option<String>,
     /// The badges as the text view shows them, like `CI✓ ✓ready 💬2`.
     pub badges: String,
     /// False until `cockpit-pr` got an answer from GitHub. Until then, the
@@ -213,7 +213,7 @@ where
                 state_since_unix: since.map(|ms| ms / 1000),
                 state_seconds: since.map(|ms| now_ms.saturating_sub(ms) / 1000),
                 cwd: p.cwd.clone(),
-                repo: repo.path.clone(),
+                repo_path: repo.path.clone(),
                 branch: branch(&p.cwd),
                 own_pane: own(p),
                 folded: folded_ids.contains(&(p.session.as_str(), p.id)),
@@ -237,13 +237,13 @@ where
         version: VERSION,
         generated_at: time(tz, now_ms),
         generated_unix: now_ms / 1000,
-        questions: questions.is_some(),
+        questions_read: questions.is_some(),
         sessions: sessions
             .iter()
             .map(|s| Session {
                 name: s.name.clone(),
                 read: s.error.is_none(),
-                panes: panes.iter().filter(|p| p.session == s.name).count(),
+                pane_count: panes.iter().filter(|p| p.session == s.name).count(),
             })
             .collect(),
         repos: repos(tree),
@@ -274,7 +274,7 @@ where
         questions: None,
     };
     let mut report = report(&input, tz, |_| false, |_| None);
-    report.questions = questions;
+    report.questions_read = questions;
     report.errors.push(Error {
         session: None,
         pane_id: None,
@@ -299,15 +299,15 @@ fn repos(tree: &Tree) -> Vec<Repo> {
                 name: repo.name.clone(),
                 path: repo.path.clone(),
                 state: state(Status::Idle),
-                panes: 0,
-                folded: 0,
+                pane_count: 0,
+                folded_count: 0,
             });
             out.len() - 1
         });
         let entry = &mut out[i];
-        entry.panes += repo.panes.len();
+        entry.pane_count += repo.panes.len();
         if is_folded {
-            entry.folded += repo.panes.len();
+            entry.folded_count += repo.panes.len();
         }
         let urgent = repo.status().min(parse_state(entry.state));
         entry.state = state(urgent);
@@ -381,7 +381,7 @@ fn pr(pr: &crate::pr::Pr) -> Pr {
     Pr {
         number: pr.number,
         url: pr.url.clone(),
-        repo: pr.repo().map(|(owner, name)| format!("{owner}/{name}")),
+        github_repo: pr.repo().map(|(owner, name)| format!("{owner}/{name}")),
         badges: pr.badges.clone(),
         checked: pr.checked,
         ci: ci.filter(|_| known),
@@ -495,14 +495,14 @@ mod tests {
             "version": 1,
             "generated_at": "2026-12-02T10:00:00-05:00",
             "generated_unix": 1_796_223_600u64,
-            "questions": false,
+            "questions_read": false,
             "sessions": [
-                {"name": "work", "read": true, "panes": 3},
-                {"name": "broken", "read": false, "panes": 0}
+                {"name": "work", "read": true, "pane_count": 3},
+                {"name": "broken", "read": false, "pane_count": 0}
             ],
             "repos": [
-                {"name": "api", "path": "/w/api", "state": "needs_you", "panes": 2, "folded": 1},
-                {"name": "web", "path": "/w/web", "state": "done", "panes": 1, "folded": 0}
+                {"name": "api", "path": "/w/api", "state": "needs_you", "pane_count": 2, "folded_count": 1},
+                {"name": "web", "path": "/w/web", "state": "done", "pane_count": 1, "folded_count": 0}
             ],
             "errors": [
                 {"session": "broken", "pane_id": null,
@@ -516,7 +516,7 @@ mod tests {
             "unseen": false,
             "state_since": "2026-12-02T09:47:00-05:00",
             "state_since_unix": 1_796_222_820u64, "state_seconds": 780,
-            "cwd": "/w/api", "repo": "/w/api", "branch": "main",
+            "cwd": "/w/api", "repo_path": "/w/api", "branch": "main",
             "own_pane": false, "folded": false,
             "tasks": [{"title": "Run the tests",
                        "updated_at": "2026-12-02T09:59:00-05:00",
@@ -526,11 +526,11 @@ mod tests {
         });
         let prs = json!([
             {"number": 453, "url": "https://github.com/you/api/pull/453",
-             "repo": "you/api", "badges": "CI✗ ✓approved 💬2 ⚠conflict",
+             "github_repo": "you/api", "badges": "CI✗ ✓approved 💬2 ⚠conflict",
              "checked": true, "ci": "failed", "review": "approved",
              "ready": false, "conflict": true, "draft": false, "comments": 2},
             {"number": 454, "url": "https://github.com/you/api/pull/454",
-             "repo": "you/api", "badges": "", "checked": false,
+             "github_repo": "you/api", "badges": "", "checked": false,
              "ci": null, "review": null, "ready": null,
              "conflict": null, "draft": null, "comments": null}
         ]);
@@ -540,7 +540,7 @@ mod tests {
             "state": "done", "state_text": "", "unseen": true,
             "state_since": "2026-12-02T09:59:00-05:00",
             "state_since_unix": 1_796_223_540u64, "state_seconds": 60,
-            "cwd": "/w/web", "repo": "/w/web", "branch": null,
+            "cwd": "/w/web", "repo_path": "/w/web", "branch": null,
             "own_pane": true, "folded": false,
             "tasks": [], "prs": [], "question": null
         });
@@ -550,7 +550,7 @@ mod tests {
             "state": "idle", "state_text": "", "unseen": false,
             "state_since": "2026-11-27T10:00:00-05:00",
             "state_since_unix": 1_795_791_600u64, "state_seconds": 432_000,
-            "cwd": "/w/api", "repo": "/w/api", "branch": "main",
+            "cwd": "/w/api", "repo_path": "/w/api", "branch": "main",
             "own_pane": false, "folded": true,
             "tasks": [], "prs": [], "question": null
         });
@@ -578,7 +578,7 @@ mod tests {
         let dialog = crate::preview::dialog(screen).unwrap();
         let read = HashMap::from([(("work".to_owned(), 3), dialog)]);
         let got = build(Some(&read));
-        assert_eq!(got["questions"], json!(true));
+        assert_eq!(got["questions_read"], json!(true));
         assert_eq!(
             got["panes"][0]["question"],
             json!({
@@ -628,7 +628,7 @@ mod tests {
         .unwrap();
         assert_eq!(got["panes"], json!([]));
         assert_eq!(got["sessions"], json!([]));
-        assert_eq!(got["questions"], json!(true));
+        assert_eq!(got["questions_read"], json!(true));
         assert_eq!(
             got["errors"],
             json!([{"session": null, "pane_id": null,

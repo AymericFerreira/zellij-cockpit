@@ -10,13 +10,16 @@
 //! and the URLs in the preview are clickable. With `--once`, or when its
 //! output is not a terminal, it prints the tree once. With `--popup`, a jump
 //! or a new tab also quits, so a floating pane opened by a shortcut closes
-//! once it has done its job. With `--json`, it prints the tree once as JSON
-//! for scripts, and never changes anything: see `export`.
+//! once it has done its job.
 //!
 //! Beside the tree, a preview shows the last lines of the selected pane, so
 //! you can read what an agent asks without jumping to it. `p` hides it.
 //! When the pane waits on a numbered choice, like a permission prompt, `→`
 //! answers it from the tree.
+//!
+//! With `--json`, it prints the tree once as JSON for scripts, and never
+//! changes anything: see `zellij_cockpit::export`. `--questions` also reads
+//! the question of each pane that needs you.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
