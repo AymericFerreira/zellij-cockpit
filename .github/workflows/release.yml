@@ -1,0 +1,84 @@
+name: Release
+
+# release-please reads the Conventional Commit titles on main.
+# It keeps one open release PR with the next version and CHANGELOG.md.
+# Merging that PR makes the tag vX.Y.Z and the GitHub release.
+# Config: release-please-config.json and .release-please-manifest.json.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+# Two pushes close together must not race on the same release PR.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      # To start CI on the release PR, see the last step.
+      actions: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@v5
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      # release-please pushes the release PR with GITHUB_TOKEN.
+      # GitHub starts no push or pull_request workflow for that push, so CI
+      # would never run on the release PR. A workflow_dispatch event is the
+      # exception, so start CI by hand on the PR branch. Its checks then show
+      # on the PR. The output is set only when the PR was opened or changed.
+      - name: Run CI on the release PR
+        if: steps.release.outputs.pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
+        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+
+  # The tag comes from GITHUB_TOKEN too, so a workflow on tag push would
+  # never start. Build the release files here, in the same run.
+  assets:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+          persist-credentials: false
+
+      # The same toolchain as the check job in ci.yml.
+      # No build cache: a release builds from a clean state.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Build and pack
+        run: just dist
+
+      # --clobber lets a re-run of this job replace files it uploaded before.
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
