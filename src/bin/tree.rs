@@ -994,9 +994,15 @@ impl App {
                     _ => None,
                 };
                 if let Some(chosen) = chosen {
-                    let repo = resume.repo.clone();
                     let command = restart::command(restart::DEFAULT_PROGRAM, &chosen.id);
-                    let message = format!("resumed \"{}\" in {}", chosen.title, repo.name);
+                    let message = resumed_message(&chosen, &resume.repo.name);
+                    // The tab keeps the repo's name. It runs in the folder
+                    // the conversation started in, while that folder exists.
+                    let path = conversations::resume_in(&chosen, &resume.repo.path);
+                    let repo = RepoAt {
+                        name: resume.repo.name.clone(),
+                        path: path.to_owned(),
+                    };
                     self.open_tab(repo, command, message, done);
                 }
             }
@@ -1698,13 +1704,68 @@ fn open_tab(session: &str, repo: &RepoAt, command: &[String]) -> Result<(), Stri
     process::run("zellij", &args, ZELLIJ_TIMEOUT).map(|_| ())
 }
 
-/// The past Claude Code conversations of the folder `path`, without the
-/// ones that run now.
+/// The past Claude Code conversations of the repo at `path`, in its folder
+/// and in its worktrees, without the ones that run now.
 fn past(path: &str) -> Result<Vec<Conversation>, String> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
     let home = std::path::Path::new(&home);
     let running = restart::running(home).into_iter().map(|f| f.id).collect();
-    conversations::read(&home.join(".claude/projects"), path, &running)
+    // No worktree list, as in a folder git cannot read: the repo folder and
+    // what is inside it still count.
+    let worktrees = process::run(
+        "git",
+        &["-C", path, "worktree", "list", "--porcelain"],
+        GIT_TIMEOUT,
+    )
+    .map(|out| conversations::worktree_paths(&out))
+    .unwrap_or_default();
+    let projects = home.join(".claude/projects");
+    let mut list = conversations::read(&projects, path, &worktrees, &running)?;
+    // A folder inside the repo can be a repo of its own. Its conversations
+    // go with that repo, as its panes do.
+    let mut roots: HashMap<String, Option<String>> = HashMap::new();
+    list.retain(|c| {
+        let worktree = worktrees.iter().any(|w| conversations::within(&c.cwd, w));
+        if c.gone || c.cwd == path || worktree {
+            return true;
+        }
+        let root = roots
+            .entry(c.cwd.clone())
+            .or_insert_with(|| repo_root(&c.cwd));
+        root.as_deref().is_none_or(|r| r == path)
+    });
+    Ok(list)
+}
+
+/// One row of the past conversations: how long ago, where it started when
+/// that is not the repo folder, and the title.
+fn past_spans(c: &Conversation, now: u64) -> Vec<Span<'static>> {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let mut spans = vec![Span::styled(
+        format!("{:>4}  ", tree::ago(now, c.modified_ms)),
+        dim,
+    )];
+    if let Some(place) = &c.place {
+        spans.push(Span::styled(place.clone(), Style::new().fg(Color::Cyan)));
+        if c.gone {
+            spans.push(Span::styled(" (gone)", dim));
+        }
+        spans.push(Span::raw("  "));
+    }
+    spans.push(Span::raw(preview::printable(&c.title)));
+    spans
+}
+
+/// What the footer says once a conversation is resumed.
+fn resumed_message(c: &Conversation, repo: &str) -> String {
+    let title = &c.title;
+    match (&c.place, c.gone) {
+        (Some(place), true) => {
+            format!("resumed \"{title}\" in {repo}: {place} is gone, so it runs in the repo folder")
+        }
+        (Some(place), false) => format!("resumed \"{title}\" in {repo}, in {place}"),
+        (None, _) => format!("resumed \"{title}\" in {repo}"),
+    }
 }
 
 /// The past conversations of a repo, newest first, with how long ago each
@@ -1751,12 +1812,7 @@ fn draw_past(frame: &mut Frame, area: Rect, resume: &mut Resume, now: u64) {
     };
     let items: Vec<ListItem> = list
         .iter()
-        .map(|c| {
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{:>4}  ", tree::ago(now, c.modified_ms)), dim),
-                Span::raw(preview::printable(&c.title)),
-            ]))
-        })
+        .map(|c| ListItem::new(Line::from(past_spans(c, now))))
         .collect();
     let list = List::new(items).highlight_style(Style::new().bg(Color::DarkGray));
     frame.render_stateful_widget(list, body, &mut resume.chosen);
