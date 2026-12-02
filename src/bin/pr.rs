@@ -353,15 +353,22 @@ fn pr_status(p: &pr::Pr) -> Option<pr::PrStatus> {
 /// it holds `.watch` for as long as it lives, and the kernel frees it if it dies.
 fn watch() {
     let Some(dir) = pr::tags_dir() else { return };
-    let Ok(Some(_watching)) = pr::Lock::try_acquire(&dir.join(".watch")) else {
-        return;
-    };
-    log("watcher started");
-    while !tag_files(&dir).is_empty() {
-        refresh();
-        std::thread::sleep(WATCH_EVERY);
+    let mut started = false;
+    pr::watch_while(
+        &dir.join(".watch"),
+        || !tag_files(&dir).is_empty(),
+        || {
+            if !started {
+                log("watcher started");
+                started = true;
+            }
+            refresh();
+            std::thread::sleep(WATCH_EVERY);
+        },
+    );
+    if started {
+        log("no tag left, watcher stopped");
     }
-    log("no tag left, watcher stopped");
 }
 
 /// Start a watcher in the background if tags exist and none is running.

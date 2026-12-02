@@ -366,6 +366,25 @@ pub struct Lock {
     _file: fs::File,
 }
 
+/// Call `tick` for as long as `has_tags` says a pane is tagged. The lock at
+/// `path` makes sure only one watcher runs.
+///
+/// A hook that tags a pane starts a watcher only when this lock is free. So
+/// after the watcher lets go of the lock, it looks for tags one more time.
+/// A hook that tagged a pane while the watcher was stopping found the lock
+/// held and started nobody. That tag is still this watcher's job.
+pub fn watch_while(path: &Path, mut has_tags: impl FnMut() -> bool, mut tick: impl FnMut()) {
+    while let Ok(Some(watching)) = Lock::try_acquire(path) {
+        while has_tags() {
+            tick();
+        }
+        drop(watching);
+        if !has_tags() {
+            return;
+        }
+    }
+}
+
 impl Lock {
     /// Wait for the tag lock in `dir`.
     pub fn acquire(dir: &Path) -> std::io::Result<Lock> {
@@ -569,6 +588,36 @@ mod tests {
         assert!(status(r#"{"state":"CLOSED"}"#).finished);
         assert!(!status(r#"{"state":"OPEN"}"#).finished);
         assert_eq!(summarize(&serde_json::json!(null)), None);
+    }
+
+    #[test]
+    fn a_tag_added_while_the_watcher_stops_is_still_watched() {
+        use std::cell::Cell;
+        let dir = std::env::temp_dir().join(format!("cockpit-watch-test-{}", std::process::id()));
+        create_private_dir(&dir).unwrap();
+        let path = dir.join(".watch");
+        let tagged = Cell::new(false);
+        let ticks = Cell::new(0);
+        watch_while(
+            &path,
+            || {
+                if !tagged.get() {
+                    // The watcher found no tag and is about to stop. Right
+                    // now a hook tags a pane, then tries to start a watcher.
+                    // The lock is still held, so it starts none.
+                    tagged.set(true);
+                    assert!(Lock::try_acquire(&path).unwrap().is_none());
+                    return false;
+                }
+                // The tag goes away after one refresh, like a merged PR.
+                ticks.get() == 0
+            },
+            || ticks.set(ticks.get() + 1),
+        );
+        assert_eq!(ticks.get(), 1, "the new tag was never refreshed");
+        // And the watcher let go of the lock when it stopped.
+        assert!(Lock::try_acquire(&path).unwrap().is_some());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
