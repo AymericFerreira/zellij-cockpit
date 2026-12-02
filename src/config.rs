@@ -41,6 +41,8 @@ pub struct DisplayConfig {
     /// Show a marker on tabs where a shell command is running (zellij tracks
     /// the commands, see `activity.rs`).
     pub show_activity: bool,
+    /// Show the focused pane's title in the free space of the bar.
+    pub show_pane_title: bool,
     pub glyphs: Glyphs,
     pub thresholds: Thresholds,
 }
@@ -70,6 +72,7 @@ impl DisplayConfig {
                 live: true,
                 show_provider_labels: true,
                 show_activity: true,
+                show_pane_title: true,
                 glyphs: Glyphs::default(),
                 thresholds: Thresholds::default(),
             },
@@ -88,6 +91,7 @@ impl DisplayConfig {
                 live: true,
                 show_provider_labels: true,
                 show_activity: true,
+                show_pane_title: true,
                 glyphs: Glyphs::default(),
                 thresholds: Thresholds::default(),
             },
@@ -106,6 +110,7 @@ impl DisplayConfig {
                 live: true,
                 show_provider_labels: true,
                 show_activity: true,
+                show_pane_title: true,
                 glyphs: Glyphs::default(),
                 thresholds: Thresholds::default(),
             },
@@ -125,6 +130,7 @@ impl DisplayConfig {
         display.show_provider_labels =
             bool_key(config, "provider_labels", display.show_provider_labels);
         display.show_activity = bool_key(config, "activity", display.show_activity);
+        display.show_pane_title = bool_key(config, "pane_title", display.show_pane_title);
 
         let ascii = bool_key(config, "ascii", false);
         display.glyphs = Glyphs::from_map(config, ascii);
