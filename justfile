@@ -14,6 +14,30 @@ build-helper:
 build-plugin:
     cargo build --target wasm32-wasip1 --release --bin zellij-cockpit --features plugin
 
+# Build, then pack the files a GitHub release carries into dist/.
+# The release workflow runs this. Run it yourself to see the same files.
+[group("build")]
+dist: build-all
+    #!/usr/bin/env bash
+    set -euo pipefail
+    host="$(rustc -vV | sed -n 's/^host: //p')"
+    rm -rf dist
+    # The tarball mirrors ~/.config/zellij, so one `tar -x` there installs it.
+    mkdir -p dist/stage/plugins dist/stage/themes
+    cp target/wasm32-wasip1/release/zellij-cockpit.wasm \
+        target/release/cockpit-helper target/release/cockpit-pr \
+        target/release/cockpit-tree target/release/cockpit-restart \
+        dist/stage/plugins/
+    cp assets/themes/cockpit.kdl dist/stage/themes/
+    tar -czf "dist/zellij-cockpit-$host.tar.gz" --owner=0 --group=0 --numeric-owner \
+        -C dist/stage plugins themes
+    rm -rf dist/stage
+    # The plugin also ships on its own: it runs on any platform zellij runs on.
+    cp target/wasm32-wasip1/release/zellij-cockpit.wasm dist/
+    cd dist
+    sha256sum zellij-cockpit.wasm "zellij-cockpit-$host.tar.gz" > SHA256SUMS
+    ls -l
+
 [group("test")]
 test:
     cargo test --features native
