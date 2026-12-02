@@ -498,7 +498,8 @@ fn head(tree: &Tree) -> Row {
 
 /// The pane holds `query`, ignoring case, in its repo name or folder, its
 /// session, tab, title or agent, or one of its PRs: `#441`, `441` or the
-/// PR's URL. The query is trimmed. An empty one matches every pane.
+/// PR's URL. `session/tab` matches too, as the tree shows it with many
+/// sessions. The query is trimmed. An empty one matches every pane.
 pub fn matches(repo: &Repo, pane: &Pane, query: &str) -> bool {
     let query = query.trim().to_lowercase();
     let mut fields = [
@@ -512,6 +513,7 @@ pub fn matches(repo: &Repo, pane: &Pane, query: &str) -> bool {
     ]
     .into_iter()
     .cloned()
+    .chain([format!("{}/{}", pane.session, pane.tab)])
     .chain(
         pane.prs
             .iter()
@@ -1580,6 +1582,7 @@ mod tests {
             "TITLE 3",
             "Claude",
             "s",
+            "S/tab 3",
             "  zen ",
         ] {
             assert!(matches(zenith, pane, query), "{query}");

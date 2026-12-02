@@ -198,6 +198,7 @@ If something is missing, the footer says what ssh said, and the link is still co
 
 `/` filters the tree as you type.
 A pane stays when the text is in its repo name or folder, its session, tab, title or agent name, or one of its PRs: `#441`, `441` or the PR's link.
+`session/tab`, as the tree shows it, matches too.
 Case does not matter.
 The tree keeps the repo line above each pane that stays, with the pane's PR and task lines.
 Panes idle for more than a day show too, under their row, when they match.

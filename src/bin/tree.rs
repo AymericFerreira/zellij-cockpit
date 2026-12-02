@@ -4,8 +4,9 @@
 //! In a terminal it runs as a TUI that refreshes on its own: move with the
 //! arrows or j/k, Enter jumps to the pane, → answers its question, o opens
 //! a PR, y copies its link, z shows the panes idle for more than a day, /
-//! filters the panes by what you type, q quits. PR links and the URLs in the preview are clickable. With
-//! `--once`, or when its output is not a terminal, it prints the tree once.
+//! filters the panes by what you type, q quits. PR links and the URLs in
+//! the preview are clickable. With `--once`, or when its output is not a
+//! terminal, it prints the tree once.
 //! With `--popup`, a jump also quits, so a floating pane opened by a
 //! shortcut closes once it has done its job.
 //!
@@ -481,7 +482,12 @@ impl App {
                         self.show();
                     }
                     KeyCode::Right | KeyCode::Char('l') => self.start_answer(),
-                    KeyCode::Char('/') => self.typing = true,
+                    KeyCode::Char('/') => {
+                        // A `→` still waiting for its read would start an
+                        // answer while you type, and a digit would answer.
+                        self.answer_wanted = None;
+                        self.typing = true;
+                    }
                     KeyCode::Char('r') => {
                         let _ = wake.send(());
                     }
@@ -802,13 +808,10 @@ impl App {
                 "↑↓ move · enter jump · / filter · q quit",
             ]
         };
-        let help = helps
-            .iter()
-            .find(|h| Line::from(**h).width() <= room)
-            .or(helps.last())
-            .copied()
-            .unwrap_or_default();
-        spans.push(Span::styled(help, Style::new().add_modifier(Modifier::DIM)));
+        spans.push(Span::styled(
+            fit_help(helps, room),
+            Style::new().add_modifier(Modifier::DIM),
+        ));
         let text = Line::from(spans);
         frame.render_widget(Paragraph::new(text), footer);
     }
@@ -924,6 +927,27 @@ impl App {
             }
         }
     }
+}
+
+/// The first help that fits in `room` columns. When none does, the first
+/// keys of the last one that fit: a key is never cut in half.
+fn fit_help(helps: &[&str], room: usize) -> String {
+    if let Some(help) = helps.iter().find(|h| Line::from(**h).width() <= room) {
+        return (*help).to_owned();
+    }
+    let mut help = String::new();
+    for key in helps.last().into_iter().flat_map(|h| h.split(" · ")) {
+        let longer = if help.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{help} · {key}")
+        };
+        if Line::from(longer.as_str()).width() > room {
+            break;
+        }
+        help = longer;
+    }
+    help
 }
 
 /// The pane's lines at the bottom of `area`, wrapped to its width, with
@@ -1229,4 +1253,18 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_help;
+
+    #[test]
+    fn the_help_fits_without_cutting_a_key() {
+        let helps = ["a long help · with keys", "short · help · q quit"];
+        assert_eq!(fit_help(&helps, 40), "a long help · with keys");
+        assert_eq!(fit_help(&helps, 21), "short · help · q quit");
+        assert_eq!(fit_help(&helps, 20), "short · help");
+        assert_eq!(fit_help(&helps, 4), "");
+    }
 }
