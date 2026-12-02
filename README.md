@@ -606,6 +606,9 @@ Four pieces:
     It asks GitHub about every tagged PR with one GraphQL call each (`gh api graphql`),
     at most once a minute per pane, and updates the state in the name.
     When all PRs of a pane are merged or closed, it gives the pane its old name back.
+    A name you gave the pane by hand comes back as it was.
+    A title the program set, like Claude Code's, shows again and keeps changing with the program.
+    To tell the two apart, `opened` reads `zellij action dump-layout`, which lists the panes that have a name.
     When a PR changes in a way worth knowing about, it runs your [notify hook](#pr-notifications), if you have one.
   - `cockpit-pr watch` runs `refresh` every 20 seconds while any pane is tagged, so CI
     results show up even when no Claude session is busy. `opened` and `refresh` start it.
