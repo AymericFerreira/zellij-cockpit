@@ -51,6 +51,12 @@ def guard(w: World) -> None:
         (["action", "switch-session", "cockpit"], {"ZELLIJ_SESSION_NAME": w.session}),
         (["action", "close-pane"], {"ZELLIJ_SESSION_NAME": "cockpit"}),
         (["list-sessions"], {"ZELLIJ_SOCKET_DIR": "/tmp"}),
+        # Inside the test session, a session named another way is refused.
+        (
+            ["--session=cockpit", "action", "close-pane"],
+            {"ZELLIJ_SESSION_NAME": w.session},
+        ),
+        (["-scockpit", "action", "close-pane"], {"ZELLIJ_SESSION_NAME": w.session}),
     ]
     for args, env in forbidden:
         out = w.run(["zellij", *args], **env)
@@ -276,7 +282,12 @@ def poke(w: World) -> None:
         for path in prs.glob("*.json"):
             data = json.loads(path.read_text())
             data["checked_at"] = 0
-            path.write_text(json.dumps(data))
+            # A new file renamed over the old one, like pr::save: the tree
+            # reads these files without the lock.
+            tmp = path.with_name(f".{path.name}.poke")
+            tmp.write_text(json.dumps(data))
+            tmp.chmod(0o600)
+            tmp.replace(path)
 
 
 def events(w: World) -> list[dict]:

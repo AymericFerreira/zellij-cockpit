@@ -208,6 +208,9 @@ class World:
         self.user = user
         self.size = size
         self.bar = bar
+        # The program the bar runs for its numbers. The demo uses a fake one
+        # with fixed numbers, so each clip shows the same bar.
+        self.helper = "cockpit-helper"
         self.keep = False
         self.home = self.root / "home"
         self.bin = self.root / "bin"
@@ -314,10 +317,12 @@ class World:
             guard = guard.replace(f"@{key}@", value)
         self._exe(self.bin / "zellij", guard)
         shutil.copy2(FAKES / "gh", self.bin / "gh")
+        shutil.copy2(FAKES / "demo-helper", self.bin / "demo-helper")
         for opener in ["xdg-open", "open", "ssh", "wl-copy", "xclip", "pbcopy"]:
             shutil.copy2(FAKES / "open", self.bin / opener)
         shutil.copy2(FAKES / "notify", self.config / "zellij-cockpit" / "notify")
         for script in [
+            self.bin / "demo-helper",
             self.bin / "gh",
             self.config / "zellij-cockpit" / "notify",
             *(
@@ -497,7 +502,7 @@ class World:
         if self.bar and "zellij-cockpit.wasm" in self.build.files:
             bar = (
                 f"plugin location={kdl('file:' + str(self.bin / 'zellij-cockpit.wasm'))} {{\n"
-                f"                helper {kdl(str(self.bin / 'cockpit-helper'))}\n"
+                f"                helper {kdl(str(self.bin / self.helper))}\n"
                 '                live "false"\n'
                 "            }"
             )
@@ -737,16 +742,30 @@ class World:
         world's mark, then remove the folder. Safe to call twice."""
         if not self.root.exists():
             return
-        if (self.root / "s").exists():
-            self.run(["zellij", "kill-session", self.session], timeout=10)
-        subprocess.run(
-            ["tmux", "-L", self.tmux_name, "kill-server"],
-            env=self.env(),
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        sweep(self.id)
+        # Each step on its own: a hung or missing zellij must not stop the
+        # sweep and the folder removal.
+        steps = [
+            lambda: subprocess.run(
+                [str(self.bin / "zellij"), "kill-session", self.session],
+                env=self.env(),
+                capture_output=True,
+                timeout=10,
+                check=False,
+            ),
+            lambda: subprocess.run(
+                ["tmux", "-L", self.tmux_name, "kill-server"],
+                env=self.env(),
+                capture_output=True,
+                timeout=10,
+                check=False,
+            ),
+            lambda: sweep(self.id),
+        ]
+        for step in steps:
+            try:
+                step()
+            except (OSError, subprocess.SubprocessError):
+                pass
         if not self.keep:
             remove_root(self.root)
 

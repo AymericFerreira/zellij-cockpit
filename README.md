@@ -807,7 +807,7 @@ just e2e answer_dialog --keep     # keep the folder of a failed scenario
 ```
 
 They run the real `cockpit-tree` and `cockpit-pr` in a throwaway zellij session, with fake repos and fake agents.
-They need Linux, zellij 0.46, tmux, a C compiler and Python 3.
+They need Linux, zellij 0.46, tmux, a C compiler and Python 3.11 or newer.
 Set `ZELLIJ_BIN` when the zellij on your PATH is not 0.46.
 CI runs them in the `e2e` job.
 
@@ -845,6 +845,8 @@ Each start gives the same state: the same tabs, panes, titles, PR badges and pas
 It takes about 2 seconds, so a recording can start a fresh demo for each clip.
 The "idle for" times count from the start, so a clip that waits the same time shows the same numbers.
 The client starts at 160×45 and takes the size of the terminal that attaches.
+The bar shows made-up CPU, memory and Claude usage numbers, the same in each clip.
+The first `just demo-start` also builds the bar plugin, which takes about a minute: run it once before you record.
 
 A [vhs](https://github.com/charmbracelet/vhs) tape can run `just demo` itself, record, then press Ctrl+b and d to detach, which stops the demo.
 

@@ -34,7 +34,8 @@ import kit
 from scenarios import SCENARIOS
 
 DEMO_ROOT = kit.TMP / "zc-demo"
-DEMO_SESSION = "work"
+# Not a name a real session is likely to have.
+DEMO_SESSION = "zc-demo"
 # The size the demo starts at. A terminal that attaches resizes it.
 DEMO_SIZE = (160, 45)
 
@@ -124,7 +125,7 @@ def run_tests(names: list[str], keep: bool) -> int:
 
 
 def demo_world(build: kit.Build | None, world_id: str | None = None) -> kit.World:
-    return kit.World(
+    w = kit.World(
         build,
         root=DEMO_ROOT,
         session=DEMO_SESSION,
@@ -133,6 +134,8 @@ def demo_world(build: kit.Build | None, world_id: str | None = None) -> kit.Worl
         bar=True,
         world_id=world_id,
     )
+    w.helper = "demo-helper"
+    return w
 
 
 def demo_saved() -> kit.World | None:
