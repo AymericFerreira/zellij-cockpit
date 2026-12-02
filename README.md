@@ -80,7 +80,7 @@ See [Session tree](#session-tree).
   - `⚠conflict` for a merge conflict, `draft` for a draft PR
   - several PRs: `#438 CI✓ | #441 CI… · ...`
 
-  The PR part comes first. The pane's own text is cut to 24 characters, because zellij cuts
+  The PR part comes first. The pane's own text is cut to 40 characters, because zellij cuts
   long names in the middle. The tag goes away once the PR is merged or closed.
   Its PR row in `cockpit-tree` goes away with it.
   Pane names show in the pane frames, so keep pane frames on (`Ctrl+p` then `z` toggles them).
