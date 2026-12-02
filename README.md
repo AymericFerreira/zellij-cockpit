@@ -141,7 +141,8 @@ Press `→` to see the question and its choices, pick one with `↑` `↓` and `
 The tree reads the pane again right before it presses the key, and presses it only if the same question is still on screen.
 Then it waits up to 5 seconds for the question to go away, and says what happened.
 zellij cannot read a pane and press a key in one step, so a new question that appears in the few milliseconds between that last read and the key press could still get it.
-Only choices 1 to 9 can be answered from the tree.
+In the pane, the tree presses the choice's number.
+When the question has 10 choices or more, a number could be read as the start of "10", so the tree moves the pane's cursor to the choice with the arrow keys and presses Enter instead.
 
 PR links and the http and https links in the preview are clickable, also when the text is cut or wrapped.
 A click opens the browser of the computer you sit at, so it works from a Mac attached over SSH.

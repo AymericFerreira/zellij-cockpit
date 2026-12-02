@@ -206,6 +206,8 @@ pub struct Dialog {
     /// (at most `DIALOG_BODY_LINES`), and the question.
     pub lines: Vec<String>,
     pub choices: Vec<String>,
+    /// The choice the `❯` cursor is on, from 0. The first when none shows it.
+    pub selected: usize,
     /// Everything between the rule and "Esc to cancel". Two reads show the
     /// same dialog only when this is the same.
     block: Vec<String>,
@@ -239,9 +241,15 @@ pub fn dialog(dump: &str) -> Option<Dialog> {
     let first = (start..block.len())
         .find(|&i| block[i].starts_with("1. ") || block[i].starts_with("❯ 1. "))?;
     let mut choices: Vec<String> = Vec::new();
+    let mut selected = 0;
     for line in &block[first..] {
         match choice(line) {
-            Some((number, text)) if number == choices.len() + 1 => choices.push(text.to_owned()),
+            Some((number, text)) if number == choices.len() + 1 => {
+                if line.starts_with('❯') {
+                    selected = choices.len();
+                }
+                choices.push(text.to_owned());
+            }
             _ => {
                 // A long choice wraps on the next lines.
                 if let (false, Some(last)) = (line.is_empty(), choices.last_mut()) {
@@ -277,8 +285,30 @@ pub fn dialog(dump: &str) -> Option<Dialog> {
     Some(Dialog {
         lines: shown,
         choices,
+        selected,
         block,
     })
+}
+
+impl Dialog {
+    /// The keys that answer choice `number` (from 1), for `zellij action
+    /// send-keys`. Up to 9 choices, its digit, like a person would press.
+    /// From 10 choices on, a digit could be read as the start of "10", so
+    /// the arrows move the cursor to the choice, then Enter picks it.
+    pub fn keys_for(&self, number: usize) -> Option<Vec<String>> {
+        let index = number.checked_sub(1).filter(|&i| i < self.choices.len())?;
+        if self.choices.len() <= 9 {
+            return Some(vec![number.to_string()]);
+        }
+        let (key, steps) = if index >= self.selected {
+            ("Down", index - self.selected)
+        } else {
+            ("Up", self.selected - index)
+        };
+        let mut keys = vec![key.to_owned(); steps];
+        keys.push("Enter".to_owned());
+        Some(keys)
+    }
 }
 
 /// The screen ends like a dialog ("Esc to cancel"). When `dialog` finds
@@ -492,6 +522,49 @@ mod tests {
         let d = dialog(&text).unwrap();
         assert_eq!(d.choices.len(), 11);
         assert_eq!(d.choices[9], "option 10");
+    }
+
+    /// A dialog with `count` choices, the cursor on choice `at` (from 1).
+    fn numbered(count: usize, at: usize) -> Dialog {
+        let mut text = format!("{RULE}\n Pick one\n");
+        for n in 1..=count {
+            let mark = if n == at { "❯ " } else { "  " };
+            text.push_str(&format!(" {mark}{n}. option {n}\n"));
+        }
+        text.push_str("\n Esc to cancel\n");
+        dialog(&text).unwrap()
+    }
+
+    #[test]
+    fn reads_which_choice_the_cursor_is_on() {
+        assert_eq!(numbered(3, 1).selected, 0);
+        assert_eq!(numbered(11, 4).selected, 3);
+        assert_eq!(numbered(11, 11).selected, 10);
+    }
+
+    #[test]
+    fn up_to_nine_choices_a_digit_answers() {
+        let d = numbered(9, 1);
+        assert_eq!(d.keys_for(1).unwrap(), ["1"]);
+        assert_eq!(d.keys_for(9).unwrap(), ["9"]);
+        assert_eq!(d.keys_for(10), None);
+        assert_eq!(d.keys_for(0), None);
+    }
+
+    #[test]
+    fn from_ten_choices_the_arrows_move_to_the_choice_then_enter() {
+        let d = numbered(11, 1);
+        assert_eq!(d.keys_for(1).unwrap(), ["Enter"]);
+        assert_eq!(d.keys_for(3).unwrap(), ["Down", "Down", "Enter"]);
+        assert_eq!(d.keys_for(11).unwrap().len(), 11);
+        assert_eq!(d.keys_for(12), None);
+        // The cursor already moved: count from where it is.
+        let d = numbered(12, 5);
+        assert_eq!(d.keys_for(3).unwrap(), ["Up", "Up", "Enter"]);
+        assert_eq!(
+            d.keys_for(12).unwrap(),
+            [vec!["Down"; 7], vec!["Enter"]].concat()
+        );
     }
 
     #[test]
