@@ -95,10 +95,11 @@ work  7 agents · 1 needs you
 │  │     done, not seen yet · 11m  claude
 │  └─ · API  API future-proofing and cleanup
 │        idle · 10m  claude
-└─ probe-core  /home/me/Work/probe-core
-   └─ ◐ #195  PR #195 implementation status
-         working: Running scenario S1 in the arm64 container · 4s  claude
-         PR #453 CI✓ 💬1  https://github.com/you/Zenith/pull/453
+├─ probe-core  /home/me/Work/probe-core
+│  └─ ◐ #195  PR #195 implementation status
+│        working: Running scenario S1 in the arm64 container · 4s  claude
+│        PR #453 CI✓ 💬1  https://github.com/you/Zenith/pull/453
+└─ ▸ 3 idle for more than a day
 ```
 
 - **Repos** come from each pane's folder. A worktree groups with its main checkout.
@@ -108,6 +109,16 @@ work  7 agents · 1 needs you
 - **↳ lines** are the agent's subagents and background tasks.
   A task not updated for an hour is left out: its "working" state outlived the work.
 - **PR lines** come from the [PR tags](#what-it-shows), with the pane's own title instead of the tag.
+- **Panes idle for more than a day** fold into one row at the bottom, so what needs you stays on top.
+  `z` shows them under that row, grouped by repo, and hides them again.
+  A repo with only folded panes leaves the top part.
+  Weekend time does not count: Saturday and Sunday, in your local time zone.
+  So a pane idle since Friday 17:00 folds on Monday after 17:00.
+  The time is real elapsed time: a weekday with a DST change counts 23 or 25 hours.
+  Only idle panes fold.
+  A pane that needs you, failed, is done or is working stays in view, however old.
+  So does an idle pane with a running subagent or background task.
+  A pane whose idle time zellij does not know never folds, for example after the session restarts.
 
 Beside the tree, a preview shows the last lines of the selected pane.
 You can read what an agent asks, or the permission it waits for, without jumping to it.
@@ -122,10 +133,12 @@ It refreshes every 2 seconds. Keys:
 | `Enter` | jump to the pane: zellij switches to its tab, and to its session if needed |
 | `o` | open the selected PR in the browser |
 | `p` | show or hide the preview |
+| `z` | show or hide the panes idle for more than a day |
 | `r` | refresh now |
 | `q` or `Esc` | quit |
 
 `cockpit-tree --once` prints the tree once and exits. It does the same when its output is not a terminal, for example `cockpit-tree | less`.
+It prints the folded row closed, with its count.
 
 To open it in a floating pane with a key, add a binding to your zellij config, for example in `shared_except "locked"`.
 With `--popup`, a jump also quits the tree, so the floating pane closes once you are on the pane.
