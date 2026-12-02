@@ -16,8 +16,10 @@ pub const SHOW_AFTER_TICKS: u8 = 2;
 pub struct PaneRun {
     /// zellij sees a command running in the pane.
     pub running: bool,
-    /// That command is a coding agent, which reports its own state.
-    pub agent: bool,
+    /// zellij remembers a program in this pane that reports its state.
+    pub remembered: bool,
+    /// A status record changed after the running command started.
+    pub reported_since_start: bool,
 }
 
 impl PaneRun {
@@ -27,25 +29,30 @@ impl PaneRun {
     /// - `remembered`: `attention.remembered` is set. zellij keeps it while the
     ///   program in the pane reports its state, and drops it when it exits.
     /// - `reported_ms`: the `updated_ms` of each `program_status` record.
-    ///
-    /// A command is an agent when zellij remembers a reporter, or when a status
-    /// record changed after the command started: then the command (or what it
-    /// started) is what reports. The second rule still holds after
-    /// `zellij action mark-pane-seen`, which drops `remembered` from an idle
-    /// agent. Records left behind by an agent that exited are older than the
-    /// next command, so that command still gets its marker.
     pub fn new(
         running: bool,
         started_ms: Option<u64>,
         remembered: bool,
         reported_ms: impl IntoIterator<Item = u64>,
     ) -> PaneRun {
-        let reported_since_start =
-            started_ms.is_some_and(|started| reported_ms.into_iter().any(|at| at >= started));
         PaneRun {
             running,
-            agent: remembered || reported_since_start,
+            remembered,
+            reported_since_start: started_ms
+                .is_some_and(|started| reported_ms.into_iter().any(|at| at > started)),
         }
+    }
+
+    /// The running command is a coding agent, which reports its own state.
+    ///
+    /// Either zellij remembers a reporter in the pane, or a status record
+    /// changed after the command started: then the command (or what it
+    /// started) is what reports. The second rule still holds after
+    /// `zellij action mark-pane-seen`, which drops `remembered` from an idle
+    /// agent. Records left behind by an agent that exited are older than the
+    /// next command, so that command still gets its marker.
+    pub fn agent(&self) -> bool {
+        self.remembered || self.reported_since_start
     }
 }
 
@@ -58,7 +65,7 @@ struct Entry {
 
 impl Entry {
     fn busy(&self) -> bool {
-        self.run.running && !self.run.agent && self.ticks >= SHOW_AFTER_TICKS
+        self.run.running && !self.run.agent() && self.ticks >= SHOW_AFTER_TICKS
     }
 }
 
@@ -85,17 +92,22 @@ impl Tracker {
         })
     }
 
-    /// zellij says a command started in `pane`. It is not known to be an agent
-    /// yet: an agent reports soon after it starts, and the pane update that
-    /// follows says so.
+    /// zellij says a command started in `pane`.
+    ///
+    /// zellij finds commands by polling the pane's process, so an agent can
+    /// report before zellij sees it start. So `remembered` from the last pane
+    /// update stays: zellij clears it when a reporter exits, and that sends a
+    /// pane update of its own. Any other report came before this command.
     pub fn started(&mut self, pane: u32) -> bool {
         self.changes(|tracker| {
+            let remembered = tracker.panes.get(&pane).is_some_and(|e| e.run.remembered);
             tracker.panes.insert(
                 pane,
                 Entry {
                     run: PaneRun {
                         running: true,
-                        agent: false,
+                        remembered,
+                        reported_since_start: false,
                     },
                     ticks: 0,
                 },
@@ -153,15 +165,18 @@ mod tests {
 
     const SHELL: PaneRun = PaneRun {
         running: true,
-        agent: false,
+        remembered: false,
+        reported_since_start: false,
     };
     const AGENT: PaneRun = PaneRun {
         running: true,
-        agent: true,
+        remembered: true,
+        reported_since_start: false,
     };
     const IDLE: PaneRun = PaneRun {
         running: false,
-        agent: false,
+        remembered: false,
+        reported_since_start: false,
     };
 
     fn busy(tracker: &Tracker) -> Vec<u32> {
@@ -200,6 +215,31 @@ mod tests {
         t.tick();
         t.tick();
         assert!(busy(&t).is_empty());
+    }
+
+    #[test]
+    fn an_agent_that_reports_before_zellij_sees_it_start_never_shows() {
+        let mut t = Tracker::default();
+        // The agent's first report: zellij remembers it, before its process
+        // poll notices the command.
+        t.sync([(7, AGENT)]);
+        t.started(7);
+        t.tick();
+        t.tick();
+        assert!(busy(&t).is_empty());
+    }
+
+    #[test]
+    fn a_command_after_an_agent_exits_shows() {
+        let mut t = Tracker::default();
+        t.sync([(7, AGENT)]);
+        // The agent exits and zellij forgets it, then a plain command starts.
+        t.finished(7);
+        t.sync([(7, IDLE)]);
+        t.started(7);
+        t.tick();
+        t.tick();
+        assert_eq!(busy(&t), vec![7]);
     }
 
     #[test]
@@ -242,14 +282,15 @@ mod tests {
     #[test]
     fn who_counts_as_an_agent() {
         // zellij remembers a reporter.
-        assert!(PaneRun::new(true, Some(1_000), true, []).agent);
+        assert!(PaneRun::new(true, Some(1_000), true, []).agent());
         // A record changed after the command started: what runs reports.
-        assert!(PaneRun::new(true, Some(1_000), false, [500, 1_000]).agent);
-        // Only records from before it: an agent ran here and exited.
-        assert!(!PaneRun::new(true, Some(1_000), false, [500, 999]).agent);
+        assert!(PaneRun::new(true, Some(1_000), false, [500, 1_001]).agent());
+        // Only records from before it, or from the same millisecond: an agent
+        // ran here and exited.
+        assert!(!PaneRun::new(true, Some(1_000), false, [500, 1_000]).agent());
         // A plain shell command.
-        assert!(!PaneRun::new(true, Some(1_000), false, []).agent);
+        assert!(!PaneRun::new(true, Some(1_000), false, []).agent());
         // No start time: only `remembered` can say.
-        assert!(!PaneRun::new(true, None, false, [5_000]).agent);
+        assert!(!PaneRun::new(true, None, false, [5_000]).agent());
     }
 }
