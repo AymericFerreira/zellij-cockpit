@@ -9,6 +9,8 @@
 //!
 //! Beside the tree, a preview shows the last lines of the selected pane, so
 //! you can read what an agent asks without jumping to it. `p` hides it.
+//! When the pane waits on a numbered choice, like a permission prompt, `→`
+//! answers it from the tree.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
@@ -245,10 +247,34 @@ struct App {
     preview_on: bool,
     /// The pane the preview thread was last asked to read.
     previewing: Option<PaneKey>,
-    /// The last read of a pane: its useful lines, or why it failed.
-    preview: Option<(PaneKey, Result<Vec<String>, String>)>,
+    /// The last read of a pane, or why it failed.
+    preview: Option<(PaneKey, Result<PaneRead, String>)>,
     /// "tab · repo" for each pane, as the preview's title.
     about: HashMap<PaneKey, String>,
+    /// Choosing an answer to the selected pane's question.
+    answering: Option<Answer>,
+    /// An answer is being pressed. Only one at a time.
+    pressing: bool,
+    /// `→` came before the selected pane was read: answer once it is.
+    answer_wanted: bool,
+}
+
+/// What the preview read from a pane.
+struct PaneRead {
+    /// The useful lines, to show.
+    lines: Vec<String>,
+    /// The numbered choice it waits on, if any.
+    dialog: Option<preview::Dialog>,
+}
+
+/// Answering a pane's question from the tree.
+struct Answer {
+    pane: PaneKey,
+    /// The question as you saw it. The key is pressed only if the pane
+    /// still shows this same question.
+    dialog: preview::Dialog,
+    /// The highlighted choice, from 0.
+    choice: usize,
 }
 
 /// A pane in a zellij session.
@@ -258,6 +284,7 @@ type PaneKey = (String, u32);
 enum Done {
     Jump { worked: bool, message: String },
     Open(String),
+    Answer(String),
 }
 
 impl App {
@@ -288,7 +315,7 @@ impl App {
         // so a slow pane never holds back the next one. A pane is read once
         // at a time, so a stuck zellij cannot pile reads up.
         let (want, wanted) = mpsc::channel::<Option<PaneKey>>();
-        let (read_tx, reads) = mpsc::channel::<(PaneKey, Result<Vec<String>, String>)>();
+        let (read_tx, reads) = mpsc::channel::<(PaneKey, Result<PaneRead, String>)>();
         std::thread::spawn(move || {
             let reading = Arc::new(Mutex::new(HashSet::<PaneKey>::new()));
             let mut current: Option<PaneKey> = None;
@@ -334,6 +361,9 @@ impl App {
             while let Ok((pane, read)) = reads.try_recv() {
                 if self.previewing.as_ref() == Some(&pane) {
                     self.preview = Some((pane, read));
+                    if std::mem::take(&mut self.answer_wanted) {
+                        self.start_answer();
+                    }
                 }
             }
             let selected = self
@@ -341,6 +371,10 @@ impl App {
                 .filter(|_| self.preview_on)
                 .map(|t| (t.session.clone(), t.pane));
             if selected != self.previewing {
+                // A `→` for the pane you left is not for this one.
+                if self.answering.is_none() && self.previewing.is_some() {
+                    self.answer_wanted = false;
+                }
                 self.previewing = selected.clone();
                 let _ = want.send(selected);
             }
@@ -355,6 +389,14 @@ impl App {
                         self.message = Some(message);
                     }
                     Done::Open(message) => self.message = Some(message),
+                    Done::Answer(message) => {
+                        // Answered or not, the question you saw is gone or
+                        // out of date: read the pane again now, and show it.
+                        self.pressing = false;
+                        self.answering = None;
+                        self.previewing = None;
+                        self.message = Some(message);
+                    }
                 }
             }
             terminal.draw(|frame| self.draw(frame))?;
@@ -370,6 +412,10 @@ impl App {
                     continue;
                 }
                 self.message = None;
+                if self.answering.is_some() {
+                    self.answer_key(key.code, &done);
+                    break;
+                }
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -386,6 +432,7 @@ impl App {
                     KeyCode::Enter => self.jump(&done),
                     KeyCode::Char('o') => self.open_pr(&done),
                     KeyCode::Char('p') => self.preview_on = !self.preview_on,
+                    KeyCode::Right | KeyCode::Char('l') => self.start_answer(),
                     KeyCode::Char('r') => {
                         let _ = wake.send(());
                     }
@@ -446,6 +493,87 @@ impl App {
         });
     }
 
+    /// `→` on a pane that waits on a numbered choice: show its choices.
+    fn start_answer(&mut self) {
+        let read = match (&self.previewing, &self.preview) {
+            (Some(want), Some((pane, read))) if pane == want => Some(read),
+            _ => None,
+        };
+        if read.is_none() && self.target().is_some() {
+            // Still reading the pane, or the preview is hidden: show it, and
+            // answer when the read arrives.
+            self.preview_on = true;
+            self.answer_wanted = true;
+            return;
+        }
+        let dialog = read
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|r| r.dialog.clone());
+        match (self.previewing.clone(), dialog) {
+            (Some(pane), Some(dialog)) if !dialog.choices.is_empty() => {
+                self.preview_on = true;
+                self.answering = Some(Answer {
+                    pane,
+                    dialog,
+                    choice: 0,
+                });
+            }
+            _ => self.message = Some("this pane does not wait on a choice".to_owned()),
+        }
+    }
+
+    /// Keys while answering: move, press, or go back.
+    fn answer_key(&mut self, code: KeyCode, done: &mpsc::Sender<Done>) {
+        let Some(answer) = self.answering.as_mut() else {
+            return;
+        };
+        let count = answer.dialog.choices.len();
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                answer.choice = (answer.choice + 1).min(count - 1)
+            }
+            KeyCode::Up | KeyCode::Char('k') => answer.choice = answer.choice.saturating_sub(1),
+            KeyCode::Char(c)
+                if c.to_digit(10)
+                    .is_some_and(|d| (1..=count).contains(&(d as usize))) =>
+            {
+                answer.choice = c.to_digit(10).unwrap_or(1) as usize - 1;
+                self.press(done);
+            }
+            KeyCode::Enter => self.press(done),
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc | KeyCode::Char('q')
+                if !self.pressing =>
+            {
+                self.answering = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Press the highlighted choice in the pane, on a thread.
+    fn press(&mut self, done: &mpsc::Sender<Done>) {
+        let Some(answer) = &self.answering else {
+            return;
+        };
+        if self.pressing {
+            self.message = Some("still answering".to_owned());
+            return;
+        }
+        self.pressing = true;
+        let (pane, dialog, number) = (
+            answer.pane.clone(),
+            answer.dialog.clone(),
+            answer.choice + 1,
+        );
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(Done::Answer(match press_choice(&pane, &dialog, number) {
+                Ok(choice) => format!("answered \"{choice}\""),
+                Err(e) => format!("not answered: {e}"),
+            }));
+        });
+    }
+
     fn open_pr(&mut self, done: &mpsc::Sender<Done>) {
         let Some(url) = self.target().and_then(|t| t.url.clone()) else {
             self.message = Some("select a PR row to open it".to_owned());
@@ -502,7 +630,7 @@ impl App {
             let list = List::new(items).highlight_style(Style::new().bg(Color::DarkGray));
             frame.render_stateful_widget(list, body, &mut self.list);
         }
-        let help = "↑↓ move · enter jump · o open PR · p preview · r refresh · q quit";
+        let help = "↑↓ move · enter jump · → answer · o open PR · p preview · r refresh · q quit";
         let mut spans = Vec::new();
         if let Some(m) = &self.message {
             spans.push(Span::styled(
@@ -523,11 +651,19 @@ impl App {
     /// The last lines of the selected pane, with "tab · repo" on top.
     fn draw_preview(&self, frame: &mut Frame, area: ratatui::layout::Rect, borders: Borders) {
         let dim = Style::new().add_modifier(Modifier::DIM);
+        let asks = matches!(
+            (&self.previewing, &self.preview),
+            (Some(want), Some((pane, Ok(read)))) if pane == want && read.dialog.is_some()
+        );
         let title = self
             .previewing
             .as_ref()
             .and_then(|pane| self.about.get(pane))
-            .map(|about| format!(" {about} "))
+            .map(|about| match (&self.answering, asks) {
+                (Some(_), _) => format!(" answer · {about} "),
+                (None, true) => format!(" {about} · → answer "),
+                (None, false) => format!(" {about} "),
+            })
             .unwrap_or_default();
         let block = Block::new()
             .borders(borders)
@@ -544,12 +680,16 @@ impl App {
             width: inner.width.saturating_sub(1),
             ..inner
         };
+        if let Some(answer) = &self.answering {
+            self.draw_answer(frame, inner, answer);
+            return;
+        }
         let text = match (&self.previewing, &self.preview) {
             (None, _) => Paragraph::new("select a pane to see its last lines").style(dim),
             (Some(want), Some((pane, read))) if pane == want => match read {
-                Ok(lines) => {
+                Ok(read) => {
                     let rows = preview::bottom(
-                        preview::wrap(lines, inner.width as usize),
+                        preview::wrap(&read.lines, inner.width as usize),
                         inner.height as usize,
                     );
                     Paragraph::new(rows.into_iter().map(Line::from).collect::<Vec<_>>())
@@ -560,6 +700,46 @@ impl App {
             _ => Paragraph::new("reading the pane…").style(dim),
         };
         frame.render_widget(text, inner);
+    }
+}
+
+impl App {
+    /// The question, its numbered choices with the highlighted one, and the keys.
+    fn draw_answer(&self, frame: &mut Frame, area: ratatui::layout::Rect, answer: &Answer) {
+        let width = area.width as usize;
+        let mut lines: Vec<Line> = preview::wrap(&answer.dialog.lines, width)
+            .into_iter()
+            .map(Line::from)
+            .collect();
+        lines.push(Line::from(""));
+        for (i, choice) in answer.dialog.choices.iter().enumerate() {
+            let text = format!(
+                "{} {}. {choice}",
+                if i == answer.choice { "❯" } else { " " },
+                i + 1
+            );
+            let style = if i == answer.choice {
+                Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::new()
+            };
+            for row in preview::wrap(&[text], width) {
+                lines.push(Line::from(Span::styled(row, style)));
+            }
+        }
+        lines.push(Line::from(""));
+        let keys = if self.pressing {
+            "answering…"
+        } else {
+            "↑↓ choose · enter or 1-9 answer · ← back"
+        };
+        lines.push(Line::from(Span::styled(
+            keys,
+            Style::new().add_modifier(Modifier::DIM),
+        )));
+        // Keep the choices in view: drop lines from the top when it is too long.
+        let skip = lines.len().saturating_sub(area.height as usize);
+        frame.render_widget(Paragraph::new(lines.split_off(skip)), area);
     }
 }
 
@@ -580,7 +760,15 @@ fn about(repos: &[Repo]) -> HashMap<PaneKey, String> {
 }
 
 /// The screen of a pane, cut to what is worth showing.
-fn read_pane((session, pane): &PaneKey) -> Result<Vec<String>, String> {
+fn read_pane(pane: &PaneKey) -> Result<PaneRead, String> {
+    dump_pane(pane).map(|screen| PaneRead {
+        lines: preview::screen_lines(&screen),
+        dialog: preview::dialog(&screen),
+    })
+}
+
+/// The text on a pane's screen.
+fn dump_pane((session, pane): &PaneKey) -> Result<String, String> {
     let pane = format!("terminal_{pane}");
     let args = [
         "--session",
@@ -590,7 +778,42 @@ fn read_pane((session, pane): &PaneKey) -> Result<Vec<String>, String> {
         "--pane-id",
         pane.as_str(),
     ];
-    process::run("zellij", &args, ZELLIJ_TIMEOUT).map(|screen| preview::screen_lines(&screen))
+    process::run("zellij", &args, ZELLIJ_TIMEOUT)
+}
+
+/// Time for a pane to draw its next screen after a key press.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+/// Press choice `number` in `pane`, only if it still shows `seen`: the
+/// question may have changed since you read it, and the key would then
+/// answer another one. Returns the choice's text.
+fn press_choice(pane: &PaneKey, seen: &preview::Dialog, number: usize) -> Result<String, String> {
+    let choice = seen
+        .choices
+        .get(number.wrapping_sub(1))
+        .ok_or_else(|| format!("choose a number from 1 to {}", seen.choices.len()))?;
+    if preview::dialog(&dump_pane(pane)?).as_ref() != Some(seen) {
+        return Err("the question on screen changed, look again".to_owned());
+    }
+    let id = format!("terminal_{}", pane.1);
+    let key = number.to_string();
+    let args = [
+        "--session",
+        pane.0.as_str(),
+        "action",
+        "send-keys",
+        "--pane-id",
+        id.as_str(),
+        key.as_str(),
+    ];
+    process::run("zellij", &args, ZELLIJ_TIMEOUT)?;
+    std::thread::sleep(SETTLE);
+    if preview::dialog(&dump_pane(pane)?).as_ref() == Some(seen) {
+        return Err(format!(
+            "{number} was pressed, but the question is still on screen"
+        ));
+    }
+    Ok(choice.clone())
 }
 
 fn style(tone: Tone) -> Style {

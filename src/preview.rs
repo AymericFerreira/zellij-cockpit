@@ -148,6 +148,99 @@ pub fn bottom(rows: Vec<String>, height: usize) -> Vec<String> {
     out
 }
 
+/// A numbered choice that a pane waits on, like Claude Code's permission
+/// dialogs. The same rules as Ori's `waiting.py`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dialog {
+    /// What to show above the choices: the title, the command or the file
+    /// (at most `DIALOG_BODY_LINES`), and the question.
+    pub lines: Vec<String>,
+    pub choices: Vec<String>,
+    /// Everything between the rule and "Esc to cancel". Two reads show the
+    /// same dialog only when this is the same.
+    block: Vec<String>,
+}
+
+/// Lines of the command or the file a dialog shows, before "…".
+const DIALOG_BODY_LINES: usize = 12;
+
+/// The dialog at the bottom of a pane's screen, if it waits on one.
+///
+/// A dialog is a `─` rule, a title, maybe the command or the file between
+/// `╌` rules, a question, numbered choices, then a line with "Esc to cancel".
+/// The command or the file can have lines that look like choices, so only
+/// the lines after the last `╌` rule count.
+pub fn dialog(dump: &str) -> Option<Dialog> {
+    let mut lines: Vec<String> = dump
+        .lines()
+        .map(|line| printable(line).trim().to_owned())
+        .collect();
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    if !lines.last()?.contains("Esc to cancel") {
+        return None;
+    }
+    let rule = lines.iter().rposition(|l| is_rule(l))?;
+    let block = lines[rule + 1..lines.len() - 1].to_vec();
+    let frame = |l: &str| l.chars().count() >= 10 && l.chars().all(|c| c == '╌');
+    let frames: Vec<usize> = (0..block.len()).filter(|&i| frame(&block[i])).collect();
+    let start = frames.last().map_or(0, |f| f + 1);
+    let first = (start..block.len())
+        .find(|&i| block[i].starts_with("1. ") || block[i].starts_with("❯ 1. "))?;
+    let mut choices: Vec<String> = Vec::new();
+    for line in &block[first..] {
+        match choice(line) {
+            Some((number, text)) if number == choices.len() + 1 => choices.push(text.to_owned()),
+            _ => {
+                // A long choice wraps on the next lines.
+                if let (false, Some(last)) = (line.is_empty(), choices.last_mut()) {
+                    if !(last.ends_with('-') || last.ends_with('/')) {
+                        last.push(' ');
+                    }
+                    last.push_str(line);
+                }
+            }
+        }
+    }
+    let (head, body, question): (&[String], &[String], &[String]) =
+        match (frames.first(), frames.last()) {
+            (Some(&f0), Some(&fl)) => (
+                &block[..f0],
+                if fl > f0 { &block[f0 + 1..fl] } else { &[] },
+                &block[start..first],
+            ),
+            _ => (&block[..first], &[], &[]),
+        };
+    let mut body: Vec<String> = body.iter().filter(|l| !l.is_empty()).cloned().collect();
+    if body.len() > DIALOG_BODY_LINES {
+        body.truncate(DIALOG_BODY_LINES);
+        body.push("…".to_owned());
+    }
+    let shown = head
+        .iter()
+        .chain(&body)
+        .chain(question)
+        .filter(|l| !l.is_empty() && !l.starts_with("Tip:"))
+        .cloned()
+        .collect();
+    Some(Dialog {
+        lines: shown,
+        choices,
+        block,
+    })
+}
+
+/// `1. Yes` or `❯ 1. Yes` as (1, "Yes").
+fn choice(line: &str) -> Option<(usize, &str)> {
+    let line = line.strip_prefix('❯').map_or(line, str::trim_start);
+    let mut chars = line.chars();
+    let number = chars.next()?.to_digit(10)? as usize;
+    let rest = chars.as_str().strip_prefix('.')?;
+    let text = rest.trim_start();
+    (text.len() < rest.len() && !text.is_empty()).then_some((number, text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +250,107 @@ mod tests {
     }
 
     const RULE: &str = "────────────────────────────────────────";
+
+    const BASH_DIALOG: &str = "● Bash(git push origin main)
+────────────────────────────────────────
+ Bash command
+ Tip: auto mode handles these prompts for you
+ Push the branch
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ git push origin main
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for git push commands in /home/x/probe-core/.claude/worktrees/agent-
+      afe1
+   3. No
+
+ Esc to cancel · Tab to amend
+
+
+";
+
+    const WRITE_DIALOG: &str = "────────────────────────────────────────
+ Create file
+ notes.md
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1 1. not a choice
+  2 beta
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to create notes.md?
+ ❯ 1. Yes
+   2. Yes, allow all edits during this session (shift+tab)
+   3. No
+
+ Esc to cancel · Tab to amend
+";
+
+    #[test]
+    fn reads_the_title_command_question_and_choices() {
+        let d = dialog(BASH_DIALOG).unwrap();
+        assert_eq!(
+            d.lines,
+            [
+                "Bash command",
+                "Push the branch",
+                "git push origin main",
+                "Do you want to proceed?"
+            ]
+        );
+        assert_eq!(
+            d.choices,
+            [
+                "Yes",
+                "Yes, and don't ask again for git push commands in /home/x/probe-core/.claude/worktrees/agent-afe1",
+                "No"
+            ]
+        );
+    }
+
+    #[test]
+    fn file_lines_are_not_choices() {
+        let d = dialog(WRITE_DIALOG).unwrap();
+        assert_eq!(
+            d.choices,
+            [
+                "Yes",
+                "Yes, allow all edits during this session (shift+tab)",
+                "No"
+            ]
+        );
+        assert!(
+            d.lines.contains(&"1 1. not a choice".to_owned()),
+            "{:?}",
+            d.lines
+        );
+    }
+
+    #[test]
+    fn no_dialog_at_the_bottom_means_none() {
+        assert_eq!(dialog(&format!("{BASH_DIALOG}\n● Done.\n❯\n")), None);
+        assert_eq!(dialog(""), None);
+        assert_eq!(dialog("$ ls\nEsc to cancel\n"), None);
+    }
+
+    #[test]
+    fn the_same_dialog_reads_the_same_and_another_one_does_not() {
+        assert_eq!(
+            dialog(BASH_DIALOG),
+            dialog(&format!("old line\n{BASH_DIALOG}"))
+        );
+        let other = BASH_DIALOG.replace("git push origin main\n", "git push --force\n");
+        assert_ne!(dialog(BASH_DIALOG), dialog(&other));
+    }
+
+    #[test]
+    fn a_dialog_without_the_command_frame_still_reads() {
+        let d = dialog(&format!(
+            "{RULE}\n Allow this?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n"
+        ))
+        .unwrap();
+        assert_eq!(d.lines, ["Allow this?"]);
+        assert_eq!(d.choices, ["Yes", "No"]);
+    }
 
     #[test]
     fn cuts_claude_codes_input_box_and_status_lines() {

@@ -114,6 +114,11 @@ You can read what an agent asks, or the permission it waits for, without jumping
 It leaves out Claude Code's input box and the status lines under it, which look the same in every pane.
 On a narrow window, the preview goes under the tree.
 
+When the selected pane waits on a numbered choice, such as Claude Code's permission prompt, the preview title shows `→ answer`.
+Press `→` to see the question and its choices, pick one with `↑` `↓` and `Enter`, or press its number.
+The tree reads the pane again before it presses the key, and presses it only if the same question is still on screen.
+So a question that changed in the meantime is never answered by mistake.
+
 It refreshes every 2 seconds. Keys:
 
 | Key | Does |
@@ -122,6 +127,7 @@ It refreshes every 2 seconds. Keys:
 | `Enter` | jump to the pane: zellij switches to its tab, and to its session if needed |
 | `o` | open the selected PR in the browser |
 | `p` | show or hide the preview |
+| `→` | answer the question the selected pane waits on; `←` goes back |
 | `r` | refresh now |
 | `q` or `Esc` | quit |
 
