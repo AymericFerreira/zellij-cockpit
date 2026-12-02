@@ -44,7 +44,12 @@ pub fn run_command(
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(e) => return Err(format!("{what}: cannot start: {e}")),
+        Err(e) => {
+            return Err(format!(
+                "{what}: cannot start: {}",
+                start_error(&command, &e)
+            ));
+        }
     };
     // Write on a thread: a program that never reads would block a large write.
     // Dropping the pipe closes stdin. A program that exits without reading
@@ -106,9 +111,27 @@ pub fn run_command(
         ));
     };
     if !status.success() {
-        return Err(format!("{what}: {}", stderr.trim()));
+        let why = stderr.trim();
+        // A program can fail without a word. The status still says how.
+        if why.is_empty() {
+            return Err(format!("{what}: failed with {status}"));
+        }
+        return Err(format!("{what}: {why}"));
     }
     Ok(stdout)
+}
+
+/// Why `command` could not start, in plain words. A program that is not
+/// found says so, and says where it was looked for.
+fn start_error(command: &Command, e: &std::io::Error) -> String {
+    let program = command.get_program().to_string_lossy();
+    match e.kind() {
+        std::io::ErrorKind::NotFound if !program.contains('/') => {
+            format!("{program} not found on PATH")
+        }
+        std::io::ErrorKind::NotFound => format!("{program} not found"),
+        _ => e.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -132,6 +155,46 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.ends_with(": oops"), "{err}");
+    }
+
+    #[test]
+    fn a_silent_failure_gives_its_exit_status() {
+        let err = run("sh", &["-c", "exit 3"], Duration::from_secs(5)).unwrap_err();
+        assert!(err.ends_with(": failed with exit status: 3"), "{err}");
+    }
+
+    #[test]
+    fn a_program_not_on_path_says_so() {
+        let err = run(
+            "zellij-cockpit-no-such-program",
+            &["list-sessions"],
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "zellij-cockpit-no-such-program list-sessions: cannot start: \
+             zellij-cockpit-no-such-program not found on PATH"
+        );
+        let err = run("/no/such/dir/prog", &[], Duration::from_secs(5)).unwrap_err();
+        assert!(
+            err.ends_with("cannot start: /no/such/dir/prog not found"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_is_not_executable_says_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("zc-process-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prog");
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = run(path.to_str().unwrap(), &[], Duration::from_secs(5)).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("cannot start: Permission denied"), "{err}");
     }
 
     #[test]
