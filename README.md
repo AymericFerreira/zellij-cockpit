@@ -121,11 +121,13 @@ It refreshes every 2 seconds. Keys:
 
 `cockpit-tree --once` prints the tree once and exits. It does the same when its output is not a terminal, for example `cockpit-tree | less`.
 
-To open it in a floating pane with a key, add a binding to your zellij config, for example in `shared_except "locked"`:
+To open it in a floating pane with a key, add a binding to your zellij config, for example in `shared_except "locked"`.
+With `--popup`, a jump also quits the tree, so the floating pane closes once you are on the pane.
+On a Mac, Alt is the Option key (⌥): set your terminal to send Option as Alt, also when you reach zellij over SSH.
 
 ```kdl
 bind "Alt t" {
-    Run "sh" "-c" "exec \"$HOME/.config/zellij/plugins/cockpit-tree\"" {
+    Run "sh" "-c" "exec \"$HOME/.config/zellij/plugins/cockpit-tree\" --popup" {
         name "cockpit-tree"
         floating true
         close_on_exit true
