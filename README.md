@@ -142,18 +142,31 @@ Then it waits up to 5 seconds for the question to go away, and says what happene
 zellij cannot read a pane and press a key in one step, so a new question that appears in the few milliseconds between that last read and the key press could still get it.
 Only choices 1 to 9 can be answered from the tree.
 
+PR links and the http and https links in the preview are clickable, also when the text is cut or wrapped.
+A click opens the browser of the computer you sit at, so it works from a Mac attached over SSH.
+Your terminal must support OSC 8 hyperlinks, and decides which click opens one, often Cmd+click on a Mac or Ctrl+click on Linux.
+Only plain links get through: http or https, made of printable ASCII, without `;`.
+zellij links the other URLs it sees on screen on its own.
+
 It refreshes every 2 seconds. Keys:
 
 | Key | Does |
 |-----|------|
 | `↑` `↓` or `k` `j` | move between panes and PRs |
 | `Enter` | jump to the pane: zellij switches to its tab, and to its session if needed |
-| `o` | open the selected PR in the browser |
+| `o` | open the selected PR in a browser on the computer that runs zellij, and copy its link |
+| `y` | copy the selected PR's link |
 | `p` | show or hide the preview |
 | `→` | answer the question the selected pane waits on; `←` goes back |
 | `z` | show or hide the panes idle for more than a day |
 | `r` | refresh now |
 | `q` or `Esc` | quit |
+
+The copy goes to the clipboard of the computer you type on, also over SSH.
+It uses the OSC 52 escape sequence, which zellij sends on to your terminal.
+Your terminal must allow it: some ask first, and some have a setting for it.
+If your zellij config sets `copy_command`, zellij runs that command on the computer that runs zellij instead.
+`o` cannot tell which attached terminal pressed it, so from a Mac over SSH, click the link or press `y` instead.
 
 `cockpit-tree --once` prints the tree once and exits. It does the same when its output is not a terminal, for example `cockpit-tree | less`.
 It prints the folded row closed, with its count.

@@ -41,6 +41,10 @@ pub mod tree;
 #[cfg(feature = "native")]
 pub mod preview;
 
+/// Clickable links (OSC 8) and the clipboard (OSC 52) of `cockpit-tree`.
+#[cfg(feature = "native")]
+pub mod link;
+
 /// The record and the plan of `cockpit-restart`.
 #[cfg(feature = "native")]
 pub mod restart;

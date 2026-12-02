@@ -393,6 +393,8 @@ pub enum Tone {
 pub struct Span {
     pub text: String,
     pub tone: Tone,
+    /// The URL a click on the text opens. Only ever a `link::safe_url`.
+    pub link: Option<String>,
 }
 
 /// A span of `text`, without control characters. Titles and status texts
@@ -403,6 +405,7 @@ fn span(text: impl Into<String>, tone: Tone) -> Span {
     Span {
         text: crate::preview::printable(&text),
         tone,
+        link: None,
     }
 }
 
@@ -567,7 +570,10 @@ fn repo_rows(
                 spans.push(span(format!(" {}", pr.badges), Tone::Plain));
             }
             spans.push(span("  ", Tone::Plain));
-            spans.push(span(&pr.url, Tone::Dim));
+            spans.push(Span {
+                link: crate::link::safe_url(&pr.url).map(str::to_owned),
+                ..span(&pr.url, Tone::Dim)
+            });
             out.push(Row {
                 spans,
                 target: target(Some(pr.url.clone())),
@@ -935,6 +941,26 @@ mod tests {
                 "         failed · 2m  claude",
                 "         PR #9 CI✓  https://github.com/o/r/pull/9",
             ]
+        );
+    }
+
+    #[test]
+    fn only_a_safe_pr_url_is_a_link() {
+        let links = |repos: &[Repo]| -> Vec<(String, Option<String>)> {
+            rows(&unfolded(repos.to_vec()), false, false, NOW)
+                .iter()
+                .flat_map(|r| r.spans.iter())
+                .filter(|s| s.link.is_some() || s.text.contains("://"))
+                .map(|s| (s.text.clone(), s.link.clone()))
+                .collect()
+        };
+        let url = "https://github.com/o/r/pull/9".to_owned();
+        assert_eq!(links(&sample()), vec![(url.clone(), Some(url))]);
+        let mut repos = sample();
+        repos[1].panes[0].prs[0].url = "javascript:alert(1)//https://x.io".into();
+        assert_eq!(
+            links(&repos),
+            vec![("javascript:alert(1)//https://x.io".into(), None)]
         );
     }
 
