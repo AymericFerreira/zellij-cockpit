@@ -2,7 +2,8 @@
 //! grouped by repo.
 //!
 //! In a terminal it runs as a TUI that refreshes on its own: move with the
-//! arrows or j/k, Enter jumps to the pane, o opens a PR, q quits. With
+//! arrows or j/k, Enter jumps to the pane, o opens a PR, z shows the panes
+//! idle for more than a day, q quits. With
 //! `--once`, or when its output is not a terminal, it prints the tree once.
 //! With `--popup`, a jump also quits, so a floating pane opened by a
 //! shortcut closes once it has done its job.
@@ -29,7 +30,7 @@ use serde_json::Value;
 use zellij_cockpit::pr::{self, PaneTag};
 use zellij_cockpit::preview;
 use zellij_cockpit::process;
-use zellij_cockpit::tree::{self, Pane, Repo, Row, Target, Tone};
+use zellij_cockpit::tree::{self, Pane, Row, Target, Tone, Tree};
 
 const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,7 +47,7 @@ fn main() {
                 for e in &snapshot.errors {
                     eprintln!("cockpit-tree: {e}");
                 }
-                print(&snapshot.rows());
+                print(&snapshot.rows(false));
             }
             Err(e) => {
                 eprintln!("cockpit-tree: {e}");
@@ -71,7 +72,7 @@ fn main() {
 
 /// Everything read in one refresh.
 struct Snapshot {
-    repos: Vec<Repo>,
+    tree: Tree,
     many_sessions: bool,
     now: u64,
     /// Sessions that could not be read this time. Their last panes are kept.
@@ -79,8 +80,8 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn rows(&self) -> Vec<Row> {
-        tree::rows(&self.repos, self.many_sessions, self.now)
+    fn rows(&self, show_folded: bool) -> Vec<Row> {
+        tree::rows(&self.tree, show_folded, self.many_sessions, self.now)
     }
 }
 
@@ -125,8 +126,9 @@ impl Reader {
             roots.insert(cwd.to_owned(), root.clone());
             Some(root)
         });
+        // Weekends are counted out in the local time zone.
         Ok(Snapshot {
-            repos,
+            tree: tree::fold(repos, now, &chrono::Local),
             many_sessions: sessions.len() > 1,
             now,
             errors,
@@ -231,6 +233,10 @@ fn print(rows: &[Row]) {
 
 #[derive(Default)]
 struct App {
+    /// The last read, kept to show or hide the folded panes at once.
+    snapshot: Option<Snapshot>,
+    /// List the panes idle for more than a day under their row.
+    show_folded: bool,
     rows: Vec<Row>,
     list: ListState,
     /// Shown in the footer until the next key: what a jump did, or why not.
@@ -352,8 +358,9 @@ impl App {
                 match read {
                     Ok(snapshot) => {
                         self.trouble = snapshot.errors.first().cloned();
-                        self.about = about(&snapshot.repos);
-                        self.show(snapshot.rows());
+                        self.about = about(&snapshot.tree);
+                        self.snapshot = Some(snapshot);
+                        self.show();
                     }
                     // Keep the last rows: they are better than nothing.
                     Err(e) => self.trouble = Some(e),
@@ -445,6 +452,10 @@ impl App {
                     KeyCode::Enter => self.jump(&done),
                     KeyCode::Char('o') => self.open_pr(&done),
                     KeyCode::Char('p') => self.preview_on = !self.preview_on,
+                    KeyCode::Char('z') => {
+                        self.show_folded = !self.show_folded;
+                        self.show();
+                    }
                     KeyCode::Right | KeyCode::Char('l') => self.start_answer(),
                     KeyCode::Char('r') => {
                         let _ = wake.send(());
@@ -456,8 +467,13 @@ impl App {
         }
     }
 
-    /// Take new rows, and keep the selection on the same pane or PR.
-    fn show(&mut self, rows: Vec<Row>) {
+    /// Build the rows from the last read, and keep the selection on the same
+    /// pane or PR.
+    fn show(&mut self) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let rows = snapshot.rows(self.show_folded);
         let previous = self.target().cloned();
         let at = tree::reselect(&rows, previous.as_ref());
         self.rows = rows;
@@ -652,9 +668,15 @@ impl App {
                 })
                 .collect();
             let list = List::new(items).highlight_style(Style::new().bg(Color::DarkGray));
+            *self.list.offset_mut() = tree::offset(
+                &self.rows,
+                self.list.selected(),
+                self.list.offset(),
+                body.height as usize,
+            );
             frame.render_stateful_widget(list, body, &mut self.list);
         }
-        let help = "↑↓ move · enter jump · → answer · o open PR · p preview · r refresh · q quit";
+        let help = "↑↓ move · enter jump · → answer · o open PR · p preview · z folded · r refresh · q quit";
         let mut spans = Vec::new();
         if let Some(m) = &self.message {
             spans.push(Span::styled(
@@ -790,16 +812,13 @@ impl App {
 
 /// "tab · repo" for each pane. Tab names can come from the programs in the
 /// panes, so only printable text is kept.
-fn about(repos: &[Repo]) -> HashMap<PaneKey, String> {
-    repos
-        .iter()
-        .flat_map(|repo| {
-            repo.panes.iter().map(move |pane| {
-                (
-                    (pane.session.clone(), pane.id),
-                    preview::printable(&format!("{} · {}", pane.tab, repo.name)),
-                )
-            })
+fn about(tree: &Tree) -> HashMap<PaneKey, String> {
+    tree.panes()
+        .map(|(repo, pane)| {
+            (
+                (pane.session.clone(), pane.id),
+                preview::printable(&format!("{} · {}", pane.tab, repo.name)),
+            )
         })
         .collect()
 }
