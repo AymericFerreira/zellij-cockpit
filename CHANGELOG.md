@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.1.0...v1.1.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **pr:** send each notify event once per PR, and ignore UNKNOWN merge state ([#37](https://github.com/AymericFerreira/zellij-cockpit/issues/37)) ([ab23346](https://github.com/AymericFerreira/zellij-cockpit/commit/ab233468b3934fab9cadc84c2029928816df83c3))
+
 ## [1.1.0](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.0.0...v1.1.0) (2026-12-02)
 
 
