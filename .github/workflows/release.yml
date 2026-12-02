@@ -40,8 +40,9 @@ jobs:
       # release-please pushes the release PR with GITHUB_TOKEN.
       # GitHub starts no push or pull_request workflow for that push, so CI
       # would never run on the release PR. A workflow_dispatch event is the
-      # exception, so start CI by hand on the PR branch. Its checks then show
-      # on the PR. The output is set only when the PR was opened or changed.
+      # exception, so start CI by hand on the PR branch. Its "report" job
+      # posts the result on the PR as a commit status named "CI".
+      # The output is set only when the PR was opened or changed.
       - name: Run CI on the release PR
         if: steps.release.outputs.pr
         env:

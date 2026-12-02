@@ -5,6 +5,7 @@ on:
   pull_request:
   # release.yml starts this on the release PR. GitHub does not start it
   # there by itself, because release-please pushes with GITHUB_TOKEN.
+  # See the "report" job at the end.
   workflow_dispatch:
 
 env:
@@ -63,3 +64,25 @@ jobs:
 
       - name: Build the plugin on the oldest supported Rust
         run: cargo build --target wasm32-wasip1 --release --bin zellij-cockpit --features plugin
+
+  # A PR does not show the checks of a workflow_dispatch run.
+  # release.yml starts this workflow that way on the release PR, so post the
+  # result as a commit status: a PR shows those.
+  report:
+    if: always() && github.event_name == 'workflow_dispatch'
+    needs: [check, msrv]
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Post the result as a commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ needs.check.result == 'success' && needs.msrv.result == 'success' && 'success' || 'failure' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA"
+          -f state="$STATE"
+          -f context="CI"
+          -f description="check and msrv: $STATE"
+          -f target_url="$RUN_URL"
