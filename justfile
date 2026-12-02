@@ -48,8 +48,7 @@ test:
 e2e *args:
     python3 tests/e2e/run.py {{args}}
 
-# Start the demo session with fake repos and agents, attach to it, and stop it
-# once you detach (Ctrl+b then d).
+# Start the demo session with fake repos and agents; detaching (Ctrl+b then d) stops it.
 [group("demo")]
 demo:
     python3 tests/e2e/run.py demo start
@@ -66,6 +65,7 @@ demo-start:
 demo-attach:
     python3 tests/e2e/run.py demo attach
 
+# Stop the demo session and remove its folder.
 [group("demo")]
 demo-stop:
     python3 tests/e2e/run.py demo stop
