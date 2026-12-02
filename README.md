@@ -30,6 +30,7 @@ See [Session tree](#session-tree).
 ## What it shows
 
 - **Tabs** with the active tab highlighted, plus a per-tab **attention icon**.
+  Click a tab to go to it, like in zellij's own tab bar.
   The icons come from zellij itself, which tracks each pane (zellij 0.46 or newer).
   Coding agents such as Claude Code and Codex report their state to zellij on their own.
   A tab shows its most urgent pane:
@@ -388,6 +389,9 @@ Then:
    Your terminal's light theme still uses zellij's `default-light`.
 
 The attention icons and the running-command marker need no setup: zellij provides them.
+
+**Upgrading to a cockpit with clickable tabs?** The bar now asks for one more permission, to switch tabs.
+zellij asks again once: focus the bar and press `y`.
 
 **Upgrading from a cockpit older than zellij 0.46?** Two old pieces are no longer used:
 
