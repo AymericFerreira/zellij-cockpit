@@ -837,7 +837,7 @@ mod tests {
         // #438 is merged. The refresh drops it, but has not renamed the pane yet.
         let finished = PrStatus {
             finished: true,
-            badges: String::new(),
+            ..Default::default()
         };
         let merged = HashMap::from([(tag.prs[0].url.clone(), finished.clone())]);
         tag.apply(&merged);

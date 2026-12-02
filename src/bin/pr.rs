@@ -12,6 +12,10 @@
 //!   CI results show up even when no Claude session is busy. `opened` and
 //!   `refresh` start it; only one runs at a time, and it stops when no tag is left.
 //!
+//! When `refresh` sees CI fail, a review land, a merge and so on, it runs the
+//! user's notify hook (`~/.config/zellij-cockpit/notify`) once per event, with
+//! the event as JSON on stdin. See `pr::Event` and the README.
+//!
 //! Every read-modify-write of a tag file runs under `pr::Lock`. The slow `gh`
 //! calls run outside the lock, so a refresh never makes `opened` wait on GitHub.
 //!
@@ -22,6 +26,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -35,6 +40,8 @@ const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the watcher sleeps between two refreshes.
 const WATCH_EVERY: Duration = Duration::from_secs(20);
+/// A notify hook that runs longer is killed, with all it started.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
@@ -44,8 +51,11 @@ fn main() {
             }
         }
         Some("refresh") => {
-            refresh();
+            let hooks = refresh();
             ensure_watcher();
+            for hook in hooks {
+                let _ = hook.join();
+            }
         }
         Some("watch") => watch(),
         _ => {
@@ -156,15 +166,19 @@ fn opened() -> bool {
     }
 }
 
-fn refresh() {
-    let Some(dir) = pr::tags_dir() else { return };
+/// Check the tags that are due. Returns the threads that run the notify hook:
+/// join them before the process exits, or the hook gets cut off.
+fn refresh() -> Vec<JoinHandle<()>> {
+    let Some(dir) = pr::tags_dir() else {
+        return Vec::new();
+    };
 
     // 1. Under the lock: claim the tags that are due, so a second refresh
     //    running at the same time skips them.
     let due: Vec<(PathBuf, PaneTag)> = {
         let Ok(_lock) = pr::Lock::acquire(&dir) else {
             log("cannot take the tag lock");
-            return;
+            return Vec::new();
         };
         let now = now();
         tag_files(&dir)
@@ -184,7 +198,7 @@ fn refresh() {
             .collect()
     };
     if due.is_empty() {
-        return;
+        return Vec::new();
     }
 
     // 2. No lock: ask GitHub. These calls are the slow part.
@@ -199,10 +213,11 @@ fn refresh() {
 
     // 3. Under the lock again: reload each tag, since `opened` may have added a
     //    PR meanwhile, check the pane, then rename and save.
-    let Ok(_lock) = pr::Lock::acquire(&dir) else {
+    let Ok(lock) = pr::Lock::acquire(&dir) else {
         log("cannot take the tag lock");
-        return;
+        return Vec::new();
     };
+    let mut notices = Vec::new();
     let mut panes_by_session: HashMap<String, Option<Vec<Value>>> = HashMap::new();
     for (path, _) in due {
         let Some(mut tag) = pr::load(&path) else {
@@ -226,11 +241,16 @@ fn refresh() {
             let _ = fs::remove_file(&path);
             continue;
         }
-        for change in tag.apply(&statuses) {
-            log(&change);
+        let changes = tag.apply(&statuses);
+        for change in &changes {
+            log(&change.log_line());
         }
+        notices.extend(tag.notices(tab_in(panes, tag.pane).as_deref(), &changes));
         update_pane(&path, tag);
     }
+    // The hooks run without the lock, so a slow one never holds up a tag.
+    drop(lock);
+    notify(notices)
 }
 
 /// Make the pane show what `tag` says, and save the tag.
@@ -291,10 +311,20 @@ fn panes(session: &str) -> Option<Vec<Value>> {
 }
 
 fn title_in(panes: &[Value], pane: u32) -> Option<String> {
+    field_of(panes, pane, "title")
+}
+
+/// The name of the tab that holds `pane`.
+fn tab_in(panes: &[Value], pane: u32) -> Option<String> {
+    field_of(panes, pane, "tab_name")
+}
+
+/// A text field of the terminal pane `pane`, from `list-panes --json`.
+fn field_of(panes: &[Value], pane: u32, field: &str) -> Option<String> {
     panes
         .iter()
         .find(|p| p["id"].as_u64() == Some(pane as u64) && p["is_plugin"].as_bool() == Some(false))
-        .and_then(|p| p["title"].as_str())
+        .and_then(|p| p[field].as_str())
         .map(str::to_owned)
 }
 
@@ -351,6 +381,8 @@ fn pr_status(p: &pr::Pr) -> Option<pr::PrStatus> {
 fn watch() {
     let Some(dir) = pr::tags_dir() else { return };
     let mut started = false;
+    // Notify hooks still running. They do not hold up the next refresh.
+    let mut hooks: Vec<JoinHandle<()>> = Vec::new();
     pr::watch_while(
         &dir.join(".watch"),
         || !tag_files(&dir).is_empty(),
@@ -359,12 +391,85 @@ fn watch() {
                 log("watcher started");
                 started = true;
             }
-            refresh();
+            hooks.retain(|h| !h.is_finished());
+            hooks.extend(refresh());
             std::thread::sleep(WATCH_EVERY);
         },
     );
+    // The last refresh may have sent "merged": let its hook finish.
+    for hook in hooks {
+        let _ = hook.join();
+    }
     if started {
         log("no tag left, watcher stopped");
+    }
+}
+
+/// Run the notify hook once per notice, each on its own thread, so one slow
+/// hook does not delay the others. No hook file: nothing happens.
+fn notify(notices: Vec<pr::Notice>) -> Vec<JoinHandle<()>> {
+    if notices.is_empty() {
+        return Vec::new();
+    }
+    let Some(hook) = pr::notify_hook() else {
+        return Vec::new();
+    };
+    let Ok(meta) = fs::metadata(&hook) else {
+        return Vec::new();
+    };
+    if !is_executable(&meta) {
+        log(&format!(
+            "{} is not an executable file, not running it",
+            hook.display()
+        ));
+        return Vec::new();
+    }
+    let mut threads = Vec::new();
+    for notice in notices {
+        let Ok(json) = serde_json::to_string(&notice) else {
+            continue;
+        };
+        let mut command = Command::new(&hook);
+        // The watcher keeps the variables of the pane that started it, which
+        // is likely not this PR's pane. The JSON says which pane it is.
+        for var in ["ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"] {
+            command.env_remove(var);
+        }
+        let spawned = std::thread::Builder::new().spawn(move || {
+            if let Err(e) = process::run_command(command, Some(json.into_bytes()), NOTIFY_TIMEOUT) {
+                log(&format!(
+                    "notify hook failed for {} {}: {}",
+                    notice.event,
+                    notice.url,
+                    one_line(&e, 300)
+                ));
+            }
+        });
+        match spawned {
+            Ok(thread) => threads.push(thread),
+            Err(e) => log(&format!("cannot start a thread for the notify hook: {e}")),
+        }
+    }
+    threads
+}
+
+fn is_executable(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    meta.is_file()
+}
+
+/// The first line of `text`, cut to `max` characters, for the log.
+fn one_line(text: &str, max: usize) -> String {
+    let line = text.lines().next().unwrap_or("");
+    if line.chars().count() > max {
+        format!("{}…", line.chars().take(max).collect::<String>())
+    } else {
+        line.to_owned()
     }
 }
 
