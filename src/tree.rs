@@ -424,6 +424,28 @@ pub fn ago(now_ms: u64, then_ms: u64) -> String {
     }
 }
 
+/// `path` as the tree shows it: a folder under your home starts with `~`.
+/// The JSON keeps the full path.
+pub fn shown_path(path: &str) -> String {
+    tilde(path, std::env::var("HOME").ok().as_deref())
+}
+
+/// `path` with the folder `home` written `~`. Only a whole folder counts:
+/// `/home/me2` is not under `/home/me`.
+pub fn tilde(path: &str, home: Option<&str>) -> String {
+    let Some(home) = home.map(|h| h.trim_end_matches('/')) else {
+        return path.to_string();
+    };
+    if home.is_empty() {
+        return path.to_string();
+    }
+    match path.strip_prefix(home) {
+        Some("") => "~".to_string(),
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
 /// How a piece of text is drawn. The print mode and the TUI map these to
 /// their own colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -646,7 +668,7 @@ fn repo_rows(
             span(format!("{lead}{branch} "), Tone::Plain),
             span(&repo.name, Tone::Bold),
             span("  ", Tone::Plain),
-            span(&repo.path, Tone::Dim),
+            span(shown_path(&repo.path), Tone::Dim),
         ],
         target: None,
     });
@@ -840,6 +862,20 @@ mod tests {
     use serde_json::json;
 
     const NOW: u64 = 1_796_166_433_558;
+
+    #[test]
+    fn tilde_writes_the_home_folder_as_a_tilde() {
+        let home = Some("/home/me");
+        assert_eq!(tilde("/home/me/code/shop", home), "~/code/shop");
+        assert_eq!(tilde("/home/me", home), "~");
+        assert_eq!(tilde("/home/me/code", Some("/home/me/")), "~/code");
+        // Only a whole folder counts.
+        assert_eq!(tilde("/home/me2/code", home), "/home/me2/code");
+        assert_eq!(tilde("/srv/code", home), "/srv/code");
+        assert_eq!(tilde("/home/me/code", None), "/home/me/code");
+        assert_eq!(tilde("/home/me/code", Some("")), "/home/me/code");
+        assert_eq!(tilde("/home/me/code", Some("/")), "/home/me/code");
+    }
 
     fn pane_json(id: u32, cwd: &str, status: &str, text: &str) -> Value {
         json!({

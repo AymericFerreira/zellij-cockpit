@@ -1833,7 +1833,7 @@ fn draw_past(frame: &mut Frame, area: Rect, resume: &mut Resume, now: u64) {
                 Style::new().add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
-            Span::styled(preview::printable(&repo.path), dim),
+            Span::styled(preview::printable(&tree::shown_path(&repo.path)), dim),
         ])),
         head,
     );
