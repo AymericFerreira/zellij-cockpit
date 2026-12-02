@@ -23,6 +23,10 @@ The tag updates as CI and reviews move, and goes away once the PR is merged or c
 
 See [PR tags on pane names](#what-it-shows) for the details.
 
+To see every agent session at once, run `cockpit-tree`.
+It shows all coding-agent panes of all zellij sessions as a tree, grouped by repo, and Enter jumps to one.
+See [Session tree](#session-tree).
+
 ## What it shows
 
 - **Tabs** with the active tab highlighted, plus a per-tab **attention icon**.
@@ -76,11 +80,68 @@ A provider is shown only when it's enabled *and* has data, so you get Claude-onl
 or both. When the terminal is narrow, the right-hand segments drop one at a time so the tabs
 always stay visible.
 
+## Session tree
+
+`cockpit-tree` shows every coding-agent pane in every zellij session, grouped by repo:
+
+```
+work  7 agents · 1 needs you
+├─ untitled-idle-sprint-game  /home/me/Work/untitled-idle-sprint-game
+│  └─ ● UISG  Animated coder room mock-up
+│        needs you: permission prompt · 13m  claude
+│        ↳ Run full npm run check  16m
+├─ Zenith  /home/me/Work/Zenith
+│  ├─ ✓ new config  New design waiting for feedback from team
+│  │     done, not seen yet · 11m  claude
+│  └─ · API  API future-proofing and cleanup
+│        idle · 10m  claude
+└─ probe-core  /home/me/Work/probe-core
+   └─ ◐ #195  PR #195 implementation status
+         working: Running scenario S1 in the arm64 container · 4s  claude
+         PR #453 CI✓ 💬1  https://github.com/you/Zenith/pull/453
+```
+
+- **Repos** come from each pane's folder. A worktree groups with its main checkout.
+  Repos and panes that need you come first.
+- **Each pane** shows its tab, its title, and what zellij knows about it: its state, why, and since when.
+  The tab gets its session name in front when more than one session runs.
+- **↳ lines** are the agent's subagents and background tasks.
+  A task not updated for an hour is left out: its "working" state outlived the work.
+- **PR lines** come from the [PR tags](#what-it-shows), with the pane's own title instead of the tag.
+
+It refreshes every 2 seconds. Keys:
+
+| Key | Does |
+|-----|------|
+| `↑` `↓` or `k` `j` | move between panes and PRs |
+| `Enter` | jump to the pane: zellij switches to its tab, and to its session if needed |
+| `o` | open the selected PR in the browser |
+| `r` | refresh now |
+| `q` or `Esc` | quit |
+
+`cockpit-tree --once` prints the tree once and exits. It does the same when its output is not a terminal, for example `cockpit-tree | less`.
+
+To open it in a floating pane with a key, add a binding to your zellij config, for example in `shared_except "locked"`:
+
+```kdl
+bind "Alt t" {
+    Run "sh" "-c" "exec \"$HOME/.config/zellij/plugins/cockpit-tree\"" {
+        name "cockpit-tree"
+        floating true
+        close_on_exit true
+        x "5%"
+        y "5%"
+        width "90%"
+        height "90%"
+    }
+}
+```
+
 ## How it works
 
 No always-on daemon.
 The only long-running process is the PR watcher, and it stops once no pane is tagged.
-Three pieces:
+Four pieces:
 
 ```
  ┌─ zellij top bar (default_tab_template, 1 row) ─┐
@@ -122,6 +183,10 @@ Three pieces:
   - If you rename a tagged pane by hand, it drops the tag and leaves your name alone.
   - It only sees PRs opened by a Bash call in the Claude session itself.
     A PR opened by another tool, for example inside a Codex run, is not tagged.
+- **`cockpit-tree`** (native binary) draws the [session tree](#session-tree).
+  It runs only while you look at it.
+  Every 2 seconds it reads `zellij list-sessions`, then `zellij action list-panes --json` for each session, and the PR tag files.
+  A thread does the reading, so a slow `zellij` or `git` call never freezes the keys.
 
 ### Running-command marker
 

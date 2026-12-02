@@ -22,11 +22,12 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use zellij_cockpit::pr::{self, PaneTag};
+use zellij_cockpit::process;
 
 /// Ask `gh` about a pane's PRs at most this often, so a busy session does not spam GitHub.
 const CHECK_EVERY_SECS: u64 = 60;
@@ -411,69 +412,9 @@ fn zellij(session: &str, args: &[&str]) -> Option<String> {
 
 /// Run a command with a deadline. Stdout on success; every failure is logged.
 fn run(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    let what = format!("{program} {}", args.join(" "));
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // Its own process group, so a timeout also kills what it started.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            log(&format!("{what}: cannot start: {e}"));
-            return None;
-        }
-    };
-    // Read both pipes on threads, so a chatty command cannot fill a pipe and block.
-    let mut stdout = child.stdout.take()?;
-    let mut stderr = child.stderr.take()?;
-    let out = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
-    let err = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
-                #[cfg(unix)]
-                // SAFETY: plain syscall. The child leads its own group, so -pid is that group.
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                log(&format!(
-                    "{what}: no answer after {}s, killed",
-                    timeout.as_secs()
-                ));
-                return None;
-            }
-            Err(e) => {
-                log(&format!("{what}: {e}"));
-                return None;
-            }
-        }
-    };
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
-    if !status.success() {
-        log(&format!("{what}: {}", stderr.trim()));
-        return None;
-    }
-    Some(stdout)
+    process::run(program, args, timeout)
+        .map_err(|e| log(&e))
+        .ok()
 }
 
 fn now() -> u64 {

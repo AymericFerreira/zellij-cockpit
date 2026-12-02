@@ -1,0 +1,465 @@
+//! cockpit-tree: every coding-agent pane in every zellij session, as a tree
+//! grouped by repo.
+//!
+//! In a terminal it runs as a TUI that refreshes on its own: move with the
+//! arrows or j/k, Enter jumps to the pane, o opens a PR, q quits. With
+//! `--once`, or when its output is not a terminal, it prints the tree once.
+
+use std::collections::HashMap;
+use std::io::{IsTerminal, Write};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use colored::Colorize;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::{DefaultTerminal, Frame};
+use serde_json::Value;
+
+use zellij_cockpit::pr::{self, PaneTag};
+use zellij_cockpit::process;
+use zellij_cockpit::tree::{self, Pane, Repo, Row, Target, Tone};
+
+const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
+const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the TUI reads the sessions again.
+const REFRESH_EVERY: Duration = Duration::from_secs(2);
+
+fn main() {
+    let once = std::env::args().skip(1).any(|a| a == "--once");
+    if once || !std::io::stdout().is_terminal() {
+        match Reader::default().read() {
+            Ok(snapshot) => {
+                for e in &snapshot.errors {
+                    eprintln!("cockpit-tree: {e}");
+                }
+                print(&snapshot.rows());
+            }
+            Err(e) => {
+                eprintln!("cockpit-tree: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    let terminal = ratatui::init();
+    let result = App::default().run(terminal);
+    ratatui::restore();
+    if let Err(e) = result {
+        eprintln!("cockpit-tree: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// Everything read in one refresh.
+struct Snapshot {
+    repos: Vec<Repo>,
+    many_sessions: bool,
+    now: u64,
+    /// Sessions that could not be read this time. Their last panes are kept.
+    errors: Vec<String>,
+}
+
+impl Snapshot {
+    fn rows(&self) -> Vec<Row> {
+        tree::rows(&self.repos, self.many_sessions, self.now)
+    }
+}
+
+/// Reads the sessions, and keeps what helps the next read.
+#[derive(Default)]
+struct Reader {
+    /// The repo root of each folder. Only found roots are kept, so a failed
+    /// lookup is tried again next time.
+    roots: HashMap<String, String>,
+    /// The last panes read from each session, shown again when a read fails:
+    /// one slow `zellij` call must not empty the tree.
+    last: HashMap<String, Vec<Pane>>,
+}
+
+impl Reader {
+    /// Fails only when the sessions cannot be listed at all.
+    fn read(&mut self) -> Result<Snapshot, String> {
+        let now = now_ms();
+        let tags = tags();
+        let sessions = sessions()?;
+        let mut panes = Vec::new();
+        let mut errors = Vec::new();
+        for session in &sessions {
+            match session_panes(session, &tags, now) {
+                Ok(read) => {
+                    self.last.insert(session.clone(), read.clone());
+                    panes.extend(read);
+                }
+                Err(e) => {
+                    errors.push(e);
+                    panes.extend(self.last.get(session).cloned().unwrap_or_default());
+                }
+            }
+        }
+        self.last.retain(|s, _| sessions.contains(s));
+        let roots = &mut self.roots;
+        let repos = tree::group(panes, |cwd| {
+            if let Some(root) = roots.get(cwd) {
+                return Some(root.clone());
+            }
+            let root = repo_root(cwd)?;
+            roots.insert(cwd.to_owned(), root.clone());
+            Some(root)
+        });
+        Ok(Snapshot {
+            repos,
+            many_sessions: sessions.len() > 1,
+            now,
+            errors,
+        })
+    }
+}
+
+fn sessions() -> Result<Vec<String>, String> {
+    let out = process::run(
+        "zellij",
+        &["list-sessions", "--short", "--no-formatting"],
+        ZELLIJ_TIMEOUT,
+    )
+    .map_err(|e| format!("cannot list the zellij sessions: {e}"))?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn session_panes(session: &str, tags: &[PaneTag], now: u64) -> Result<Vec<Pane>, String> {
+    let out = process::run(
+        "zellij",
+        &[
+            "--session",
+            session,
+            "action",
+            "list-panes",
+            "--json",
+            "--all",
+        ],
+        ZELLIJ_TIMEOUT,
+    )
+    .map_err(|e| format!("cannot read session {session}: {e}"))?;
+    let json: Value =
+        serde_json::from_str(&out).map_err(|e| format!("cannot read session {session}: {e}"))?;
+    Ok(tree::panes(session, &json, tags, now))
+}
+
+fn tags() -> Vec<PaneTag> {
+    let Some(dir) = pr::cache_dir().map(|d| d.join("prs")) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .filter_map(|p| pr::load(&p))
+        .collect()
+}
+
+/// The root the folder `cwd` groups under. See `tree::repo_root`.
+fn repo_root(cwd: &str) -> Option<String> {
+    if cwd.is_empty() {
+        return None;
+    }
+    let git = |args: &[&str]| {
+        let mut all = vec!["-C", cwd, "rev-parse"];
+        all.extend_from_slice(args);
+        process::run("git", &all, GIT_TIMEOUT).ok()
+    };
+    let out = git(&[
+        "--path-format=absolute",
+        "--git-common-dir",
+        "--is-bare-repository",
+    ])?;
+    let mut lines = out.lines();
+    let common = lines.next()?;
+    let bare = lines.next() == Some("true");
+    tree::repo_root(common, bare, || git(&["--show-toplevel"]))
+}
+
+/// Print the whole tree in one write. A closed pipe, as with `| head`, is fine.
+fn print(rows: &[Row]) {
+    let mut out = String::new();
+    for row in rows {
+        for s in &row.spans {
+            let text = s.text.as_str();
+            let colored = match s.tone {
+                Tone::Plain => text.normal(),
+                Tone::Bold => text.bold(),
+                Tone::Dim => text.dimmed(),
+                Tone::Red => text.red(),
+                Tone::RedBold => text.red().bold(),
+                Tone::Green => text.green(),
+                Tone::Yellow => text.yellow(),
+                Tone::Cyan => text.cyan(),
+                Tone::Magenta => text.magenta(),
+                Tone::MagentaBold => text.magenta().bold(),
+            };
+            out.push_str(&colored.to_string());
+        }
+        out.push('\n');
+    }
+    let _ = std::io::stdout().write_all(out.as_bytes());
+}
+
+#[derive(Default)]
+struct App {
+    rows: Vec<Row>,
+    list: ListState,
+    /// Shown in the footer until the next key: what a jump did, or why not.
+    message: Option<String>,
+    /// Shown in the footer until a read works again: why it failed.
+    trouble: Option<String>,
+    loaded: bool,
+}
+
+impl App {
+    fn run(mut self, mut terminal: DefaultTerminal) -> std::io::Result<()> {
+        // Read the sessions on a thread: a slow `zellij` or `git` call must
+        // never freeze the keys.
+        let (tx, rx) = mpsc::channel::<Result<Snapshot, String>>();
+        let (wake, woken) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut reader = Reader::default();
+            loop {
+                if tx.send(reader.read()).is_err() {
+                    return;
+                }
+                // Refresh on time, or right away when asked.
+                match woken.recv_timeout(REFRESH_EVERY) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+
+        // Jumping and opening a PR run on threads too, and report back here.
+        let (done, results) = mpsc::channel::<String>();
+
+        loop {
+            while let Ok(read) = rx.try_recv() {
+                match read {
+                    Ok(snapshot) => {
+                        self.trouble = snapshot.errors.first().cloned();
+                        self.show(snapshot.rows());
+                    }
+                    // Keep the last rows: they are better than nothing.
+                    Err(e) => self.trouble = Some(e),
+                }
+            }
+            while let Ok(result) = results.try_recv() {
+                self.message = Some(result);
+            }
+            terminal.draw(|frame| self.draw(frame))?;
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < deadline {
+                if !event::poll(deadline - Instant::now())? {
+                    break;
+                }
+                let Event::Key(key) = event::read()? else {
+                    continue;
+                };
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                self.message = None;
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Ok(());
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => self.step(true),
+                    KeyCode::Up | KeyCode::Char('k') => self.step(false),
+                    KeyCode::Home | KeyCode::Char('g') => {
+                        self.select(tree::step(&self.rows, None, true));
+                    }
+                    KeyCode::End | KeyCode::Char('G') => {
+                        self.select(tree::step(&self.rows, None, false));
+                    }
+                    KeyCode::Enter => self.jump(&done),
+                    KeyCode::Char('o') => self.open_pr(&done),
+                    KeyCode::Char('r') => {
+                        let _ = wake.send(());
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+    }
+
+    /// Take new rows, and keep the selection on the same pane or PR.
+    fn show(&mut self, rows: Vec<Row>) {
+        let previous = self.target().cloned();
+        let at = tree::reselect(&rows, previous.as_ref());
+        self.rows = rows;
+        self.loaded = true;
+        self.list.select(at);
+    }
+
+    fn target(&self) -> Option<&Target> {
+        self.list
+            .selected()
+            .and_then(|i| self.rows.get(i))
+            .and_then(|r| r.target.as_ref())
+    }
+
+    fn step(&mut self, forward: bool) {
+        self.select(tree::step(&self.rows, self.list.selected(), forward));
+    }
+
+    fn select(&mut self, at: Option<usize>) {
+        if at.is_some() {
+            self.list.select(at);
+        }
+    }
+
+    fn jump(&mut self, done: &mpsc::Sender<String>) {
+        let Some(target) = self.target().cloned() else {
+            return;
+        };
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(match jump(&target) {
+                Ok(()) => format!("jumped to {} pane {}", target.session, target.pane),
+                Err(e) => format!("cannot jump: {e}"),
+            });
+        });
+    }
+
+    fn open_pr(&mut self, done: &mpsc::Sender<String>) {
+        let Some(url) = self.target().and_then(|t| t.url.clone()) else {
+            self.message = Some("select a PR row to open it".to_owned());
+            return;
+        };
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(match open(&url) {
+                Ok(()) => format!("opened {url}"),
+                Err(e) => format!("cannot open the PR: {e}"),
+            });
+        });
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        let [body, footer] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+        if !self.loaded {
+            frame.render_widget(Paragraph::new("reading the zellij sessions…"), body);
+        } else {
+            let items: Vec<ListItem> = self
+                .rows
+                .iter()
+                .map(|row| {
+                    ListItem::new(Line::from(
+                        row.spans
+                            .iter()
+                            .map(|s| Span::styled(s.text.clone(), style(s.tone)))
+                            .collect::<Vec<_>>(),
+                    ))
+                })
+                .collect();
+            let list = List::new(items).highlight_style(Style::new().bg(Color::DarkGray));
+            frame.render_stateful_widget(list, body, &mut self.list);
+        }
+        let help = "↑↓ move · enter jump · o open PR · r refresh · q quit";
+        let mut spans = Vec::new();
+        if let Some(m) = &self.message {
+            spans.push(Span::styled(
+                format!("{m}   "),
+                Style::new().fg(Color::Yellow),
+            ));
+        }
+        if let Some(t) = &self.trouble {
+            spans.push(Span::styled(format!("{t}   "), Style::new().fg(Color::Red)));
+        }
+        spans.push(Span::styled(help, Style::new().add_modifier(Modifier::DIM)));
+        let text = Line::from(spans);
+        frame.render_widget(Paragraph::new(text), footer);
+    }
+}
+
+fn style(tone: Tone) -> Style {
+    let s = Style::new();
+    match tone {
+        Tone::Plain => s,
+        Tone::Bold => s.add_modifier(Modifier::BOLD),
+        Tone::Dim => s.add_modifier(Modifier::DIM),
+        Tone::Red => s.fg(Color::Red),
+        Tone::RedBold => s.fg(Color::Red).add_modifier(Modifier::BOLD),
+        Tone::Green => s.fg(Color::Green),
+        Tone::Yellow => s.fg(Color::Yellow),
+        Tone::Cyan => s.fg(Color::Cyan),
+        Tone::Magenta => s.fg(Color::Magenta),
+        Tone::MagentaBold => s.fg(Color::Magenta).add_modifier(Modifier::BOLD),
+    }
+}
+
+/// Focus the target's pane. zellij switches to its tab, and to its session
+/// when the tree runs in another one.
+fn jump(target: &Target) -> Result<(), String> {
+    let pane = format!("terminal_{}", target.pane);
+    let here = std::env::var("ZELLIJ_SESSION_NAME").ok();
+    let args: Vec<&str> = match here.as_deref() {
+        Some(here) if here == target.session => vec!["action", "focus-pane-id", &pane],
+        Some(_) => vec![
+            "action",
+            "switch-session",
+            &target.session,
+            "--pane-id",
+            &pane,
+        ],
+        // Outside zellij: focus it for whoever is attached to that session.
+        None => vec![
+            "--session",
+            &target.session,
+            "action",
+            "focus-pane-id",
+            &pane,
+        ],
+    };
+    process::run("zellij", &args, ZELLIJ_TIMEOUT).map(|_| ())
+}
+
+/// Open `url` in the browser. Not through `process::run`: the opener can
+/// leave the browser running with its output, and `run` would wait for it,
+/// then kill it. Its own process group keeps the browser alive after we quit.
+fn open(url: &str) -> Result<(), String> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut command = std::process::Command::new(opener);
+    command
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    match command.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{opener} {status}")),
+        Err(e) => Err(format!("{opener}: {e}")),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
