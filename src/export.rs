@@ -412,7 +412,7 @@ fn question(dialog: &Dialog) -> Question {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pr::{PaneTag, summarize};
+    use crate::pr::{Known, PaneTag, summarize};
     use serde_json::json;
 
     /// 2026-12-02 10:00:00 in Montreal (UTC-5).
@@ -650,7 +650,7 @@ mod tests {
         });
         let read = |pr: serde_json::Value| {
             let mut p = crate::pr::Pr::new("https://github.com/o/r/pull/1".into(), 1);
-            p.badges = summarize(&pr).unwrap().badges;
+            p.badges = summarize(&pr, &Known::default()).unwrap().badges;
             p.checked = true;
             let got = super::pr(&p);
             (
