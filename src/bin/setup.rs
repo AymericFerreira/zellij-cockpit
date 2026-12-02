@@ -115,8 +115,11 @@ fn run() -> i32 {
             println!("Nothing was written. Run cockpit-setup --yes to apply without a question.");
             return 1;
         }
-        let count = plan.files.len() + plan.links.len();
-        print!("Apply these {count} changes? Each changed file is backed up first. [y/N] ");
+        let question = match plan.files.len() + plan.links.len() {
+            1 => "Apply this change?".to_string(),
+            count => format!("Apply these {count} changes?"),
+        };
+        print!("{question} Each changed file is backed up first. [y/N] ");
         let _ = std::io::stdout().flush();
         let mut answer = String::new();
         let _ = std::io::stdin().lock().read_line(&mut answer);

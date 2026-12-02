@@ -140,10 +140,15 @@ pub fn plan_hooks(text: &str, wanted: &Value) -> Result<HooksPlan, String> {
         })
         .unwrap_or(0);
     if old_hooks > 0 {
+        let (count, them) = if old_hooks == 1 {
+            ("1 old attention hook".to_string(), "it")
+        } else {
+            (format!("{old_hooks} old attention hooks"), "them")
+        };
         plan.notes.push(format!(
-            "settings.json has {old_hooks} old attention hooks (zellij pipe \"cockpit::attention::...\"). \
-             zellij 0.46 does their job now. Kept them: they do no harm, \
-             but each one starts a zellij process for nothing. Remove them by hand."
+            "settings.json has {count} (zellij pipe \"cockpit::attention::...\"). \
+             zellij 0.46 does that job now. Kept {them}: no harm done, \
+             but each one starts a zellij process for nothing. Remove {them} by hand."
         ));
     }
 
@@ -308,7 +313,11 @@ mod tests {
     fn old_attention_hooks_get_a_note() {
         let text = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"zellij pipe --name \"cockpit::attention::done\""}]}]}}"#;
         let p = plan(text);
-        assert!(p.notes[0].contains("1 old attention hooks"));
+        assert!(
+            p.notes[0].contains("has 1 old attention hook ("),
+            "{}",
+            p.notes[0]
+        );
         // They are kept.
         assert!(p.text.contains("cockpit::attention::done"));
     }

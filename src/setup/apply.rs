@@ -109,12 +109,8 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn dir(name: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("cockpit-setup-apply-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    fn dir(name: &str) -> crate::setup::TempDir {
+        crate::setup::TempDir::new(&format!("apply-{name}"))
     }
 
     #[test]
@@ -146,7 +142,7 @@ mod tests {
             d.join("settings.json.cockpit-backup-20261202-120000-2")
         );
         // No temporary file is left.
-        let names: Vec<_> = fs::read_dir(&d)
+        let names: Vec<_> = fs::read_dir(&*d)
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();

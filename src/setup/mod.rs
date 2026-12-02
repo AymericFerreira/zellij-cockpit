@@ -214,7 +214,8 @@ fn plan_zellij(env: &Env, plan: &mut Plan) {
                     Ok(false) => {
                         plan.notes.push(format!(
                             "{} exists, without the cockpit bar. Kept it, and did not set \
-                             default_layout. Add the default_tab_template block of the README to it.",
+                             default_layout. Copy into it the default_tab_template block of \
+                             assets/layout.kdl, in the zellij-cockpit repo.",
                             env.show(&path)
                         ));
                         false
@@ -371,16 +372,42 @@ pub fn diff(env: &Env, change: &FileChange) -> String {
         .to_string()
 }
 
+/// A fresh, empty folder under the temp folder, removed when the test ends.
+#[cfg(test)]
+pub(crate) struct TempDir(PathBuf);
+
+#[cfg(test)]
+impl TempDir {
+    pub(crate) fn new(name: &str) -> TempDir {
+        let dir = std::env::temp_dir().join(format!("cockpit-setup-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A fresh HOME under the temp folder, with nothing in it.
-    fn home(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cockpit-setup-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A fresh HOME, with nothing in it.
+    fn home(name: &str) -> TempDir {
+        TempDir::new(&format!("plan-{name}"))
     }
 
     fn env(home: &Path) -> Env {
