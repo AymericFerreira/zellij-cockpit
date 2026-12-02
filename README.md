@@ -39,6 +39,9 @@ See [Session tree](#session-tree).
   - `◐` working: an agent is working
   - `▶` a shell command is running in a pane on that tab.
     This one stays on the tab you are looking at: it tells you the command has not finished yet.
+- **The focused pane's title**, after the tabs, with its PR tag when it has one.
+  zellij 0.46 draws no title row above a tab's only pane, so the bar shows it.
+  It is cut to fit the free space, and left out when the metrics need the room.
 
   The active tab never shows an attention icon.
   `✓`, `✗` and a bell clear once you have looked at the pane.
@@ -454,6 +457,7 @@ Any explicit toggle overrides the preset:
 | `pressure` | show the memory-pressure bar and percentage next to MEM (macOS). Pressure colors the MEM number either way; this only controls whether the number itself is drawn |
 | `cost`, `tokens`, `window`, `percent`, `provider_labels` | show or hide provider segment details |
 | `activity` | show the running-command marker on tabs (default `true`) |
+| `pane_title` | show the focused pane's title between the tabs and the metrics (default `true`). zellij 0.46 draws no title row above a tab's only pane, so this keeps its name and PR tag in view. It is cut to fit, and left out when the metrics need the room |
 | `live` | fetch the real rate-limit quota (default `true`). `false` keeps the helper offline: no credentials read, no network, window falls back to an estimate. See [Rate-limit window](#rate-limit-window) |
 
 The SWAP segment is hidden on systems with no swap configured.
