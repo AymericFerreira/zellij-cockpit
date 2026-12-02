@@ -40,3 +40,7 @@ pub mod tree;
 /// The pane preview of `cockpit-tree`.
 #[cfg(feature = "native")]
 pub mod preview;
+
+/// Clickable links (OSC 8) and the clipboard (OSC 52) of `cockpit-tree`.
+#[cfg(feature = "native")]
+pub mod link;

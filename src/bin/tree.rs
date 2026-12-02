@@ -2,7 +2,8 @@
 //! grouped by repo.
 //!
 //! In a terminal it runs as a TUI that refreshes on its own: move with the
-//! arrows or j/k, Enter jumps to the pane, o opens a PR, q quits. With
+//! arrows or j/k, Enter jumps to the pane, o opens a PR, y copies its link,
+//! q quits. PR links and the URLs in the preview are clickable. With
 //! `--once`, or when its output is not a terminal, it prints the tree once.
 //! With `--popup`, a jump also quits, so a floating pane opened by a
 //! shortcut closes once it has done its job.
@@ -16,14 +17,16 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use colored::Colorize;
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use serde_json::Value;
 
+use zellij_cockpit::link;
 use zellij_cockpit::pr::{self, PaneTag};
 use zellij_cockpit::preview;
 use zellij_cockpit::process;
@@ -385,6 +388,7 @@ impl App {
                     }
                     KeyCode::Enter => self.jump(&done),
                     KeyCode::Char('o') => self.open_pr(&done),
+                    KeyCode::Char('y') => self.copy_link(),
                     KeyCode::Char('p') => self.preview_on = !self.preview_on,
                     KeyCode::Char('r') => {
                         let _ = wake.send(());
@@ -446,19 +450,58 @@ impl App {
         });
     }
 
+    /// The selected PR's URL, or why there is none.
+    fn pr_url(&self) -> Result<String, String> {
+        let url = self
+            .target()
+            .and_then(|t| t.url.clone())
+            .ok_or("select a PR row first")?;
+        link::safe_url(&url)
+            .map(str::to_owned)
+            .ok_or_else(|| "this PR link is not a plain https link".to_owned())
+    }
+
+    /// Open the selected PR in a browser on this computer, and copy its link.
+    ///
+    /// The copy reaches the clipboard of the computer you type on, also over
+    /// SSH. The browser opens where cockpit-tree runs: nothing tells which
+    /// attached terminal pressed the key. Over SSH, click the link instead.
     fn open_pr(&mut self, done: &mpsc::Sender<Done>) {
-        let Some(url) = self.target().and_then(|t| t.url.clone()) else {
-            self.message = Some("select a PR row to open it".to_owned());
-            return;
+        let url = match self.pr_url() {
+            Ok(url) => url,
+            Err(e) => {
+                self.message = Some(e);
+                return;
+            }
         };
+        let copied = match copy(&url) {
+            Ok(()) => "copied the link",
+            Err(_) => "cannot copy the link",
+        };
+        if !can_open() {
+            self.message = Some(format!("{copied}, no screen here to open it on"));
+            return;
+        }
         let done = done.clone();
         std::thread::spawn(move || {
             let message = match open(&url) {
-                Ok(()) => format!("opened {url}"),
-                Err(e) => format!("cannot open the PR: {e}"),
+                Ok(()) => format!("opened {url} and {copied}"),
+                Err(e) => format!("{copied}, cannot open it: {e}"),
             };
             let _ = done.send(Done::Open(message));
         });
+    }
+
+    /// Copy the selected PR's link to the clipboard of the terminal.
+    fn copy_link(&mut self) {
+        let message = match self.pr_url() {
+            Ok(url) => match copy(&url) {
+                Ok(()) => format!("copied {url}"),
+                Err(e) => format!("cannot copy the link: {e}"),
+            },
+            Err(e) => e,
+        };
+        self.message = Some(message);
     }
 
     fn draw(&mut self, frame: &mut Frame) {
@@ -475,6 +518,13 @@ impl App {
                         Constraint::Percentage(45),
                     ])
                     .areas(body);
+                    // Leave a blank column before the border. Text that runs
+                    // into the border looks cramped, and zellij would take
+                    // the `│` for the end of a cut URL and link it wrongly.
+                    let tree = Rect {
+                        width: tree.width.saturating_sub(1),
+                        ..tree
+                    };
                     (tree, side, Borders::LEFT)
                 } else {
                     let [tree, side] =
@@ -501,8 +551,8 @@ impl App {
                 .collect();
             let list = List::new(items).highlight_style(Style::new().bg(Color::DarkGray));
             frame.render_stateful_widget(list, body, &mut self.list);
+            self.link_rows(frame.buffer_mut(), body);
         }
-        let help = "↑↓ move · enter jump · o open PR · p preview · r refresh · q quit";
         let mut spans = Vec::new();
         if let Some(m) = &self.message {
             spans.push(Span::styled(
@@ -513,6 +563,15 @@ impl App {
         if let Some(t) = &self.trouble {
             spans.push(Span::styled(format!("{t}   "), Style::new().fg(Color::Red)));
         }
+        // The short help still fits a floating pane in an 80-column terminal.
+        let room = (footer.width as usize).saturating_sub(Line::from(spans.clone()).width());
+        let full =
+            "↑↓ move · enter jump · o open PR · y copy link · p preview · r refresh · q quit";
+        let help = if Line::from(full).width() <= room {
+            full
+        } else {
+            "↑↓ move · enter jump · o open · y copy · p preview · r refresh · q quit"
+        };
         spans.push(Span::styled(help, Style::new().add_modifier(Modifier::DIM)));
         let text = Line::from(spans);
         frame.render_widget(Paragraph::new(text), footer);
@@ -547,13 +606,7 @@ impl App {
         let text = match (&self.previewing, &self.preview) {
             (None, _) => Paragraph::new("select a pane to see its last lines").style(dim),
             (Some(want), Some((pane, read))) if pane == want => match read {
-                Ok(lines) => {
-                    let rows = preview::bottom(
-                        preview::wrap(lines, inner.width as usize),
-                        inner.height as usize,
-                    );
-                    Paragraph::new(rows.into_iter().map(Line::from).collect::<Vec<_>>())
-                }
+                Ok(lines) => return draw_lines(frame.buffer_mut(), inner, lines),
                 Err(e) => Paragraph::new(preview::printable(&format!("cannot read the pane: {e}")))
                     .style(Style::new().fg(Color::Red)),
             },
@@ -561,6 +614,55 @@ impl App {
         };
         frame.render_widget(text, inner);
     }
+
+    /// Make the PR URLs of the tree's visible rows clickable. `area` is where
+    /// the list was just drawn.
+    fn link_rows(&self, buf: &mut Buffer, area: Rect) {
+        let offset = self.list.offset();
+        let visible = self.rows.iter().skip(offset).zip(area.y..area.bottom());
+        for (row, y) in visible {
+            if row.spans.iter().all(|s| s.link.is_none()) {
+                continue;
+            }
+            // The list moves on to each span by the span's width.
+            let mut x = area.x;
+            for span in &row.spans {
+                let width = Span::raw(span.text.as_str()).width();
+                let end = x.saturating_add(u16::try_from(width).unwrap_or(u16::MAX));
+                if let Some(url) = &span.link {
+                    link::link_cells(buf, area, y, x, end, url);
+                }
+                x = end;
+            }
+        }
+    }
+}
+
+/// The pane's lines at the bottom of `area`, wrapped to its width, with
+/// their URLs clickable.
+fn draw_lines(buf: &mut Buffer, area: Rect, lines: &[String]) {
+    let rows = preview::bottom(
+        preview::wrap(lines, area.width as usize),
+        area.height as usize,
+    );
+    for (row, y) in rows.iter().zip(area.y..area.bottom()) {
+        buf.set_line(area.x, y, &Line::from(row.text.as_str()), area.width);
+        for (range, url) in &row.links {
+            let x = area.x.saturating_add(drawn_width(&row.text[..range.start]));
+            let end = x.saturating_add(drawn_width(&row.text[range.clone()]));
+            link::link_cells(buf, area, y, x, end, url);
+        }
+    }
+}
+
+/// How many columns `set_line` takes to draw `text`, counted by drawing it,
+/// so wide characters count the same as in the preview.
+fn drawn_width(text: &str) -> u16 {
+    let width = u16::try_from(text.len()).unwrap_or(u16::MAX).max(1);
+    let mut scratch = Buffer::empty(Rect::new(0, 0, width, 1));
+    scratch
+        .set_stringn(0, 0, text, width as usize, Style::new())
+        .0
 }
 
 /// "tab · repo" for each pane. Tab names can come from the programs in the
@@ -633,6 +735,23 @@ fn jump(target: &Target) -> Result<(), String> {
         ],
     };
     process::run("zellij", &args, ZELLIJ_TIMEOUT).map(|_| ())
+}
+
+/// Put `url` on the clipboard of the terminal with OSC 52. zellij sends it on
+/// to the terminal of each attached client, unless its `copy_command` option
+/// is set: then zellij runs that command here instead. Written between two
+/// draws, so it never lands inside ratatui's output.
+fn copy(url: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(link::osc52(url).as_bytes())?;
+    out.flush()
+}
+
+/// A browser can open here: on a Mac, or with a graphical session to show
+/// it in. Without one, `xdg-open` would fail or start a text browser.
+fn can_open() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    cfg!(target_os = "macos") || set("WAYLAND_DISPLAY") || set("DISPLAY")
 }
 
 /// Open `url` in the browser. Not through `process::run`: the opener can

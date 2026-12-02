@@ -3,7 +3,11 @@
 //! The text comes from `zellij action dump-screen`. Pure functions, so the
 //! cutting and wrapping are tested without zellij.
 
+use std::ops::Range;
+
 use unicode_width::UnicodeWidthChar;
+
+use crate::link;
 
 /// `text` without the characters that change how a terminal shows text:
 /// - control characters, so an escape sequence cannot redraw or reconfigure
@@ -76,16 +80,56 @@ fn is_rule(line: &str) -> bool {
     line.chars().count() >= 10 && line.chars().all(|c| c == '─')
 }
 
+/// One row of the preview, and the links on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Row {
+    pub text: String,
+    /// Parts of `text`, as byte ranges, and the URL each one opens. A URL
+    /// wrapped over two rows has a part on each, and both open the whole URL.
+    pub links: Vec<(Range<usize>, String)>,
+}
+
+impl Row {
+    fn new(text: String) -> Row {
+        Row {
+            text,
+            links: Vec::new(),
+        }
+    }
+
+    /// Add `piece`, which starts at byte `from` of a line with `urls` in it.
+    fn push(&mut self, piece: &str, from: usize, urls: &[(Range<usize>, &str)]) {
+        let at = self.text.len();
+        self.text.push_str(piece);
+        let to = from + piece.len();
+        for (url, target) in urls {
+            let (start, end) = (url.start.max(from), url.end.min(to));
+            if start >= end {
+                continue;
+            }
+            let range = at + start - from..at + end - from;
+            match self.links.last_mut() {
+                Some((last, t)) if last.end == range.start && t == target => last.end = range.end,
+                _ => self.links.push((range, (*target).to_owned())),
+            }
+        }
+    }
+}
+
 /// Cut `lines` to fit `width` columns. A long line goes on over several rows,
 /// broken at spaces, and its next rows line up under its text. A rule (a line
 /// of `─`) is cut to the width instead: wrapped, it would leave a stray piece
 /// of rule on the next row.
-pub fn wrap(lines: &[String], width: usize) -> Vec<String> {
+///
+/// The URLs of each line become links, found before the wrap, so a URL cut
+/// over two rows still opens the whole URL. A URL the program itself broke
+/// over two lines cannot be put back together, and links only its parts.
+pub fn wrap(lines: &[String], width: usize) -> Vec<Row> {
     let width = width.max(1);
     let mut out = Vec::new();
     for line in lines {
         if is_rule(line) {
-            out.push(line.chars().take(width).collect());
+            out.push(Row::new(line.chars().take(width).collect()));
         } else {
             wrap_line(line, width, &mut out);
         }
@@ -93,42 +137,48 @@ pub fn wrap(lines: &[String], width: usize) -> Vec<String> {
     out
 }
 
-fn wrap_line(line: &str, width: usize, out: &mut Vec<String>) {
+fn wrap_line(line: &str, width: usize, out: &mut Vec<Row>) {
+    let urls: Vec<(Range<usize>, &str)> = link::find_urls(line)
+        .into_iter()
+        .map(|r| (r.clone(), &line[r]))
+        .collect();
     let text = line.trim_start_matches(' ');
     let lead = line.len() - text.len();
     // Next rows start under the text, after a "● " or "- " marker, like
     // Claude Code wraps its own text. Never more than half the width.
     let marker = ["● ", "- ", "* "].iter().any(|m| text.starts_with(m));
-    let hang = " ".repeat((lead + if marker { 2 } else { 0 }).min(width / 2));
+    let hang = Row::new(" ".repeat((lead + if marker { 2 } else { 0 }).min(width / 2)));
 
-    let mut row = " ".repeat(lead.min(width / 2));
-    let mut used = row.len();
+    let mut row = Row::new(" ".repeat(lead.min(width / 2)));
+    let mut used = row.text.len();
     let mut empty = true; // no word on this row yet
+    let mut from = lead; // where `word` starts in `line`
     for word in text.split(' ') {
         let w = str_width(word);
         if !empty && used + 1 + w > width {
             out.push(std::mem::replace(&mut row, hang.clone()));
-            used = hang.len();
+            used = hang.text.len();
         } else if !empty {
-            row.push(' ');
+            row.text.push(' ');
             used += 1;
         }
         if used + w <= width {
-            row.push_str(word);
+            row.push(word, from, &urls);
             used += w;
         } else {
             // A word longer than a row: break it where it has to.
-            for c in word.chars() {
+            for (i, c) in word.char_indices() {
                 let cw = c.width().unwrap_or(0);
-                if used + cw > width && used > hang.len() {
+                if used + cw > width && used > hang.text.len() {
                     out.push(std::mem::replace(&mut row, hang.clone()));
-                    used = hang.len();
+                    used = hang.text.len();
                 }
-                row.push(c);
+                row.push(&word[i..i + c.len_utf8()], from + i, &urls);
                 used += cw;
             }
         }
         empty = false;
+        from += word.len() + 1;
     }
     out.push(row);
 }
@@ -139,11 +189,11 @@ fn str_width(s: &str) -> usize {
 
 /// The last `height` rows, at the bottom like in the pane itself: blank rows
 /// fill the top when there are fewer.
-pub fn bottom(rows: Vec<String>, height: usize) -> Vec<String> {
+pub fn bottom<T: Clone + Default>(rows: Vec<T>, height: usize) -> Vec<T> {
     if rows.len() >= height {
         return rows[rows.len() - height..].to_vec();
     }
-    let mut out = vec![String::new(); height - rows.len()];
+    let mut out = vec![T::default(); height - rows.len()];
     out.extend(rows);
     out
 }
@@ -154,6 +204,76 @@ mod tests {
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(str::to_owned).collect()
+    }
+
+    /// The text of the wrapped rows, without their links.
+    fn wrapped(lines: &[String], width: usize) -> Vec<String> {
+        wrap(lines, width).into_iter().map(|r| r.text).collect()
+    }
+
+    /// Each row's links, as (linked text, URL).
+    fn links(rows: &[Row]) -> Vec<Vec<(&str, &str)>> {
+        rows.iter()
+            .map(|r| {
+                r.links
+                    .iter()
+                    .map(|(range, url)| (&r.text[range.clone()], url.as_str()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn urls_become_links_and_the_text_stays_the_same() {
+        let line = lines("● See https://a.io/x. Or (https://b.io/y) now");
+        let rows = wrap(&line, 80);
+        assert_eq!(rows[0].text, line[0]);
+        assert_eq!(
+            links(&rows),
+            vec![vec![
+                ("https://a.io/x", "https://a.io/x"),
+                ("https://b.io/y", "https://b.io/y")
+            ]]
+        );
+        // No URL, no link.
+        assert!(
+            wrap(&lines("plain ftp://a.io text"), 80)[0]
+                .links
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_url_wrapped_over_rows_opens_the_whole_url_from_each_part() {
+        let url = "https://github.com/o/r/actions/runs/123/job/456?pr=7";
+        let rows = wrap(&[format!("  log is {url} ok")], 24);
+        assert_eq!(
+            rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            vec![
+                "  log is",
+                "  https://github.com/o/r",
+                "  /actions/runs/123/job/",
+                "  456?pr=7 ok"
+            ]
+        );
+        assert_eq!(
+            links(&rows),
+            vec![
+                vec![],
+                vec![("https://github.com/o/r", url)],
+                vec![("/actions/runs/123/job/", url)],
+                vec![("456?pr=7", url)],
+            ]
+        );
+    }
+
+    #[test]
+    fn links_survive_wide_characters_before_them() {
+        let rows = wrap(&lines("日本 💬 https://a.io/x"), 40);
+        assert_eq!(
+            links(&rows),
+            vec![vec![("https://a.io/x", "https://a.io/x")]]
+        );
     }
 
     const RULE: &str = "────────────────────────────────────────";
@@ -247,22 +367,22 @@ mod tests {
     #[test]
     fn wraps_at_spaces_and_lines_up_under_the_text() {
         assert_eq!(
-            wrap(&lines("● I merged the change and rebuilt it."), 16),
+            wrapped(&lines("● I merged the change and rebuilt it."), 16),
             lines("● I merged the\n  change and\n  rebuilt it.")
         );
         assert_eq!(
-            wrap(&lines("  - the four browser specs"), 14),
+            wrapped(&lines("  - the four browser specs"), 14),
             lines("  - the four\n    browser\n    specs")
         );
-        assert_eq!(wrap(&lines("short\n\nxy"), 10), lines("short\n\nxy"));
+        assert_eq!(wrapped(&lines("short\n\nxy"), 10), lines("short\n\nxy"));
     }
 
     #[test]
     fn breaks_a_word_longer_than_a_row_and_counts_wide_characters_as_two() {
-        assert_eq!(wrap(&lines("abcdefg"), 3), lines("abc\ndef\ng"));
-        assert_eq!(wrap(&lines("ok 💬💬💬"), 4), lines("ok\n💬💬\n💬"));
+        assert_eq!(wrapped(&lines("abcdefg"), 3), lines("abc\ndef\ng"));
+        assert_eq!(wrapped(&lines("ok 💬💬💬"), 4), lines("ok\n💬💬\n💬"));
         // A character wider than the panel still shows, alone on its row.
-        assert_eq!(wrap(&lines("💬"), 1), lines("💬"));
+        assert_eq!(wrapped(&lines("💬"), 1), lines("💬"));
     }
 
     #[test]
@@ -273,7 +393,7 @@ mod tests {
              a/very/long/path/without/any/space/in/it/at/all/that/goes/on",
         );
         for width in 1..40 {
-            for row in wrap(&text, width) {
+            for row in wrapped(&text, width) {
                 // A row may only overflow when one character is wider than the panel.
                 assert!(str_width(&row) <= width.max(2), "{width}: {row:?}");
             }
@@ -284,11 +404,11 @@ mod tests {
     fn a_rule_is_cut_to_the_width_not_wrapped() {
         let rule = "─".repeat(12);
         assert_eq!(
-            wrap(&[rule.clone(), "x".into()], 5),
+            wrapped(&[rule.clone(), "x".into()], 5),
             vec!["─".repeat(5), "x".into()]
         );
         // Short lines of ─ in the text are not rules, and wrap as text.
-        assert_eq!(wrap(&lines("───"), 2), lines("──\n─"));
+        assert_eq!(wrapped(&lines("───"), 2), lines("──\n─"));
     }
 
     #[test]
