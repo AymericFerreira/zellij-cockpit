@@ -5,10 +5,24 @@
 
 use unicode_width::UnicodeWidthChar;
 
+/// `text` without the characters that change how a terminal shows text:
+/// - control characters, so an escape sequence cannot redraw or reconfigure
+///   our terminal;
+/// - bidirectional formatting characters, so text cannot be shown in another
+///   order than it is, for example to make a command look like another one.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}
+
 /// The useful part of a pane's screen, as lines.
 ///
-/// - Control characters are dropped: the text comes from the program in the
-///   pane, and an escape sequence in it must not reach our terminal.
+/// - Only `printable` text is kept: it comes from the program in the pane,
+///   and must not change our terminal or how it shows text.
 /// - Claude Code's input box and the status lines under it are cut. They look
 ///   the same in every pane and would push the useful text out of view.
 ///   A permission dialog has no input box, so it stays.
@@ -16,13 +30,7 @@ use unicode_width::UnicodeWidthChar;
 pub fn screen_lines(dump: &str) -> Vec<String> {
     let mut lines: Vec<String> = dump
         .lines()
-        .map(|line| {
-            line.chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>()
-                .trim_end()
-                .to_owned()
-        })
+        .map(|line| printable(line).trim_end().to_owned())
         .collect();
     if let Some(input_box) = input_box_start(&lines) {
         lines.truncate(input_box);
@@ -41,20 +49,24 @@ pub fn screen_lines(dump: &str) -> Vec<String> {
     out
 }
 
-/// Where Claude Code's input box starts: the rule right above the last line
-/// that starts with the `❯` prompt. A numbered choice in a dialog
-/// (`❯ 1. Yes`) is not the prompt.
+/// Where Claude Code's input box starts. The box is a rule, a line that
+/// starts with the `❯` prompt, maybe more lines of typed text, then another
+/// rule. Asking for both rules keeps other programs' output whole. A numbered
+/// choice in a dialog (`❯ 1. Yes`, `❯ 10. Yes`) is not the prompt.
 fn input_box_start(lines: &[String]) -> Option<usize> {
-    let rule = |l: &str| is_rule(l);
+    /// Lines of typed text a box can hold before its closing rule.
+    const TYPED_LINES: usize = 8;
     let prompt = |l: &str| {
         l.strip_prefix('❯').is_some_and(|rest| {
             let rest = rest.trim_start();
-            !(rest.starts_with(|c: char| c.is_ascii_digit()) && rest[1..].starts_with('.'))
+            let number = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            !(number.len() < rest.len() && number.starts_with('.'))
         })
     };
+    let closed = |i: usize| lines[i + 1..].iter().take(TYPED_LINES).any(|l| is_rule(l));
     (1..lines.len())
         .rev()
-        .find(|&i| prompt(&lines[i]) && rule(&lines[i - 1]))
+        .find(|&i| prompt(&lines[i]) && is_rule(&lines[i - 1]) && closed(i))
         .map(|i| i - 1)
 }
 
@@ -186,6 +198,19 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_numbered_ten_or_more_is_not_the_prompt() {
+        let dump = format!("● Pick one.\n{RULE}\n❯ 10. Yes\n  11. No\n{RULE}\n");
+        assert_eq!(screen_lines(&dump).len(), 5);
+    }
+
+    #[test]
+    fn a_rule_and_a_prompt_without_a_closing_rule_are_kept() {
+        // Another program's output can have this shape; it is not Claude's box.
+        let dump = format!("$ make\n{RULE}\n❯ step one\nstep two\n");
+        assert_eq!(screen_lines(&dump).len(), 4);
+    }
+
+    #[test]
     fn only_the_last_input_box_counts() {
         // An older box drawn in the scrollback, then text, then the real one.
         let dump = format!("{RULE}\n❯ old\n{RULE}\n● New text.\n{RULE}\n❯ \n{RULE}\n");
@@ -208,6 +233,15 @@ mod tests {
         let out = screen_lines("safe\x1b]0;evil\x07 text\x1b[2J\n");
         assert_eq!(out, vec!["safe]0;evil text[2J".to_owned()]);
         assert!(out[0].chars().all(|c| !c.is_control()));
+    }
+
+    #[test]
+    fn bidi_controls_cannot_reorder_the_text() {
+        // U+202E would show "rm -rf ~" reversed, as something harmless.
+        assert_eq!(
+            screen_lines("git push \u{202E}~ fr- mr\u{202C} ok\u{2066}x\u{2069}"),
+            vec!["git push ~ fr- mr okx".to_owned()]
+        );
     }
 
     #[test]

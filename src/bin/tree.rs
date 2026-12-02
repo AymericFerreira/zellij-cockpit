@@ -10,9 +10,9 @@
 //! Beside the tree, a preview shows the last lines of the selected pane, so
 //! you can read what an agent asks without jumping to it. `p` hides it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use colored::Colorize;
@@ -283,11 +283,14 @@ impl App {
         // Jumping and opening a PR run on threads too, and report back here.
         let (done, results) = mpsc::channel::<Done>();
 
-        // The preview reads the selected pane on its own thread, again on
-        // each refresh, and at once when the selection moves.
+        // The preview reads the selected pane at once when the selection
+        // moves, and again on each refresh. Each read runs on its own thread,
+        // so a slow pane never holds back the next one. A pane is read once
+        // at a time, so a stuck zellij cannot pile reads up.
         let (want, wanted) = mpsc::channel::<Option<PaneKey>>();
         let (read_tx, reads) = mpsc::channel::<(PaneKey, Result<Vec<String>, String>)>();
         std::thread::spawn(move || {
+            let reading = Arc::new(Mutex::new(HashSet::<PaneKey>::new()));
             let mut current: Option<PaneKey> = None;
             loop {
                 match wanted.recv_timeout(REFRESH_EVERY) {
@@ -299,11 +302,20 @@ impl App {
                 while let Ok(pane) = wanted.try_recv() {
                     current = pane;
                 }
-                if let Some(pane) = &current
-                    && read_tx.send((pane.clone(), read_pane(pane))).is_err()
-                {
-                    return;
+                let Some(pane) = current.clone() else {
+                    continue;
+                };
+                if !reading.lock().is_ok_and(|mut r| r.insert(pane.clone())) {
+                    continue;
                 }
+                let (reading, read_tx) = (reading.clone(), read_tx.clone());
+                std::thread::spawn(move || {
+                    let read = read_pane(&pane);
+                    if let Ok(mut r) = reading.lock() {
+                        r.remove(&pane);
+                    }
+                    let _ = read_tx.send((pane, read));
+                });
             }
         });
 
@@ -542,7 +554,7 @@ impl App {
                     );
                     Paragraph::new(rows.into_iter().map(Line::from).collect::<Vec<_>>())
                 }
-                Err(e) => Paragraph::new(format!("cannot read the pane: {e}"))
+                Err(e) => Paragraph::new(preview::printable(&format!("cannot read the pane: {e}")))
                     .style(Style::new().fg(Color::Red)),
             },
             _ => Paragraph::new("reading the pane…").style(dim),
@@ -551,17 +563,16 @@ impl App {
     }
 }
 
-/// "tab · repo" for each pane. Pane titles and tab names come from the
-/// programs in the panes, so control characters are dropped.
+/// "tab · repo" for each pane. Tab names can come from the programs in the
+/// panes, so only printable text is kept.
 fn about(repos: &[Repo]) -> HashMap<PaneKey, String> {
-    let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
     repos
         .iter()
         .flat_map(|repo| {
             repo.panes.iter().map(move |pane| {
                 (
                     (pane.session.clone(), pane.id),
-                    clean(&format!("{} · {}", pane.tab, repo.name)),
+                    preview::printable(&format!("{} · {}", pane.tab, repo.name)),
                 )
             })
         })
