@@ -164,9 +164,22 @@ It refreshes every 2 seconds. Keys:
 | `y` | copy the selected PR's link |
 | `p` | show or hide the preview |
 | `→` | answer the question the selected pane waits on; `←` goes back |
+| `n` | open a new tab with a new Claude Code conversation in the selected row's repo |
+| `R` | list the past Claude Code conversations of the selected row's repo, to resume one in a new tab; `Esc` goes back |
 | `z` | show or hide the panes idle for more than a day |
 | `r` | refresh now |
 | `q` or `Esc` | quit |
+
+`n` and `R` work on any pane or PR row, and act on that row's repo.
+`n` opens a tab named after the repo, in the repo folder, that runs `claude`.
+`R` lists the repo's past conversations, newest first, with their title and how long ago they last changed.
+The title is the name you gave with `/rename`, else the title Claude Code made, else your first message.
+Conversations that run right now, in a pane or not, are left out.
+Pick one with `↑` `↓` and `Enter`: a new tab runs `claude --resume <id>` in the repo folder.
+The list only holds conversations started in the repo folder itself, not in its worktrees.
+Both start Claude Code through a login shell, `bash -lc`, so it gets your usual environment, like `cockpit-restart` does.
+The new tab opens in the session the tree runs in, so both keys need the tree inside zellij.
+With `--popup`, the tree closes once the tab is open.
 
 The copy goes to the clipboard of the computer you type on, also over SSH.
 It uses the OSC 52 escape sequence, which zellij sends on to your terminal.
@@ -199,7 +212,7 @@ If something is missing, the footer says what ssh said, and the link is still co
 It prints the folded row closed, with its count.
 
 To open it in a floating pane with a key, add a binding to your zellij config, for example in `shared_except "locked"`.
-With `--popup`, a jump also quits the tree, so the floating pane closes once you are on the pane.
+With `--popup`, a jump or a new tab also quits the tree, so the floating pane closes once you are on the pane.
 On a Mac, Alt is the Option key (⌥): set your terminal to send Option as Alt, also when you reach zellij over SSH.
 
 ```kdl
