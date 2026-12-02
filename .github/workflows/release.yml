@@ -87,3 +87,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.release-please.outputs.tag_name }}
         run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+
+  # Records the feature video again, attaches it to the release, and
+  # replaces the media branch with the new GIFs. Its own job, so a clip that
+  # fails never stops the binaries from shipping.
+  demo:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/demo.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
