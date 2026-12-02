@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.2](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.1.1...v1.1.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **tree:** keep inner repos out of R, and non-git folders to their own ([#40](https://github.com/AymericFerreira/zellij-cockpit/issues/40)) ([f53559d](https://github.com/AymericFerreira/zellij-cockpit/commit/f53559df7c1c2dce798d216f99cb89954bb51eb4))
+
 ## [1.1.1](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.1.0...v1.1.1) (2026-12-02)
 
 
