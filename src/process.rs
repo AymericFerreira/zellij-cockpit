@@ -1,6 +1,6 @@
 //! Run a program with a timeout. Shared by the native binaries.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -13,11 +13,30 @@ use std::time::{Duration, Instant};
 /// a child that keeps its output open (`xdg-open` leaves the browser): the
 /// pipe then never closes, and waiting for it would never end.
 pub fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let what = format!("{program} {}", args.join(" "));
     let mut command = Command::new(program);
+    command.args(args);
+    run_command(command, None, timeout)
+}
+
+/// Like `run`, for a `Command` the caller set up, for example with its own
+/// environment. With `input`, the program reads it on stdin, then end of file.
+/// Without, stdin is empty.
+pub fn run_command(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let what = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|a| a.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
     command
-        .args(args)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Its own process group, so a timeout also kills what it started.
@@ -27,6 +46,14 @@ pub fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, St
         Ok(child) => child,
         Err(e) => return Err(format!("{what}: cannot start: {e}")),
     };
+    // Write on a thread: a program that never reads would block a large write.
+    // Dropping the pipe closes stdin. A program that exits without reading
+    // makes the write fail, which is fine.
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
     // Read both pipes on threads, so a chatty command cannot fill a pipe and block.
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(format!("{what}: no output pipes"));
@@ -123,6 +150,22 @@ mod tests {
             started.elapsed()
         );
         assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn passes_input_on_stdin_then_closes_it() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "cat; echo end"]);
+        let out = run_command(command, Some(b"hello\n".to_vec()), Duration::from_secs(5));
+        assert_eq!(out.unwrap(), "hello\nend\n");
+    }
+
+    #[test]
+    fn a_program_that_ignores_its_input_still_succeeds() {
+        // A large input the program never reads must not block the write.
+        let command = Command::new("true");
+        let out = run_command(command, Some(vec![b'x'; 1 << 20]), Duration::from_secs(5));
+        assert_eq!(out.unwrap(), "");
     }
 
     #[test]

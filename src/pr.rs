@@ -4,8 +4,11 @@
 //! pane to `#438 · <title>`. `cockpit-pr refresh` asks `gh` for each tagged PR
 //! and gives the pane its old name back once every PR on it is merged or closed.
 //!
-//! This module holds the pure parts (parsing and naming) and the state file.
-//! The zellij and gh calls live in `src/bin/pr.rs`.
+//! When a badge changes in a way worth knowing about, such as CI failing,
+//! `cockpit-pr` runs the user's notify hook, if there is one. See `Event`.
+//!
+//! This module holds the pure parts (parsing, naming, events) and the state file.
+//! The zellij, gh and hook calls live in `src/bin/pr.rs`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -20,6 +23,10 @@ pub struct Pr {
     /// State shown after the number, like `CI✓ 💬2`. Empty until the first check.
     #[serde(default)]
     pub badges: String,
+    /// True once `gh` answered about this PR. The first answer sends no event,
+    /// so a new tag does not fire a burst of notifications.
+    #[serde(default)]
+    pub checked: bool,
 }
 
 /// One tagged pane. Saved as JSON in `tags_dir()`, see `tag_path`.
@@ -53,6 +60,12 @@ impl Pr {
         Some((parts.next()?, parts.next()?))
     }
 
+    /// True once `gh` answered about this PR. A tag saved before `checked`
+    /// existed has badges instead.
+    fn seen(&self) -> bool {
+        self.checked || !self.badges.is_empty()
+    }
+
     /// `github.com` for `https://github.com/o/r/pull/1`.
     pub fn host(&self) -> &str {
         self.url
@@ -78,28 +91,240 @@ impl PaneTag {
 
     /// Take the new state of each PR, keyed by URL. A merged or closed PR
     /// leaves the tag. A PR with no entry (`gh` failed) keeps its old badges.
-    /// Returns what changed, for the log.
+    /// Returns what changed, for the log and the notify hook.
     ///
     /// When no PR is left, the pane gets its old name back: see `update_pane`
     /// in `src/bin/pr.rs`.
-    pub fn apply(&mut self, statuses: &HashMap<String, PrStatus>) -> Vec<String> {
+    pub fn apply(&mut self, statuses: &HashMap<String, PrStatus>) -> Vec<Change> {
         let mut changes = Vec::new();
-        self.prs.retain_mut(|p| match statuses.get(&p.url) {
-            Some(status) if status.finished => {
-                changes.push(format!("{} is merged or closed", p.url));
-                false
+        self.prs.retain_mut(|p| {
+            let Some(status) = statuses.get(&p.url) else {
+                return true;
+            };
+            let end = match (status.finished, status.merged) {
+                (false, _) => None,
+                (true, true) => Some(End::Merged),
+                (true, false) => Some(End::Closed),
+            };
+            if end.is_some() || status.badges != p.badges {
+                changes.push(Change {
+                    pr: p.clone(),
+                    badges: status.badges.clone(),
+                    end,
+                });
             }
-            Some(status) => {
-                if status.badges != p.badges {
-                    changes.push(format!("{}: {:?} -> {:?}", p.url, p.badges, status.badges));
-                    p.badges = status.badges.clone();
-                }
-                true
-            }
-            None => true,
+            p.badges = status.badges.clone();
+            p.checked = true;
+            end.is_none()
         });
         changes
     }
+
+    /// One `Notice` per event in `changes`, for the notify hook.
+    /// `tab` is the name of the pane's tab, when zellij told us.
+    pub fn notices(&self, tab: Option<&str>, changes: &[Change]) -> Vec<Notice> {
+        let title = self.base.trim();
+        let mut notices = Vec::new();
+        for change in changes {
+            let pr = &change.pr;
+            let repo = pr.repo();
+            let place = match repo {
+                Some((_, name)) => format!("PR #{} in {name}", pr.number),
+                None => format!("PR #{}", pr.number),
+            };
+            for event in change.events() {
+                notices.push(Notice {
+                    event: event.name(),
+                    message: format!("{place}: {}", event.says(&change.badges)),
+                    number: pr.number,
+                    url: pr.url.clone(),
+                    repo: repo.map(|(owner, name)| format!("{owner}/{name}")),
+                    badges_before: pr.badges.clone(),
+                    badges_now: change.badges.clone(),
+                    session: self.session.clone(),
+                    tab: tab.map(str::to_owned),
+                    pane_id: self.pane,
+                    pane_title: (!title.is_empty()).then(|| title.to_owned()),
+                });
+            }
+        }
+        notices
+    }
+}
+
+/// How a PR left the tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Merged,
+    Closed,
+}
+
+/// What one refresh saw change on one PR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Change {
+    /// The PR as it was before. Its badges are the old ones.
+    pub pr: Pr,
+    /// The badges now. Empty when the PR is merged or closed.
+    pub badges: String,
+    /// Set when the PR is merged or closed.
+    pub end: Option<End>,
+}
+
+impl Change {
+    /// One line for `pr.log`.
+    pub fn log_line(&self) -> String {
+        match self.end {
+            Some(End::Merged) => format!("{} is merged", self.pr.url),
+            Some(End::Closed) => format!("{} is closed", self.pr.url),
+            None => format!("{}: {:?} -> {:?}", self.pr.url, self.pr.badges, self.badges),
+        }
+    }
+
+    /// The events worth telling the user about. None on the first answer
+    /// from `gh`: the old badges then say nothing about what changed.
+    pub fn events(&self) -> Vec<Event> {
+        if !self.pr.seen() {
+            return Vec::new();
+        }
+        match self.end {
+            Some(End::Merged) => return vec![Event::Merged],
+            Some(End::Closed) => return vec![Event::Closed],
+            None => {}
+        }
+        let had = |badge: &str| has_badge(&self.pr.badges, badge);
+        let has = |badge: &str| has_badge(&self.badges, badge);
+        let mut events = Vec::new();
+        if has("CI✗") && !had("CI✗") {
+            events.push(Event::CiFailed);
+        }
+        if has("CI✓") && (had("CI…") || had("CI✗")) {
+            events.push(Event::CiPassed);
+        }
+        if has("✓ready") && !had("✓ready") {
+            events.push(Event::Ready);
+        }
+        if has("✗changes") && !had("✗changes") {
+            events.push(Event::ChangesRequested);
+        }
+        if comment_count(&self.badges) > comment_count(&self.pr.badges) {
+            events.push(Event::NewComments);
+        }
+        if has("⚠conflict") && !had("⚠conflict") {
+            events.push(Event::Conflict);
+        }
+        events
+    }
+}
+
+/// A change on a PR that the notify hook hears about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// `CI✗` appeared.
+    CiFailed,
+    /// `CI✓` after `CI…` or `CI✗`.
+    CiPassed,
+    /// `✓ready` appeared.
+    Ready,
+    /// `✗changes` appeared.
+    ChangesRequested,
+    /// The `💬` count went up.
+    NewComments,
+    /// `⚠conflict` appeared.
+    Conflict,
+    Merged,
+    Closed,
+}
+
+impl Event {
+    /// The `event` field of the hook JSON. Hooks match on it: never rename
+    /// one, add a new one instead.
+    pub fn name(self) -> &'static str {
+        match self {
+            Event::CiFailed => "ci_failed",
+            Event::CiPassed => "ci_passed",
+            Event::Ready => "ready",
+            Event::ChangesRequested => "changes_requested",
+            Event::NewComments => "new_comments",
+            Event::Conflict => "conflict",
+            Event::Merged => "merged",
+            Event::Closed => "closed",
+        }
+    }
+
+    /// The end of the human sentence, after `PR #441 in Zenith: `.
+    fn says(self, badges: &str) -> String {
+        match self {
+            Event::CiFailed => "CI failed".into(),
+            Event::CiPassed => "CI passed".into(),
+            Event::Ready => "ready to merge".into(),
+            Event::ChangesRequested => "changes requested".into(),
+            Event::NewComments => match comment_count(badges) {
+                1 => "new comment, 1 waiting".into(),
+                n => format!("new comments, {n} waiting"),
+            },
+            Event::Conflict => "merge conflict".into(),
+            Event::Merged => "merged".into(),
+            Event::Closed => "closed without merge".into(),
+        }
+    }
+}
+
+/// What the notify hook gets on its stdin, as one JSON object.
+/// The README lists every field: keep both in step.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct Notice {
+    /// See `Event::name`.
+    pub event: &'static str,
+    /// A short sentence for a person: `PR #441 in Zenith: CI failed`.
+    pub message: String,
+    pub number: u64,
+    pub url: String,
+    /// `owner/name`.
+    pub repo: Option<String>,
+    pub badges_before: String,
+    pub badges_now: String,
+    pub session: String,
+    pub tab: Option<String>,
+    pub pane_id: u32,
+    /// The pane's own title, without the PR tag.
+    pub pane_title: Option<String>,
+}
+
+/// True if `badges` holds `badge` as a whole word.
+fn has_badge(badges: &str, badge: &str) -> bool {
+    badges.split_whitespace().any(|b| b == badge)
+}
+
+/// N in `💬N`, or 0.
+fn comment_count(badges: &str) -> usize {
+    badges
+        .split_whitespace()
+        .find_map(|b| b.strip_prefix("💬")?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The notify hook: `$XDG_CONFIG_HOME/zellij-cockpit/notify`, else
+/// `$HOME/.config/zellij-cockpit/notify`. None when neither is set.
+pub fn notify_hook() -> Option<PathBuf> {
+    notify_hook_in(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// `notify_hook` with the two variables passed in, so tests need not set them.
+pub fn notify_hook_in(
+    config_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let base = config_home
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })?;
+    Some(base.join("zellij-cockpit").join("notify"))
 }
 
 /// True if a shell command runs `gh pr create`.
@@ -238,6 +463,8 @@ pub const STATUS_QUERY: &str = "query($owner: String!, $name: String!, $number: 
 pub struct PrStatus {
     /// Merged or closed: the PR no longer waits for anything.
     pub finished: bool,
+    /// Merged, not just closed. Only set when `finished` is.
+    pub merged: bool,
     pub badges: String,
 }
 
@@ -255,6 +482,7 @@ pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
     if matches!(state, "MERGED" | "CLOSED") {
         return Some(PrStatus {
             finished: true,
+            merged: state == "MERGED",
             badges: String::new(),
         });
     }
@@ -290,8 +518,8 @@ pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
         badges.push("draft".into());
     }
     Some(PrStatus {
-        finished: false,
         badges: badges.join(" "),
+        ..Default::default()
     })
 }
 
@@ -670,8 +898,8 @@ mod tests {
         assert_eq!(
             s,
             PrStatus {
-                finished: false,
-                badges: "CI✓ 💬2".into()
+                badges: "CI✓ 💬2".into(),
+                ..Default::default()
             }
         );
     }
@@ -896,6 +1124,7 @@ mod tests {
                 summarize(&v),
                 Some(PrStatus {
                     finished: true,
+                    merged: state == "MERGED",
                     badges: String::new()
                 }),
                 "{state}"
@@ -911,15 +1140,23 @@ mod tests {
 
     fn open(badges: &str) -> PrStatus {
         PrStatus {
-            finished: false,
             badges: badges.into(),
+            ..Default::default()
         }
     }
 
     fn done() -> PrStatus {
         PrStatus {
             finished: true,
-            badges: String::new(),
+            ..Default::default()
+        }
+    }
+
+    fn merged() -> PrStatus {
+        PrStatus {
+            finished: true,
+            merged: true,
+            ..Default::default()
         }
     }
 
@@ -945,11 +1182,11 @@ mod tests {
         assert_eq!(tag.prs.len(), 2);
 
         // #438 is merged: only #441 is left in the name.
-        let log = tag.apply(&statuses(&[(&a, done()), (&b, open("CI✓ ✗changes"))]));
+        let log = tag.apply(&statuses(&[(&a, merged()), (&b, open("CI✓ ✗changes"))]));
         assert_eq!(
-            log,
+            log.iter().map(Change::log_line).collect::<Vec<_>>(),
             vec![
-                "https://github.com/o/r/pull/438 is merged or closed".to_owned(),
+                "https://github.com/o/r/pull/438 is merged".to_owned(),
                 "https://github.com/o/r/pull/441: \"CI…\" -> \"CI✓ ✗changes\"".to_owned(),
             ]
         );
@@ -957,8 +1194,209 @@ mod tests {
 
         // #441 is closed without a merge: no PR left, so the pane gets its
         // old name back.
-        tag.apply(&statuses(&[(&b, done())]));
+        let log = tag.apply(&statuses(&[(&b, done())]));
+        assert_eq!(
+            log[0].log_line(),
+            "https://github.com/o/r/pull/441 is closed"
+        );
         assert!(tag.prs.is_empty());
+    }
+
+    /// The events of one change from `before` to `now` on a PR already checked.
+    fn events(before: &str, now: &str) -> Vec<Event> {
+        let mut p = pr(441);
+        p.badges = before.into();
+        p.checked = true;
+        Change {
+            pr: p,
+            badges: now.into(),
+            end: None,
+        }
+        .events()
+    }
+
+    #[test]
+    fn badge_changes_become_events() {
+        use Event::*;
+        assert_eq!(events("CI…", "CI✗"), vec![CiFailed]);
+        assert_eq!(events("CI✓", "CI✗"), vec![CiFailed]);
+        assert_eq!(events("CI…", "CI✓"), vec![CiPassed]);
+        assert_eq!(events("CI✗", "CI✓"), vec![CiPassed]);
+        assert_eq!(events("CI✓ ✓approved", "CI✓ ✓ready"), vec![Ready]);
+        assert_eq!(events("CI…", "CI✓ ✓ready"), vec![CiPassed, Ready]);
+        assert_eq!(
+            events("CI✓", "CI✓ ✗changes 💬2"),
+            vec![ChangesRequested, NewComments]
+        );
+        assert_eq!(events("CI✓ 💬1", "CI✓ 💬3"), vec![NewComments]);
+        assert_eq!(events("CI✓", "CI✓ ⚠conflict"), vec![Conflict]);
+        // A PR with no badge yet, but already checked, still sends events.
+        assert_eq!(events("", "💬1"), vec![NewComments]);
+    }
+
+    #[test]
+    fn quiet_changes_send_nothing() {
+        // CI starts again after a push.
+        assert!(events("CI✓", "CI…").is_empty());
+        // CI passes, but it was never seen running or failing.
+        assert!(events("", "CI✓").is_empty());
+        // Fewer comments, or a badge that goes away.
+        assert!(events("CI✓ 💬3", "CI✓ 💬1").is_empty());
+        assert!(events("CI✓ ⚠conflict", "CI✓").is_empty());
+        assert!(events("CI✓ ✓ready", "CI✓ ✓approved").is_empty());
+        // A badge that stays is not new.
+        assert!(events("CI✗ ✗changes ⚠conflict", "CI✗ ✗changes ⚠conflict draft").is_empty());
+    }
+
+    #[test]
+    fn the_first_answer_sends_no_event() {
+        let a = pr(438);
+        let mut tag = PaneTag {
+            session: "s".into(),
+            pane: 3,
+            ..Default::default()
+        };
+        tag.add(a.clone());
+
+        // First answer: no event, even for a failed CI.
+        let log = tag.apply(&statuses(&[(&a, open("CI✗ 💬2"))]));
+        assert_eq!(log.len(), 1);
+        assert!(tag.notices(None, &log).is_empty());
+
+        // The next change does send one.
+        let log = tag.apply(&statuses(&[(&a, open("CI✓ 💬2"))]));
+        let notices = tag.notices(None, &log);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].event, "ci_passed");
+    }
+
+    #[test]
+    fn a_first_answer_with_no_badge_still_counts_as_checked() {
+        let a = pr(438);
+        let mut tag = PaneTag::default();
+        tag.add(a.clone());
+        // No CI, no review: nothing to show, and nothing changes in the name.
+        assert!(tag.apply(&statuses(&[(&a, open(""))])).is_empty());
+        assert!(tag.prs[0].checked);
+        // The merge still sends its event.
+        let log = tag.apply(&statuses(&[(&a, merged())]));
+        assert_eq!(tag.notices(None, &log)[0].event, "merged");
+    }
+
+    #[test]
+    fn a_tag_saved_before_checked_existed_counts_badges_as_seen() {
+        let mut tag: PaneTag = serde_json::from_str(
+            r##"{"session":"s","pane":3,"base":"","applied":"#438 CI…",
+                "prs":[{"url":"https://github.com/o/r/pull/438","number":438,"badges":"CI…"}]}"##,
+        )
+        .unwrap();
+        assert!(!tag.prs[0].checked);
+        let log = tag.apply(&statuses(&[(&pr(438), open("CI✗"))]));
+        assert_eq!(tag.notices(None, &log)[0].event, "ci_failed");
+    }
+
+    #[test]
+    fn merged_and_closed_send_their_own_event() {
+        let a = pr(438);
+        for (status, event, says) in [
+            (merged(), "merged", "merged"),
+            (done(), "closed", "closed without merge"),
+        ] {
+            let mut tag = PaneTag::default();
+            tag.add(a.clone());
+            tag.prs[0].checked = true;
+            tag.prs[0].badges = "CI✓ ✓ready".into();
+            let log = tag.apply(&statuses(&[(&a, status)]));
+            let notices = tag.notices(None, &log);
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].event, event);
+            assert_eq!(notices[0].message, format!("PR #438 in r: {says}"));
+            assert_eq!(notices[0].badges_before, "CI✓ ✓ready");
+            assert_eq!(notices[0].badges_now, "");
+        }
+    }
+
+    fn zenith_pr(badges: &str) -> Pr {
+        let mut p = Pr::new("https://github.com/you/Zenith/pull/441".into(), 441);
+        p.badges = badges.into();
+        p.checked = true;
+        p
+    }
+
+    #[test]
+    fn the_notice_json_has_every_field() {
+        let tag = PaneTag {
+            session: "work".into(),
+            pane: 7,
+            base: "  Fix camera timeout ".into(),
+            prs: vec![zenith_pr("CI… 💬1")],
+            ..Default::default()
+        };
+        let change = Change {
+            pr: zenith_pr("CI… 💬1"),
+            badges: "CI✗ 💬3".into(),
+            end: None,
+        };
+        let json: Vec<serde_json::Value> = tag
+            .notices(Some("Zenith"), &[change])
+            .iter()
+            .map(|n| serde_json::to_value(n).unwrap())
+            .collect();
+        let expected = |event: &str, message: &str| {
+            serde_json::json!({
+                "event": event,
+                "message": message,
+                "number": 441,
+                "url": "https://github.com/you/Zenith/pull/441",
+                "repo": "you/Zenith",
+                "badges_before": "CI… 💬1",
+                "badges_now": "CI✗ 💬3",
+                "session": "work",
+                "tab": "Zenith",
+                "pane_id": 7,
+                "pane_title": "Fix camera timeout",
+            })
+        };
+        assert_eq!(
+            json,
+            vec![
+                expected("ci_failed", "PR #441 in Zenith: CI failed"),
+                expected("new_comments", "PR #441 in Zenith: new comments, 3 waiting"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_tab_and_an_empty_title_are_null() {
+        let tag = PaneTag {
+            session: "work".into(),
+            pane: 7,
+            ..Default::default()
+        };
+        let change = Change {
+            pr: zenith_pr(""),
+            badges: "💬1".into(),
+            end: None,
+        };
+        let json = serde_json::to_value(&tag.notices(None, &[change])[0]).unwrap();
+        assert_eq!(json["tab"], serde_json::Value::Null);
+        assert_eq!(json["pane_title"], serde_json::Value::Null);
+        assert_eq!(json["message"], "PR #441 in Zenith: new comment, 1 waiting");
+    }
+
+    #[test]
+    fn finds_the_notify_hook() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(
+            notify_hook_in(os("/cfg"), os("/home/me")),
+            Some(PathBuf::from("/cfg/zellij-cockpit/notify"))
+        );
+        // An empty XDG_CONFIG_HOME counts as unset.
+        assert_eq!(
+            notify_hook_in(os(""), os("/home/me")),
+            Some(PathBuf::from("/home/me/.config/zellij-cockpit/notify"))
+        );
+        assert_eq!(notify_hook_in(None, None), None);
     }
 
     #[test]

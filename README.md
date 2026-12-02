@@ -250,6 +250,102 @@ bind "Alt t" {
 }
 ```
 
+## PR notifications
+
+The [PR tags](#what-it-shows) change while you are away from the screen.
+A notify hook tells you, for example on your phone.
+It works like a git hook: you write a small program, and `cockpit-pr` runs it.
+
+Put an executable file at `~/.config/zellij-cockpit/notify` (or `$XDG_CONFIG_HOME/zellij-cockpit/notify`).
+Each time a PR changes in a way worth knowing about, `cockpit-pr` runs it once, with the event as one JSON object on its stdin.
+With no file there, nothing happens.
+
+The events:
+
+| `event` | When |
+|---------|------|
+| `ci_failed` | `CI✗` appears |
+| `ci_passed` | `CI✓` appears after `CI…` or `CI✗` |
+| `ready` | `✓ready` appears: approved, and nothing blocks the merge |
+| `changes_requested` | `✗changes` appears |
+| `new_comments` | the `💬` count goes up |
+| `conflict` | `⚠conflict` appears |
+| `merged` | the PR is merged |
+| `closed` | the PR is closed without a merge |
+
+One refresh can send several events for the same PR, for example `ci_passed` and `ready`.
+The first check of a new PR sends nothing, so tagging a pane does not fire a burst of events.
+
+The JSON:
+
+```json
+{
+  "event": "ci_failed",
+  "message": "PR #441 in Zenith: CI failed",
+  "number": 441,
+  "url": "https://github.com/you/Zenith/pull/441",
+  "repo": "you/Zenith",
+  "badges_before": "CI… 💬1",
+  "badges_now": "CI✗ 💬1",
+  "session": "work",
+  "tab": "Zenith",
+  "pane_id": 7,
+  "pane_title": "Fix camera timeout"
+}
+```
+
+- `message` is a short sentence for a person.
+  Its wording can change: match on `event`, not on `message`.
+- `badges_before` and `badges_now` are the PR's badges, as the pane name shows them.
+  `badges_now` is empty for `merged` and `closed`.
+- `session`, `tab` and `pane_id` say where the pane is.
+  `tab` is null when zellij did not say.
+- `pane_title` is the pane's own title, without the PR tag.
+  It is null when the pane had no title.
+- `repo` is `owner/name`.
+
+New fields may come later.
+Event names and the fields above stay.
+
+The hook runs in the background, outside any pane.
+`cockpit-pr` closes its stdin after the JSON and ignores what it prints.
+It kills the hook, and everything the hook started, after 10 seconds.
+If the hook fails, `cockpit-pr` writes one line to `~/.cache/zellij-cockpit/pr.log`, and the tags carry on as usual.
+Each event runs the hook in its own process, at the same time as the other events of the same refresh.
+
+Three small examples. They use [`jq`](https://jqlang.org) to read the JSON.
+
+A desktop notification on Linux:
+
+```sh
+#!/bin/sh
+notify-send "zellij-cockpit" "$(jq -r .message)"
+```
+
+A notification on a Mac:
+
+```sh
+#!/bin/sh
+# The message goes in as an argument, so quotes in it cannot break the script.
+osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "zellij-cockpit"' -e 'end run' "$(jq -r .message)"
+```
+
+A push to your phone with [ntfy](https://ntfy.sh), only for CI failures and PRs ready to merge:
+
+```sh
+#!/bin/sh
+event=$(cat)
+case "$(printf '%s' "$event" | jq -r .event)" in
+  ci_failed | ready)
+    printf '%s' "$event" | jq -r .message | curl -s -d @- https://ntfy.sh/your-own-topic-name >/dev/null ;;
+esac
+```
+
+Anyone who knows an ntfy.sh topic name can read it, and the message names your repo.
+Pick a long random topic name, or run your own ntfy server, if your repos are private.
+
+Then make the file executable: `chmod +x ~/.config/zellij-cockpit/notify`.
+
 ## Restarting a session
 
 Sometimes a zellij session has to restart, for example when a plugin runs out of memory after days of work.
@@ -361,6 +457,7 @@ Four pieces:
     It asks GitHub about every tagged PR with one GraphQL call each (`gh api graphql`),
     at most once a minute per pane, and updates the state in the name.
     When all PRs of a pane are merged or closed, it gives the pane its old name back.
+    When a PR changes in a way worth knowing about, it runs your [notify hook](#pr-notifications), if you have one.
   - `cockpit-pr watch` runs `refresh` every 20 seconds while any pane is tagged, so CI
     results show up even when no Claude session is busy. `opened` and `refresh` start it.
     Only one runs at a time, and it stops by itself once no tag is left.
@@ -534,6 +631,8 @@ The parts worth knowing about:
   a wrong state draws nothing at all - so it is tested directly rather than through the bar.
 - **`src/bar.rs`** renders the tab strip. Tests strip the color codes from the output and
   assert the exact text, so " edit ▶  build " is checked the way you read it.
+- **`src/pr.rs`** turns badge changes into [notify hook](#pr-notifications) events, and builds the JSON the hook gets.
+  Tests check each event, the changes that send nothing, the first check of a PR, and the exact JSON.
 - **`src/restart.rs`** builds the record of `cockpit-restart` from fixtures: tab and pane order,
   plugin panes, panes without Claude, background sessions, and the zellij commands that reopen them.
 
@@ -674,6 +773,8 @@ them there when prices change.
   `claude --debug` logs `Terminal capabilities: programStatus=yes|no`.
 - **A PR did not tag its pane**: read `~/.cache/zellij-cockpit/pr.log`.
   The PR tags need `zellij` 0.46+ (for `rename-pane --pane-id`) and `gh` on PATH inside Claude Code.
+- **The notify hook never runs**: check that it is executable (`chmod +x`), then read `~/.cache/zellij-cockpit/pr.log`.
+  It logs a line when the hook is not executable, fails, or runs past 10 seconds.
 - **Permission errors** — reload the plugin and accept the RunCommands and
   ReadApplicationState prompts.
 
