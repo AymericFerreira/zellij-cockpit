@@ -1,0 +1,82 @@
+#!/bin/sh
+# The guard: the only `zellij` on the test world's PATH.
+#
+# kit.py fills in the four values below for each world. The guard passes a
+# call to the real zellij only when it can reach nothing but the test
+# session. It logs every call, and refuses the rest with a BLOCKED line.
+#
+# It allows:
+# - any call only when ZELLIJ_SOCKET_DIR is the world's own socket folder,
+# - `zellij --version`, and the client that starts the test session,
+# - `--session <test> action ...`, or `action ...` inside the test session,
+#   but `switch-session` only to the test session,
+# - read-only calls: list-sessions, and list-panes or dump-screen,
+# - kill-session or delete-session of the test session only.
+# It refuses everything else, like kill-all-sessions or attach.
+REAL='@REAL@'
+SESSION='@SESSION@'
+SOCK='@SOCK@'
+LOG='@LOG@'
+
+log() { printf '%s %s %s\n' "$(date +%H:%M:%S)" "$1" "$ALL" >> "$LOG"; }
+ALL="$*"
+allow() { log ALLOW; exec "$REAL" "$@"; }
+block() {
+  log BLOCKED
+  echo "e2e guard: blocked: zellij $ALL" >&2
+  exit 1
+}
+
+# Sets: named (the --session value), sub (the subcommand), first and
+# second (the two words after it), version (1 for --version alone).
+parse() {
+  named='' sub='' first='' second='' version=''
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --session | -s)
+        [ $# -ge 2 ] || return 1
+        named=$2; shift 2 ;;
+      --config | -c | --config-dir | --new-session-with-layout | -n | --layout | -l | --data-dir | --max-panes)
+        [ $# -ge 2 ] || return 1
+        shift 2 ;;
+      --version | -V) version=1; shift ;;
+      -*) shift ;;
+      *)
+        sub=$1
+        first=${2-}
+        second=${3-}
+        return 0 ;;
+    esac
+  done
+}
+
+[ "${ZELLIJ_SOCKET_DIR-}" = "$SOCK" ] || block
+parse "$@" || block
+# Without --session, a zellij action goes to ZELLIJ_SESSION_NAME.
+target=${named:-${ZELLIJ_SESSION_NAME-}}
+
+if [ -z "$sub" ]; then
+  [ -n "$version" ] && [ $# -eq 1 ] && allow "$@"
+  [ "$named" = "$SESSION" ] && allow "$@"
+  block
+fi
+
+case "$sub" in
+  list-sessions | ls) allow "$@" ;;
+  action | ac)
+    if [ "$target" = "$SESSION" ]; then
+      case "$first" in
+        switch-session) [ "$second" = "$SESSION" ] && allow "$@" ;;
+        *) allow "$@" ;;
+      esac
+      block
+    fi
+    case "$first" in
+      list-panes | dump-screen) allow "$@" ;;
+    esac
+    block ;;
+  kill-session | k | delete-session | d)
+    [ "$first" = "$SESSION" ] && [ -z "$second" ] && allow "$@"
+    block ;;
+  *) block ;;
+esac

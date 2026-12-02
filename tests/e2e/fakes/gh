@@ -1,0 +1,25 @@
+#!/bin/sh
+# A fake gh for the end-to-end tests. It never reaches GitHub.
+# - `gh auth status ...` succeeds.
+# - `gh api graphql ... -F number=<n> ...` prints $FAKE_GH_DIR/pr-<n>.json,
+#   the `pullRequest` object that `--jq .data.repository.pullRequest` gives.
+#   A test changes that file to change the PR.
+# Every call is logged to $FAKE_GH_DIR/calls.log.
+dir=${FAKE_GH_DIR:?FAKE_GH_DIR is not set}
+printf '%s\n' "$*" >> "$dir/calls.log"
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "api graphql")
+    number=
+    for arg in "$@"; do
+      case "$arg" in number=*) number=${arg#number=} ;; esac
+    done
+    if [ -n "$number" ] && [ -f "$dir/pr-$number.json" ]; then
+      cat "$dir/pr-$number.json"
+      exit 0
+    fi
+    echo "fake gh: no answer for PR '$number'" >&2
+    exit 1 ;;
+esac
+echo "fake gh: not faked: $*" >&2
+exit 1

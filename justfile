@@ -18,6 +18,39 @@ build-plugin:
 test:
     cargo test --features native
 
+# Run the end-to-end tests in a throwaway zellij, cut off from your sessions.
+# `just e2e filter_panes --keep` runs one scenario and keeps its folder if it fails.
+[group("test")]
+e2e *args:
+    python3 tests/e2e/run.py {{args}}
+
+# Start the demo session with fake repos and agents, attach to it, and stop it
+# once you detach (Ctrl+b then d).
+[group("demo")]
+demo:
+    python3 tests/e2e/run.py demo start
+    -python3 tests/e2e/run.py demo attach
+    python3 tests/e2e/run.py demo stop
+
+# Start a fresh demo session in the background, in its fixed first state.
+[group("demo")]
+demo-start:
+    python3 tests/e2e/run.py demo start
+
+# Attach this terminal to the demo session. Ctrl+b then d detaches.
+[group("demo")]
+demo-attach:
+    python3 tests/e2e/run.py demo attach
+
+[group("demo")]
+demo-stop:
+    python3 tests/e2e/run.py demo stop
+
+# Start a demo, fail if a real user, host or path shows on any tab, then stop it.
+[group("demo")]
+demo-check:
+    python3 tests/e2e/run.py demo check
+
 # Build, then copy the wasm plugin and native helper into the zellij plugins dir.
 [group("install")]
 install: build-all

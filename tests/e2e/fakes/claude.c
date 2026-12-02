@@ -1,0 +1,257 @@
+// A fake Claude Code for the end-to-end tests and the demo session.
+//
+// The binary is named `claude`, so /proc and zellij see `claude`, like the
+// real one. It never talks to the network. It:
+//   - registers in $HOME/.claude/sessions/<pid>.json, like Claude Code does,
+//   - appends one line per start and per answer to $FAKE_CLAUDE_LOG,
+//   - plays a scene: a title, a state for zellij (OSC 7501), subagents,
+//     some lines of text, and maybe a permission dialog,
+//   - waits until it gets a signal, then removes its registry file.
+//
+// The scene comes from `--fake-scene <file>`. Without one, it shows a short
+// welcome with its folder, and the conversation it resumes, if any.
+//
+// Scene file: one `key value` per line. Lines starting with # are skipped.
+//   session <id>        the conversation id for the registry
+//   title <text>        the terminal title (OSC 0), which zellij shows
+//   state <state>       idle, working, done, blocked or error
+//   kind <kind>         for blocked: permission, question or auth
+//   msg <text>          why, as zellij shows it
+//   task <id> <title>   a subagent that works
+//   line <text>         a line of text on screen ("line" alone: empty line)
+//   dialog <title>      starts a permission dialog with this title
+//   body <text>         a line of the command the dialog asks about
+//   question <text>     the question of the dialog
+//   choice <text>       one numbered choice
+// A dialog is drawn last. A digit key answers it.
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_LINES 256
+#define MAX_TEXT 512
+
+static char registry[2048];
+static const char *log_path;
+
+static void cleanup(void) {
+    if (registry[0]) unlink(registry);
+}
+
+static void on_signal(int sig) {
+    (void)sig;
+    cleanup();
+    _exit(0);
+}
+
+static void b64(const char *in, char *out, size_t cap) {
+    static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t n = strlen(in), o = 0;
+    for (size_t i = 0; i < n && o + 5 < cap; i += 3) {
+        unsigned v = (unsigned char)in[i] << 16;
+        if (i + 1 < n) v |= (unsigned char)in[i + 1] << 8;
+        if (i + 2 < n) v |= (unsigned char)in[i + 2];
+        out[o++] = t[(v >> 18) & 63];
+        out[o++] = t[(v >> 12) & 63];
+        out[o++] = i + 1 < n ? t[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < n ? t[v & 63] : '=';
+    }
+    out[o] = 0;
+}
+
+// Tell zellij the state of this program, or of one of its subagents.
+static void report(const char *state, const char *kind, const char *msg, const char *id,
+                   const char *title) {
+    char m[MAX_TEXT * 2] = "", t[MAX_TEXT * 2] = "";
+    printf("\033]7501;state=%s:app=claude-code", state);
+    if (kind && *kind) printf(":kind=%s", kind);
+    if (id && *id) printf(":id=%s", id);
+    if (title && *title) {
+        b64(title, t, sizeof t);
+        printf(":title=%s", t);
+    }
+    if (msg && *msg) {
+        b64(msg, m, sizeof m);
+        printf(":msg=%s", m);
+    }
+    printf("\033\\");
+    fflush(stdout);
+}
+
+static void logf_line(const char *fmt, const char *a, const char *b) {
+    if (!log_path || !*log_path) return;
+    FILE *f = fopen(log_path, "a");
+    if (!f) return;
+    fprintf(f, "pid=%d ", getpid());
+    fprintf(f, fmt, a, b);
+    fputc('\n', f);
+    fclose(f);
+}
+
+// Field 22 of /proc/self/stat: when this process started, in clock ticks.
+static void proc_start(char *out, size_t cap) {
+    char stat[4096] = {0};
+    out[0] = 0;
+    FILE *f = fopen("/proc/self/stat", "r");
+    if (!f) return;
+    size_t n = fread(stat, 1, sizeof stat - 1, f);
+    fclose(f);
+    stat[n] = 0;
+    char *p = strrchr(stat, ')');
+    if (!p) return;
+    p += 2;  // the state, field 3
+    for (int field = 3; field < 22 && p; field++) {
+        p = strchr(p, ' ');
+        if (p) p++;
+    }
+    if (p) sscanf(p, "%31s", out);
+    (void)cap;
+}
+
+static void register_session(const char *sid, const char *cwd) {
+    const char *home = getenv("HOME");
+    char start[32];
+    if (!home) return;
+    proc_start(start, sizeof start);
+    snprintf(registry, sizeof registry, "%s/.claude/sessions/%d.json", home, getpid());
+    FILE *f = fopen(registry, "w");
+    if (!f) {
+        registry[0] = 0;
+        return;
+    }
+    fprintf(f,
+            "{\"pid\":%d,\"sessionId\":\"%s\",\"cwd\":\"%s\",\"kind\":\"interactive\","
+            "\"startedAt\":%ld000,\"procStart\":\"%s\"}\n",
+            getpid(), sid, cwd, (long)time(NULL), start);
+    fclose(f);
+}
+
+int main(int argc, char **argv) {
+    const char *scene = NULL, *resume = NULL;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (!strcmp(argv[i], "--fake-scene")) scene = argv[i + 1];
+        if (!strcmp(argv[i], "--resume")) resume = argv[i + 1];
+    }
+    log_path = getenv("FAKE_CLAUDE_LOG");
+    signal(SIGTERM, on_signal);
+    signal(SIGHUP, on_signal);
+    signal(SIGINT, on_signal);
+    atexit(cleanup);
+
+    char cwd[1024] = "?";
+    if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "?");
+    char args[2048] = "";
+    for (int i = 0; i < argc; i++) {
+        size_t used = strlen(args);
+        snprintf(args + used, sizeof args - used, "%s[%s]", i ? " " : "", argv[i]);
+    }
+    logf_line("start cwd=%s argv=%s", cwd, args);
+
+    static char lines[MAX_LINES][MAX_TEXT], choices[16][MAX_TEXT], body[16][MAX_TEXT];
+    static char tasks[16][2][MAX_TEXT];
+    char sid[256] = "", title[MAX_TEXT] = "", state[32] = "idle", kind[32] = "",
+         msg[MAX_TEXT] = "", dialog[MAX_TEXT] = "", question[MAX_TEXT] = "";
+    int nlines = 0, nchoices = 0, nbody = 0, ntasks = 0;
+
+    if (scene) {
+        FILE *f = fopen(scene, "r");
+        char buf[MAX_TEXT + 32];
+        while (f && fgets(buf, sizeof buf, f)) {
+            buf[strcspn(buf, "\n")] = 0;
+            if (buf[0] == '#' || !buf[0]) continue;
+            char *val = strchr(buf, ' ');
+            if (val) *val++ = 0; else val = "";
+            if (!strcmp(buf, "session")) snprintf(sid, sizeof sid, "%s", val);
+            else if (!strcmp(buf, "title")) snprintf(title, sizeof title, "%s", val);
+            else if (!strcmp(buf, "state")) snprintf(state, sizeof state, "%s", val);
+            else if (!strcmp(buf, "kind")) snprintf(kind, sizeof kind, "%s", val);
+            else if (!strcmp(buf, "msg")) snprintf(msg, sizeof msg, "%s", val);
+            else if (!strcmp(buf, "dialog")) snprintf(dialog, sizeof dialog, "%s", val);
+            else if (!strcmp(buf, "question")) snprintf(question, sizeof question, "%s", val);
+            else if (!strcmp(buf, "line") && nlines < MAX_LINES)
+                snprintf(lines[nlines++], MAX_TEXT, "%s", val);
+            else if (!strcmp(buf, "body") && nbody < 16)
+                snprintf(body[nbody++], MAX_TEXT, "%s", val);
+            else if (!strcmp(buf, "choice") && nchoices < 16)
+                snprintf(choices[nchoices++], MAX_TEXT, "%s", val);
+            else if (!strcmp(buf, "task") && ntasks < 16) {
+                char *t = strchr(val, ' ');
+                if (t) *t++ = 0; else t = "";
+                snprintf(tasks[ntasks][0], MAX_TEXT, "%s", val);
+                snprintf(tasks[ntasks][1], MAX_TEXT, "%s", t);
+                ntasks++;
+            }
+        }
+        if (f) fclose(f);
+    } else {
+        snprintf(lines[nlines++], MAX_TEXT, " \xe2\x9c\xbb Claude Code");
+        snprintf(lines[nlines++], MAX_TEXT, "   cwd: %s", cwd);
+        if (resume) snprintf(lines[nlines++], MAX_TEXT, "   resumed conversation %s", resume);
+        else snprintf(lines[nlines++], MAX_TEXT, "   new conversation");
+        snprintf(lines[nlines++], MAX_TEXT, "%s", "");
+        snprintf(lines[nlines++], MAX_TEXT, " > ");
+    }
+    if (!sid[0]) {
+        if (resume) snprintf(sid, sizeof sid, "%s", resume);
+        else snprintf(sid, sizeof sid, "new-%d", getpid());
+    }
+    register_session(sid, cwd);
+
+    if (title[0]) printf("\033]0;%s\007", title);
+    for (int i = 0; i < nlines; i++) printf("%s\r\n", lines[i]);
+    for (int i = 0; i < ntasks; i++) report("working", NULL, NULL, tasks[i][0], tasks[i][1]);
+    if (dialog[0]) {
+        printf("\r\n");
+        printf("\xe2\x94\x80");  // the rule, made of U+2500
+        for (int i = 1; i < 60; i++) printf("\xe2\x94\x80");
+        printf("\r\n %s\r\n\r\n", dialog);
+        for (int i = 0; i < nbody; i++) printf("   %s\r\n", body[i]);
+        if (nbody) printf("\r\n");
+        if (question[0]) printf(" %s\r\n", question);
+        for (int i = 0; i < nchoices; i++)
+            printf(" %s %d. %s\r\n", i ? " " : "\xe2\x9d\xaf", i + 1, choices[i]);
+        printf("\r\n Esc to cancel\r\n");
+        report("blocked", kind[0] ? kind : "permission", msg[0] ? msg : "permission prompt", NULL,
+               NULL);
+    } else {
+        report(state, kind, msg, NULL, NULL);
+    }
+    fflush(stdout);
+
+    // Raw keys, so one digit answers the dialog without Enter.
+    struct termios old, raw;
+    int tty = tcgetattr(0, &old) == 0;
+    if (tty) {
+        raw = old;
+        raw.c_lflag &= ~(ICANON | ECHO);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        tcsetattr(0, TCSANOW, &raw);
+    }
+    for (;;) {
+        char c;
+        ssize_t n = read(0, &c, 1);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            // No terminal to read: just wait for a signal.
+            for (;;) pause();
+        }
+        if (dialog[0] && c >= '1' && c < '1' + nchoices) {
+            int k = c - '1';
+            char number[8];
+            snprintf(number, sizeof number, "%d", k + 1);
+            logf_line("answered %s %s", number, choices[k]);
+            // Clear the screen, so the dialog is gone from it.
+            printf("\033[2J\033[H");
+            for (int i = 0; i < nlines; i++) printf("%s\r\n", lines[i]);
+            printf("\r\n  \xe2\x8e\xbf  %s\r\n\r\n \xe2\x97\x8f Working\xe2\x80\xa6\r\n", choices[k]);
+            dialog[0] = 0;
+            report("working", NULL, "Running the command", NULL, NULL);
+        }
+    }
+}

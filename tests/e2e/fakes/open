@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for xdg-open, open, ssh and wl-copy: it only logs the call.
+printf '%s %s\n' "$(basename "$0")" "$*" >> "${FAKE_OPEN_LOG:?FAKE_OPEN_LOG is not set}"
