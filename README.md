@@ -76,6 +76,7 @@ See [Session tree](#session-tree).
     A review thread stops counting when someone resolves it.
     GitHub cannot resolve a top-level comment, so it stops counting once you push a commit
     or post a comment after it.
+    Once answered, it stays answered, even when someone else pushes a commit after yours.
     Bot comments never count: bots post a summary on every PR.
   - `⚠conflict` for a merge conflict, `draft` for a draft PR
   - several PRs: `#438 CI✓ | #441 CI… · ...`
@@ -241,6 +242,7 @@ Folders match too, so a word like `home` can match almost every pane.
 
 `cockpit-tree --once` prints the tree once and exits. It does the same when its output is not a terminal, for example `cockpit-tree | less`.
 It prints the folded row closed, with its count.
+`cockpit-tree --json` prints it as JSON instead, see [JSON for scripts](#json-for-scripts).
 
 To open it in a floating pane with a key, add a binding to your zellij config, for example in `shared_except "locked"`.
 With `--popup`, a jump or a new tab also quits the tree, so the floating pane closes once you are on the pane.
@@ -258,6 +260,127 @@ bind "Alt t" {
         height "90%"
     }
 }
+```
+
+### JSON for scripts
+
+`cockpit-tree --json` prints the tree once as JSON, then exits.
+It is for scripts and assistants, for example to ask "what waits for me?" from a phone.
+It only reads: it never sends keys, jumps, or changes a pane.
+
+`--json --questions` also reads the question each waiting pane shows, with its numbered choices.
+That costs a `zellij action dump-screen` for each pane that needs you, and a second one when a long question scrolled off its screen.
+So it is off by default.
+Without it, every `question` is `null`, and `questions_read` is `false`.
+
+```json
+{
+  "version": 1,
+  "generated_at": "2026-12-02T16:22:50-05:00",
+  "generated_unix": 1796246570,
+  "questions_read": true,
+  "sessions": [{ "name": "work", "read": true, "pane_count": 2 }],
+  "repos": [
+    { "name": "shop", "path": "/home/me/Work/shop", "state": "needs_you", "pane_count": 2, "folded_count": 0 }
+  ],
+  "panes": [
+    {
+      "session": "work", "tab": "api", "tab_position": 0, "pane_id": 0,
+      "title": "Fix the login page", "agent": "claude",
+      "state": "needs_you", "state_text": "needs approval", "unseen": false,
+      "state_since": "2026-12-02T16:22:10-05:00", "state_since_unix": 1796246530, "state_seconds": 40,
+      "cwd": "/home/me/Work/shop-login", "repo_path": "/home/me/Work/shop", "branch": "feature-login",
+      "own_pane": false, "folded": false, "tasks": [],
+      "prs": [
+        {
+          "number": 42, "url": "https://github.com/you/shop/pull/42", "github_repo": "you/shop",
+          "badges": "CI✓ ✓ready 💬1", "checked": true,
+          "ci": "passed", "review": "approved", "ready": true,
+          "conflict": false, "draft": false, "comments": 1
+        }
+      ],
+      "question": {
+        "lines": ["Bash command", "rm -rf build/cache", "Do you want to proceed?"],
+        "choices": [{ "number": 1, "text": "Yes" }, { "number": 2, "text": "No" }],
+        "selected": 1
+      }
+    },
+    {
+      "session": "work", "tab": "docs", "tab_position": 1, "pane_id": 1,
+      "title": "Write the guide", "agent": "claude",
+      "state": "working", "state_text": "working", "unseen": true,
+      "state_since": "2026-12-02T16:22:10-05:00", "state_since_unix": 1796246530, "state_seconds": 40,
+      "cwd": "/home/me/Work/shop", "repo_path": "/home/me/Work/shop", "branch": "main",
+      "own_pane": false, "folded": false,
+      "tasks": [{ "title": "Run the tests", "updated_at": "2026-12-02T16:22:40-05:00", "updated_unix": 1796246560 }],
+      "prs": [], "question": null
+    }
+  ],
+  "errors": []
+}
+```
+
+The fields:
+
+- `version`: the schema version, now 1.
+  It changes only when a field is removed or changes its meaning.
+  New fields can appear without a new version, so ignore the ones you do not know.
+- `generated_at` and `generated_unix`: when the tree was read.
+  Every time comes twice: RFC 3339 with your local offset, and unix seconds.
+- `questions_read`: true when `--questions` read the waiting panes.
+- `sessions`: each zellij session, with its `name`, whether it could be `read`, and its `pane_count` of agent panes.
+- `repos`: each repo once, with its `name`, `path`, the most urgent `state` of its panes, its `pane_count`, and its `folded_count`.
+  A folder outside git is its own repo.
+- `panes`: every agent pane, in the order the tree shows them, the folded ones last.
+  - `session`, `tab`, `tab_position` and `pane_id`.
+    `tab_position` counts from 0, as zellij does.
+  - `title`, without the PR tag that `cockpit-pr` adds.
+  - `agent`: `claude`, `codex`, or the app zellij names.
+  - `state`: `needs_you`, `failed`, `done`, `working`, `idle`, or `unknown` for a state the tree does not know.
+  - `state_text`: why, as zellij says it.
+  - `unseen`: you have not looked at the pane since its state changed.
+  - `state_since`, `state_since_unix` and `state_seconds`: when the state started, and how long ago.
+    They are `null` when zellij does not know.
+  - `cwd`: the pane's folder.
+  - `repo_path`: the `path` of its repo in `repos`.
+    A worktree has the path of its main checkout.
+  - `branch`: the git branch checked out in `cwd`.
+    It is `null` outside git or on a detached HEAD.
+  - `own_pane`: the pane this command runs in, from `ZELLIJ_SESSION_NAME` and `ZELLIJ_PANE_ID`.
+    It is always false outside zellij.
+  - `folded`: idle for more than a day, so the text view hides it under `z`.
+  - `tasks`: its running subagents and background tasks, each with its `title`, `updated_at` and `updated_unix`.
+  - `prs`: its PRs, from `cockpit-pr`, each with its `number`, `url`, and `github_repo` as `owner/name`.
+    `badges` is the text the tree shows.
+    `ci` (`running`, `passed` or `failed`), `review` (`approved` or `changes_requested`), `ready`, `conflict`, `draft` and `comments` say the same as fields.
+    `ready` means approved, and nothing blocks the merge.
+    `comments` counts the open review threads and the comments that wait for the author.
+    All these fields are `null` until `cockpit-pr` got an answer from GitHub.
+    Then `checked` is true, and `ci` or `review` is `null` only when there is no CI or no review decision.
+  - `question`: the numbered question a pane that needs you shows, with `--questions`.
+    `lines` holds its title, the command or the file, and the question.
+    A long command or file is cut after 12 lines, with a `…` line.
+    Each of the `choices` has the `number` to press and its `text`.
+    `selected` is the number the cursor is on.
+    `question` is `null` when the pane shows no numbered question.
+- `errors`: what could not be read, each with its `session`, its `pane_id` when only one pane failed, and a `message`.
+  `session` is `null` when the sessions could not be listed at all.
+  A session that could not be read has no panes in the report.
+
+The exit code is 0 when the tree could be read, even if a session or a pane failed: see `errors`.
+It is 1 when nothing could be read: the sessions cannot be listed, no zellij session runs, or every session failed.
+Even then, the output is one JSON document, with the reason in `errors`.
+
+The panes that wait for an answer, with their question:
+
+```sh
+cockpit-tree --json --questions | jq -r '
+  .panes[] | select(.state == "needs_you")
+  | "\(.session)/\(.tab): \(.title) - \(.question.lines[-1] // .state_text)"'
+```
+
+```
+work/api: Fix the login page - Do you want to proceed?
 ```
 
 ## PR notifications
@@ -286,6 +409,16 @@ The events:
 One refresh can send several events for the same PR, for example `ci_passed` and `ready`.
 The first check of a new PR sends nothing, so tagging a pane does not fire a burst of events.
 
+Each change runs the hook once per PR, even when several panes hold the same PR.
+The JSON then names one pane and lists them all in `panes`.
+
+An event fires when a badge changes between two states GitHub is sure of.
+After a push, GitHub takes a moment to compute whether the PR can merge.
+While it does, it says `UNKNOWN`, and the badges keep the last state GitHub knew.
+So `✓ready` and `⚠conflict` do not blink, and their events do not fire again.
+An event fires again only when its badge really went away and came back.
+For example, `ready` fires again after a push made CI run again and pass.
+
 The JSON:
 
 ```json
@@ -300,7 +433,10 @@ The JSON:
   "session": "work",
   "tab": "Zenith",
   "pane_id": 7,
-  "pane_title": "Fix camera timeout"
+  "pane_title": "Fix camera timeout",
+  "panes": [
+    { "session": "work", "tab": "Zenith", "pane_id": 7, "pane_title": "Fix camera timeout" }
+  ]
 }
 ```
 
@@ -312,6 +448,9 @@ The JSON:
   `tab` is null when zellij did not say.
 - `pane_title` is the pane's own title, without the PR tag.
   It is null when the pane had no title.
+- `panes` lists every pane that holds the PR, sorted by session, then pane id.
+  Each entry has `session`, `tab`, `pane_id` and `pane_title`.
+  The top-level `session`, `tab`, `pane_id` and `pane_title` are the first entry.
 - `repo` is `owner/name`.
 
 New fields may come later.
@@ -473,6 +612,9 @@ Four pieces:
     Only one runs at a time, and it stops by itself once no tag is left.
   - It keeps one small JSON file per tagged pane in `~/.cache/zellij-cockpit/prs/`,
     and logs what it does to `~/.cache/zellij-cockpit/pr.log`.
+    When several panes hold the same PR, each refresh writes the same PR state to all of them.
+    An answer from `gh` that is older than the one already saved is dropped,
+    so two refreshes that ask at the same time cannot bring an old state back.
     PR links can name private repos, so these folders are owner-only (`0700`) and the files `0600`.
   - A file lock covers every change to these files, so hooks that run at the same time do not
     overwrite each other. The `gh` calls run outside the lock.
@@ -511,6 +653,36 @@ zellij shows it only to plugins with the stronger `ReadPaneContents` permission,
 
 If a pane closes mid-command, its tab drops the marker on the next pane update.
 
+## Install from a release
+
+Each [GitHub release](https://github.com/AymericFerreira/zellij-cockpit/releases) from v1.1.0 on has these files:
+
+- `zellij-cockpit.wasm`: the plugin. It runs wherever zellij runs.
+- `zellij-cockpit-x86_64-unknown-linux-gnu.tar.gz`: the plugin, the helper binaries and `cockpit-setup` for Linux x86_64, and the cockpit theme.
+- `SHA256SUMS`: the checksums of the two files above.
+
+On Linux x86_64, this installs the latest release:
+
+```bash
+cd "$(mktemp -d)"
+base=https://github.com/AymericFerreira/zellij-cockpit/releases/latest/download
+curl -fsSLO "$base/zellij-cockpit-x86_64-unknown-linux-gnu.tar.gz"
+curl -fsSLO "$base/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+mkdir -p ~/.config/zellij
+tar -xzf zellij-cockpit-x86_64-unknown-linux-gnu.tar.gz -C ~/.config/zellij
+~/.config/zellij/plugins/cockpit-setup
+```
+
+The tarball holds a `plugins` and a `themes` folder.
+So `tar` puts the files where `just install` puts them: `~/.config/zellij/plugins/` and `~/.config/zellij/themes/`.
+`tar` replaces a running `cockpit-pr` without a "Text file busy" error.
+The last line runs `cockpit-setup`, which sets up zellij and Claude Code: see [What setup does](#what-setup-does).
+It needs no copy of the repo: the layout, the theme and the hooks are built into it.
+
+The helpers need glibc 2.34 or newer, for example Ubuntu 22.04 or Debian 12.
+On macOS, or on an older Linux, build from source as shown below.
+
 ## Build & install
 
 Requires Rust 1.88+ (edition 2024), the `wasm32-wasip1` target
@@ -522,42 +694,42 @@ It tracks commands with its own shell hooks, and has no session tree.
 
 ```bash
 just install
+just setup
 ```
 
-This builds the binaries and copies them to `~/.config/zellij/plugins/`:
-`zellij-cockpit.wasm`, `cockpit-helper`, `cockpit-pr`, `cockpit-tree` and `cockpit-restart`.
-To run `cockpit-restart` by name, link it into a folder on your PATH:
+`just install` builds the binaries and copies them to `~/.config/zellij/plugins/`.
+`just setup` runs `cockpit-setup`, which sets up zellij and Claude Code for you.
+It shows each change as a diff, asks once, and backs up each file before it changes it.
 
-```bash
-ln -s ~/.config/zellij/plugins/cockpit-restart ~/.local/bin/cockpit-restart
-```
+Then start a new zellij session.
+The first time, zellij asks for the bar's permissions: focus the bar and press `y`.
+The bar needs them to run its helper, and to read and switch the tabs.
+The [PR tags](#what-it-shows) also need the [`gh`](https://cli.github.com) CLI, logged in with `gh auth login`.
 
-Then:
+### What setup does
 
-1. **Add the top bar.** Put the `default_tab_template` block from
-   [`assets/layout.kdl`](assets/layout.kdl) into your Zellij config or a layout file.
+- It adds the cockpit layout as `layouts/cockpit.kdl`, and sets `default_layout "cockpit"` in your zellij config.
+  The layout is [`assets/layout.kdl`](assets/layout.kdl): the cockpit bar on top, zellij's status bar at the bottom.
+- It adds the [`cockpit` theme](assets/themes/cockpit.kdl) as `themes/cockpit.kdl`, and sets `theme "cockpit"`.
+  It is zellij's default theme, with pane frames and their titles in your terminal's own colors.
+- It binds `Alt t` to open [`cockpit-tree`](#session-tree) in a floating pane.
+- It merges [`assets/cockpit-hooks.json`](assets/cockpit-hooks.json) into Claude Code's `settings.json`, for the PR tags.
+  It keeps every hook and setting you already have.
+- It links `cockpit-tree` and `cockpit-restart` into `~/.local/bin`, so you can run them by name.
 
-2. **Enable the PR tags (optional).** Merge [`assets/cockpit-hooks.json`](assets/cockpit-hooks.json)
-   into `~/.claude/settings.json`.
-   Merge it, and keep any hooks you already have.
-   The hooks call `cockpit-pr` on `PostToolUse` / `PostToolUseFailure` (Bash) and `Stop`.
-   The PR tags need the [`gh`](https://cli.github.com) CLI, logged in.
+It keeps your own choices.
+When your config already sets another theme, another default layout, or another action on `Alt t`, setup leaves that line alone and says what to do by hand.
+It does not touch a file it cannot parse.
+A second run changes nothing.
+`just setup --dry-run` only shows the changes, and `just setup --yes` applies them without asking.
 
-3. **Make pane titles readable (optional).** `just install` also copies the
-   [`cockpit` theme](assets/themes/cockpit.kdl) to `~/.config/zellij/themes/`.
-   Turn it on in your zellij config:
+Setup finds the zellij config the way zellij does: `ZELLIJ_CONFIG_FILE`, then `ZELLIJ_CONFIG_DIR`, then `~/.config/zellij` or `$XDG_CONFIG_HOME/zellij`.
+It follows `layout_dir` and `theme_dir` in that config, and `CLAUDE_CONFIG_DIR` for Claude Code.
 
-   ```kdl
-   theme "cockpit"
-   ```
-
-   It is zellij's default theme, with pane frames and their titles in your terminal's own colors: its green for the focused pane, its normal text color for the others.
-   zellij's default colors, a dark green and a gray, are hard to read on some dark backgrounds.
-
-   Use `theme`, not `theme_dark`.
-   Some terminals report light mode even with a dark background, for example when macOS is in light mode.
-   zellij then skips `theme_dark` and uses its light theme: pale purple and dark green titles, and dark text in the right-click menu.
-   With `theme`, zellij uses the cockpit theme whatever the terminal reports.
+Use `theme`, not `theme_dark`, if you set the theme yourself.
+Some terminals report light mode even with a dark background, for example when macOS is in light mode.
+zellij then skips `theme_dark` and uses its light theme: pale purple and dark green titles, and dark text in the right-click menu.
+With `theme`, zellij uses the cockpit theme whatever the terminal reports.
 
 The attention icons and the running-command marker need no setup: zellij provides them.
 
@@ -569,14 +741,10 @@ zellij asks again once: focus the bar and press `y`.
 - The attention hooks in `~/.claude/settings.json`: the ones that run `zellij pipe --name "cockpit::attention::..."` on `UserPromptSubmit`, `Notification` and `Stop`.
   Remove them.
   They do no harm, but each one starts a `zellij` process for nothing.
+  `just setup` counts them, but leaves them for you to remove.
 - The line that sources `cockpit-shell.sh` in your `~/.zshrc` or `~/.bashrc`.
   `just install` deletes that file, so a line guarded with `[ -f ... ]` already does nothing.
   You can remove it.
-
-On first run, Zellij prompts to grant the plugin **RunCommands** and
-**ReadApplicationState** permissions.
-Accept them.
-Without them the helper can't run, and the plugin can't read the tabs, the attention state or the running commands.
 
 ### Platform support
 
@@ -643,8 +811,27 @@ The parts worth knowing about:
   assert the exact text, so " edit ▶  build " is checked the way you read it.
 - **`src/pr.rs`** turns badge changes into [notify hook](#pr-notifications) events, and builds the JSON the hook gets.
   Tests check each event, the changes that send nothing, the first check of a PR, and the exact JSON.
+- **`src/export.rs`** builds the JSON of [`cockpit-tree --json`](#json-for-scripts).
+  A test checks the whole JSON of a fixed tree.
+  Another reads back the badges that `pr::summarize` makes, so the two cannot drift apart.
 - **`src/restart.rs`** builds the record of `cockpit-restart` from fixtures: tab and pane order,
   plugin panes, panes without Claude, background sessions, and the zellij commands that reopen them.
+
+## Releases
+
+Versions come from the commit titles on `main`, which follow [Conventional Commits](https://www.conventionalcommits.org).
+A `fix:` commit makes a patch release, and a `feat:` commit makes a minor release.
+A `!` after the type, as in `feat!:`, or a `BREAKING CHANGE:` footer makes a major release.
+Other types, such as `docs:` or `chore:`, make no release and do not show in the changelog.
+
+[release-please](https://github.com/googleapis/release-please) keeps one open pull request with the next release.
+That PR sets the new version in `Cargo.toml` and `Cargo.lock`, and adds the new entries to `CHANGELOG.md`.
+It updates itself after each merge to `main`.
+To make a release, merge that PR.
+The [release workflow](.github/workflows/release.yml) then tags `vX.Y.Z`, creates the GitHub release, and uploads the files listed in [Install from a release](#install-from-a-release).
+
+release-please writes `CHANGELOG.md`, so do not edit it by hand.
+To see the release files before a release, run `just dist`: it builds them into `dist/`.
 
 ## Configuration
 

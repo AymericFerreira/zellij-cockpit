@@ -57,6 +57,8 @@ pub struct Pane {
     pub session: String,
     pub id: u32,
     pub tab: String,
+    /// The tab's place in its session, from 0. None when zellij does not say.
+    pub tab_position: Option<u32>,
     /// The pane's own title, without the PR tag `cockpit-pr` puts in front.
     pub title: String,
     pub cwd: String,
@@ -137,6 +139,7 @@ pub fn panes(session: &str, json: &Value, tags: &[PaneTag], now_ms: u64) -> Vec<
                 session: session.to_owned(),
                 id,
                 tab: p["tab_name"].as_str().unwrap_or("").to_owned(),
+                tab_position: p["tab_position"].as_u64().map(|t| t as u32),
                 title: one_line(&title),
                 cwd: p["pane_cwd"].as_str().unwrap_or("").to_owned(),
                 app,
@@ -941,7 +944,7 @@ mod tests {
 
     #[test]
     fn a_merged_pr_leaves_the_tree() {
-        use crate::pr::PrStatus;
+        use crate::pr::{Answer, apply};
         use std::collections::HashMap;
         let mut p = pane_json(3, "/w/a", "Idle", "");
         p["title"] = json!("#438 | #441 · Fix camera");
@@ -967,18 +970,18 @@ mod tests {
         };
         assert_eq!(pr_rows(&tag).len(), 2);
         // #438 is merged. The refresh drops it, but has not renamed the pane yet.
-        let finished = PrStatus {
-            finished: true,
-            ..Default::default()
+        let ended = |state: &str| Answer {
+            asked_at: 1,
+            pr: json!({"state": state}),
         };
-        let merged = HashMap::from([(tag.prs[0].url.clone(), finished.clone())]);
-        tag.apply(&merged);
+        let merged = HashMap::from([(tag.prs[0].url.clone(), ended("MERGED"))]);
+        apply(std::slice::from_mut(&mut tag), &merged);
         let left = pr_rows(&tag);
         assert_eq!(left.len(), 1);
         assert!(left[0].contains("PR #441"));
         // #441 is closed: no PR row is left.
-        let closed = HashMap::from([(tag.prs[0].url.clone(), finished)]);
-        tag.apply(&closed);
+        let closed = HashMap::from([(tag.prs[0].url.clone(), ended("CLOSED"))]);
+        apply(std::slice::from_mut(&mut tag), &closed);
         assert!(pr_rows(&tag).is_empty());
     }
 
