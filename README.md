@@ -381,12 +381,16 @@ Then:
    Turn it on in your zellij config:
 
    ```kdl
-   theme_dark "cockpit"
+   theme "cockpit"
    ```
 
    It is zellij's default theme, with pane frames and their titles in your terminal's own colors: its green for the focused pane, its normal text color for the others.
    zellij's default colors, a dark green and a gray, are hard to read on some dark backgrounds.
-   Your terminal's light theme still uses zellij's `default-light`.
+
+   Use `theme`, not `theme_dark`.
+   Some terminals report light mode even with a dark background, for example when macOS is in light mode.
+   zellij then skips `theme_dark` and uses its light theme: pale purple and dark green titles, and dark text in the right-click menu.
+   With `theme`, zellij uses the cockpit theme whatever the terminal reports.
 
 The attention icons and the running-command marker need no setup: zellij provides them.
 
