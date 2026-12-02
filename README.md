@@ -27,10 +27,18 @@ To see every agent session at once, run `cockpit-tree`.
 It shows all coding-agent panes of all zellij sessions as a tree, grouped by repo, and Enter jumps to one.
 See [Session tree](#session-tree).
 
+![cockpit-tree: every agent pane, grouped by repo, with the cockpit bar on top](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/tree.gif)
+
+[Watch every feature in one video](https://github.com/AymericFerreira/zellij-cockpit/raw/media/zellij-cockpit-features.mp4) (mp4, about two minutes).
+Every repo, agent and PR in it is made up: see [Feature video](#feature-video).
+
 ## What it shows
 
 - **Tabs** with the active tab highlighted, plus a per-tab **attention icon**.
   Click a tab to go to it, like in zellij's own tab bar.
+
+  ![Clicking the mossgate-web tab, then the driftnote-cli tab, on the bar](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/tab-click.gif)
+
   The icons come from zellij itself, which tracks each pane (zellij 0.46 or newer).
   Coding agents such as Claude Code and Codex report their state to zellij on their own.
   A tab shows its most urgent pane:
@@ -85,6 +93,8 @@ See [Session tree](#session-tree).
   long names in the middle. The tag goes away once the PR is merged or closed.
   Its PR row in `cockpit-tree` goes away with it.
   Pane names show in the pane frames, so keep pane frames on (`Ctrl+p` then `z` toggles them).
+
+  ![Pane names with their PR tags: CI passed with two comments, CI failed, then approved and ready](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/pr-tags.gif)
 
 A provider is shown only when it's enabled *and* has data, so you get Claude-only, Codex-only,
 or both. When the terminal is narrow, the right-hand segments drop one at a time so the tabs
@@ -145,6 +155,8 @@ zellij cannot read a pane and press a key in one step, so a new question that ap
 In the pane, the tree presses the choice's number.
 When the question has 10 choices or more, a number could be read as the start of "10", so the tree moves the pane's cursor to the choice with the arrow keys and presses Enter instead.
 
+![→ shows the permission question of the selected pane, and Enter answers Yes](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/answer.gif)
+
 PR links and the http and https links in the preview are clickable, also when the text is cut or wrapped.
 A click opens the browser of the computer you sit at, so it works from a Mac attached over SSH.
 Your terminal must support OSC 8 hyperlinks, and decides which click opens one, often Cmd+click on a Mac or Ctrl+click on Linux.
@@ -173,6 +185,8 @@ It refreshes every 2 seconds. Keys:
 | `r` | refresh now |
 | `q` or `Esc` | quit; with a filter, `Esc` clears it first |
 
+![Enter on a pane of the tree: zellij switches to its tab](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/jump.gif)
+
 `n` and `R` work on any pane or PR row, and act on that row's repo.
 `n` opens a tab named after the repo, in the repo folder, that runs `claude`.
 `R` lists the repo's past conversations, newest first, with their title and how long ago they last changed.
@@ -194,10 +208,16 @@ Both start Claude Code through a login shell, `bash -lc`, so it gets your usual 
 The new tab opens in the session the tree runs in, so both keys need the tree inside zellij.
 With `--popup`, the tree closes once the tab is open.
 
+![n on a pane of ashgrove-docs: a new tab starts a new conversation in that repo](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/new.gif)
+
+![R lists the past conversations of copperfox-api, and Enter resumes one in a new tab](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/resume.gif)
+
 `x` closes only the pane you saw.
 Right before it closes, the tree reads the session again.
 If the pane is gone, or has another title, tab, or neighbours, it does not close it.
 It never closes the pane the tree itself runs in.
+
+![x on a pane asks first, and y closes it with its tab](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/close.gif)
 
 The copy goes to the clipboard of the computer you type on, also over SSH.
 It uses the OSC 52 escape sequence, which zellij sends on to your terminal.
@@ -239,6 +259,8 @@ Press `/` again to edit a filter you kept.
 While you type, every key goes to the filter: `q` or `o` types a letter, it does not quit or open a PR.
 The filter stays when the tree refreshes.
 Folders match too, so a word like `home` can match almost every pane.
+
+![/ then drift keeps one pane, copperfox keeps two, and Esc clears the filter](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/filter.gif)
 
 `cockpit-tree --once` prints the tree once and exits. It does the same when its output is not a terminal, for example `cockpit-tree | less`.
 It prints the folded row closed, with its count.
@@ -387,6 +409,8 @@ cockpit-tree --json --questions | jq -r '
 ```
 work/api: Fix the login page - Do you want to proceed?
 ```
+
+![cockpit-tree --json piped to jq: the repos, then the question a pane waits on](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/json.gif)
 
 ## PR notifications
 
@@ -731,6 +755,8 @@ It does not touch a file it cannot parse.
 A second run changes nothing.
 `just setup --dry-run` only shows the changes, and `just setup --yes` applies them without asking.
 
+![cockpit-setup --dry-run lists the changes, then the diff of the zellij config, and writes nothing](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/setup.gif)
+
 Setup finds the zellij config the way zellij does: `ZELLIJ_CONFIG_FILE`, then `ZELLIJ_CONFIG_DIR`, then `~/.config/zellij` or `$XDG_CONFIG_HOME/zellij`.
 It follows `layout_dir` and `theme_dir` in that config, and `CLAUDE_CONFIG_DIR` for Claude Code.
 
@@ -863,6 +889,7 @@ Wait for a condition with `w.wait`, `w.wait_screen` or `w.wait_match`, never wit
 just demo          # start, attach, and stop when you detach (Ctrl+b then d)
 just demo-start    # start it in the background
 just demo-attach   # attach this terminal
+just demo-shell    # a bash in the demo world, with a made-up prompt
 just demo-stop     # stop it and remove it
 just demo-check    # fail if a real user, host or path shows on any tab
 ```
@@ -876,7 +903,59 @@ The client starts at 160×45 and takes the size of the terminal that attaches.
 The bar shows made-up CPU, memory and Claude usage numbers, the same in each clip.
 The first `just demo-start` also builds the bar plugin, which takes about a minute: run it once before you record.
 
-A [vhs](https://github.com/charmbracelet/vhs) tape can run `just demo` itself, record, then press Ctrl+b and d to detach, which stops the demo.
+`just demo-shell` opens a bash that reaches the demo session, for clips of commands like `cockpit-tree --json`.
+Its HOME is a new user's folder in the demo: the cockpit binaries are in place, but setup has not run.
+It needs a running demo: `just demo-start` first.
+
+### Feature video
+
+```bash
+just video         # record every clip, and join them into one video
+just clip filter   # record only these clips, without the video
+```
+
+The video is a list of short clips, one per feature.
+Each clip is a [vhs](https://github.com/charmbracelet/vhs) tape in `demo/tapes/`.
+`demo/clips.txt` says which clips the video shows, in which order, and the title before each one.
+
+- To add a feature, write `demo/tapes/<name>.tape` and add one line to `demo/clips.txt`.
+- To remove one, delete both.
+  `just video` fails when a tape is not in the list, or the list names a missing tape.
+
+Each tape starts a fresh demo, hidden, records its clip, then stops the demo.
+So clips never depend on each other, and each one starts from the same state.
+A tape starts with the shared parts in `demo/common/`:
+
+- `settings.tape` sets the size, font and theme of every clip, so the joined video looks like one piece.
+- `start.tape` runs `just demo` and waits for the tree. `stop.tape` detaches, which stops the demo.
+- `start-shell.tape` and `stop-shell.tape` do the same around `just demo-shell`.
+
+Use `Wait+Screen /text/` after each key, never a long `Sleep` to wait for something.
+A `Wait` that times out fails the clip.
+vhs has no mouse, so `demo/tapes/tab-click.tape` attaches with `--click`: each Ctrl+] then makes tmux send zellij a click on the next tab in that list.
+
+`just video` writes everything to `demo/out/`:
+
+- `zellij-cockpit-features.mp4` and `.webm`: the video.
+  Before each clip, a title card shows the title from `clips.txt`.
+  ffmpeg draws the cards, so a new title needs no new recording.
+- `clips/<name>.gif`: one GIF per clip, for the README.
+- `clips/<name>.mp4`: the clip alone.
+- `clips/<name>.txt`: the screen text after each step of the tape.
+  `just video` fails when it holds a real name: your user, host, home folder, this checkout's path, your git name or email, or the GitHub owner of the repo.
+
+It needs vhs 0.12, ttyd, ffmpeg and `fc-match`, plus what `just e2e` needs.
+The look depends on the fonts: install JetBrains Mono, DejaVu Sans Mono (or Adwaita Mono) and Noto Color Emoji.
+Recording takes about 30 seconds per clip.
+
+The README shows the GIFs from the [`media` branch](https://github.com/AymericFerreira/zellij-cockpit/tree/media), not from `main`.
+GIFs weigh hundreds of KB each, and every new recording would add them again to the history of `main`.
+The `media` branch holds a single commit.
+On each release, the [release workflow](.github/workflows/release.yml) records the clips again, attaches the video to the release, and replaces that commit.
+So the history keeps no old GIFs, and the README follows the latest release.
+
+CI records every clip on each pull request, so a change that breaks a clip fails there.
+The video and the GIFs of a PR are in the `demo-video` artifact of its CI run.
 
 ## Releases
 
