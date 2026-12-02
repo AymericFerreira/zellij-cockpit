@@ -188,7 +188,7 @@ pub fn parse_pr_url(url: &str) -> Option<Pr> {
 
 /// The pane's own text is cut to this many characters. The PR part matters
 /// more, and zellij cuts long names in the middle, which could eat into it.
-pub const BASE_MAX_CHARS: usize = 24;
+pub const BASE_MAX_CHARS: usize = 40;
 
 /// `#438 CI✓ 💬2 · Fix camera timeout`. Several PRs: `#438 CI✓ | #441 CI… · ...`.
 pub fn pane_name(base: &str, prs: &[Pr]) -> String {
@@ -642,8 +642,8 @@ mod tests {
 
     #[test]
     fn cuts_a_long_pane_text() {
-        let name = pane_name("Zellij session rename on PR number", &[pr(2)]);
-        assert_eq!(name, "#2 · Zellij session rename o…");
+        let name = pane_name("Zellij session rename on PR numbers and merges", &[pr(2)]);
+        assert_eq!(name, "#2 · Zellij session rename on PR numbers and…");
         assert_eq!(
             name.split(" · ").nth(1).unwrap().chars().count(),
             BASE_MAX_CHARS
