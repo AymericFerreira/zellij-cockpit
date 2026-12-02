@@ -18,20 +18,34 @@ pub struct TabView {
     pub active: bool,
 }
 
-/// Per-tab attention state, set by Claude Code hooks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a pane's program wants you to know, from zellij's attention state.
+/// Ordered from least to most urgent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Attn {
     Working,
-    Waiting,
     Done,
+    Failed,
+    Waiting,
 }
 
 impl Attn {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "working" => Some(Attn::Working),
-            "waiting" => Some(Attn::Waiting),
+    /// Map zellij's attention, given as the `as_str()` names of
+    /// `PaneAttention::effective_status()` and `PaneAttention::source`, which
+    /// already account for muting.
+    ///
+    /// "Working" that comes from a shell command (zellij's `track_commands`
+    /// option) is left out: the running-command marker covers that, so the
+    /// working icon stays about coding agents. New output, quiet and idle
+    /// panes get no icon, like in zellij's own tab bar.
+    pub fn from_zellij(status: &str, source: Option<&str>) -> Option<Attn> {
+        match status {
+            "needs_you" => Some(Attn::Waiting),
+            "failed" => Some(Attn::Failed),
             "done" => Some(Attn::Done),
+            "working" => match source {
+                Some("shell_command" | "foreground_process" | "command_pane") => None,
+                _ => Some(Attn::Working),
+            },
             _ => None,
         }
     }
@@ -41,16 +55,31 @@ impl Attn {
             Attn::Working => format!("{}", glyphs.working.yellow()),
             Attn::Waiting => format!("{}", glyphs.waiting.bright_red()),
             Attn::Done => format!("{}", glyphs.done.bright_green()),
+            Attn::Failed => format!("{}", glyphs.failed.red()),
         }
     }
 }
 
+/// The most urgent attention of each tab, from `(tab position, attention)`
+/// for every pane.
+pub fn tab_attention(
+    panes: impl IntoIterator<Item = (usize, Option<Attn>)>,
+) -> BTreeMap<usize, Attn> {
+    let mut tabs: BTreeMap<usize, Attn> = BTreeMap::new();
+    for (tab, attn) in panes {
+        if let Some(attn) = attn {
+            let slot = tabs.entry(tab).or_insert(attn);
+            *slot = (*slot).max(attn);
+        }
+    }
+    tabs
+}
+
 /// Render the tab strip.
 ///
-/// Attention is cleared on the focused tab elsewhere, so the active tab never
-/// carries an attention icon. The running-command marker is different: it still
-/// matters on the tab you are looking at, because it says the command has not
-/// finished yet.
+/// The active tab never carries an attention icon: you are looking at it. The
+/// running-command marker is different: it still matters on the tab you are
+/// looking at, because it says the command has not finished yet.
 pub fn render_tabs(
     tabs: &[TabView],
     attention: &BTreeMap<usize, Attn>,
@@ -105,7 +134,6 @@ pub fn visible_len(s: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::activity::Message;
 
     /// Render, then drop the color codes, so a test reads the text the way a
     /// user sees it. Tests must not switch colors off with
@@ -161,13 +189,10 @@ mod tests {
     /// A tracker with a command drawn in `pane`.
     fn running_in(pane: u32) -> Tracker {
         let mut tracker = Tracker::default();
-        tracker.apply(Message::Command {
-            pane,
-            era: 100,
-            seq: 1,
-            running: true,
-        });
-        tracker.tick();
+        tracker.started(pane);
+        for _ in 0..crate::activity::SHOW_AFTER_TICKS {
+            tracker.tick();
+        }
         tracker
     }
 
@@ -256,6 +281,76 @@ mod tests {
         let attention = BTreeMap::from([(0, Attn::Working)]);
         let out = plain(&tabs(), &attention, &Tracker::default(), &config(&[]));
         assert_eq!(out, " edit ◐  build ");
+    }
+
+    #[test]
+    fn the_active_tab_never_carries_attention() {
+        let attention = BTreeMap::from([(1, Attn::Waiting)]);
+        let out = plain(&tabs(), &attention, &Tracker::default(), &config(&[]));
+        assert_eq!(out, " edit  build ");
+    }
+
+    #[test]
+    fn a_failed_tab_gets_its_glyph() {
+        let attention = BTreeMap::from([(0, Attn::Failed)]);
+        assert_eq!(
+            plain(&tabs(), &attention, &Tracker::default(), &config(&[])),
+            " edit ✗  build "
+        );
+        assert_eq!(
+            plain(
+                &tabs(),
+                &attention,
+                &Tracker::default(),
+                &config(&[("ascii", "true")])
+            ),
+            " edit x  build "
+        );
+    }
+
+    #[test]
+    fn maps_zellij_attention() {
+        assert_eq!(
+            Attn::from_zellij("needs_you", Some("program_status")),
+            Some(Attn::Waiting)
+        );
+        assert_eq!(
+            Attn::from_zellij("needs_you", Some("bell")),
+            Some(Attn::Waiting)
+        );
+        assert_eq!(Attn::from_zellij("failed", None), Some(Attn::Failed));
+        assert_eq!(
+            Attn::from_zellij("done", Some("program_status")),
+            Some(Attn::Done)
+        );
+        assert_eq!(
+            Attn::from_zellij("working", Some("program_status")),
+            Some(Attn::Working)
+        );
+        // A shell command is the marker's job, not the working icon's.
+        for source in ["shell_command", "foreground_process", "command_pane"] {
+            assert_eq!(Attn::from_zellij("working", Some(source)), None);
+        }
+        for status in ["idle", "new_output", "quiet", "something_new"] {
+            assert_eq!(Attn::from_zellij(status, None), None);
+        }
+    }
+
+    #[test]
+    fn a_tab_shows_its_most_urgent_pane() {
+        let tabs = tab_attention([
+            (0, Some(Attn::Working)),
+            (0, Some(Attn::Waiting)),
+            (0, Some(Attn::Done)),
+            (1, Some(Attn::Done)),
+            (1, Some(Attn::Failed)),
+            (2, None),
+            (3, Some(Attn::Working)),
+        ]);
+        assert_eq!(
+            tabs,
+            BTreeMap::from([(0, Attn::Waiting), (1, Attn::Failed), (3, Attn::Working)])
+        );
     }
 
     #[test]

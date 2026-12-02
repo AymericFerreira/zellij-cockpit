@@ -20,7 +20,7 @@ serde_json = { version = "1.0", features = ["std"] }
 colored = "3.0.0"
 
 # Plugin (WASM) only
-zellij-tile = { version = "0.44.3", optional = true }
+zellij-tile = { version = "=0.46.0", optional = true }
 
 # Native helper only
 sysinfo = { version = "0.37.2", optional = true }
