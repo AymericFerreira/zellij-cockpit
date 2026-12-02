@@ -60,3 +60,7 @@ pub mod restart;
 /// The past Claude Code conversations of a folder, for `cockpit-tree`.
 #[cfg(feature = "native")]
 pub mod conversations;
+
+/// `cockpit-setup`: the layout, theme, key and hooks of the README, set up safely.
+#[cfg(feature = "native")]
+pub mod setup;

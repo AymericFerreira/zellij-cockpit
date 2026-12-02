@@ -512,42 +512,42 @@ It tracks commands with its own shell hooks, and has no session tree.
 
 ```bash
 just install
+just setup
 ```
 
-This builds the binaries and copies them to `~/.config/zellij/plugins/`:
-`zellij-cockpit.wasm`, `cockpit-helper`, `cockpit-pr`, `cockpit-tree` and `cockpit-restart`.
-To run `cockpit-restart` by name, link it into a folder on your PATH:
+`just install` builds the binaries and copies them to `~/.config/zellij/plugins/`.
+`just setup` runs `cockpit-setup`, which sets up zellij and Claude Code for you.
+It shows each change as a diff, asks once, and backs up each file before it changes it.
 
-```bash
-ln -s ~/.config/zellij/plugins/cockpit-restart ~/.local/bin/cockpit-restart
-```
+Then start a new zellij session.
+The first time, zellij asks for the bar's permissions: focus the bar and press `y`.
+The bar needs them to run its helper, and to read and switch the tabs.
+The [PR tags](#what-it-shows) also need the [`gh`](https://cli.github.com) CLI, logged in with `gh auth login`.
 
-Then:
+### What setup does
 
-1. **Add the top bar.** Put the `default_tab_template` block from
-   [`assets/layout.kdl`](assets/layout.kdl) into your Zellij config or a layout file.
+- It adds the cockpit layout as `layouts/cockpit.kdl`, and sets `default_layout "cockpit"` in your zellij config.
+  The layout is [`assets/layout.kdl`](assets/layout.kdl): the cockpit bar on top, zellij's status bar at the bottom.
+- It adds the [`cockpit` theme](assets/themes/cockpit.kdl) as `themes/cockpit.kdl`, and sets `theme "cockpit"`.
+  It is zellij's default theme, with pane frames and their titles in your terminal's own colors.
+- It binds `Alt t` to open [`cockpit-tree`](#session-tree) in a floating pane.
+- It merges [`assets/cockpit-hooks.json`](assets/cockpit-hooks.json) into Claude Code's `settings.json`, for the PR tags.
+  It keeps every hook and setting you already have.
+- It links `cockpit-tree` and `cockpit-restart` into `~/.local/bin`, so you can run them by name.
 
-2. **Enable the PR tags (optional).** Merge [`assets/cockpit-hooks.json`](assets/cockpit-hooks.json)
-   into `~/.claude/settings.json`.
-   Merge it, and keep any hooks you already have.
-   The hooks call `cockpit-pr` on `PostToolUse` / `PostToolUseFailure` (Bash) and `Stop`.
-   The PR tags need the [`gh`](https://cli.github.com) CLI, logged in.
+It keeps your own choices.
+When your config already sets another theme, another default layout, or another action on `Alt t`, setup leaves that line alone and says what to do by hand.
+It does not touch a file it cannot parse.
+A second run changes nothing.
+`just setup --dry-run` only shows the changes, and `just setup --yes` applies them without asking.
 
-3. **Make pane titles readable (optional).** `just install` also copies the
-   [`cockpit` theme](assets/themes/cockpit.kdl) to `~/.config/zellij/themes/`.
-   Turn it on in your zellij config:
+Setup finds the zellij config the way zellij does: `ZELLIJ_CONFIG_FILE`, then `ZELLIJ_CONFIG_DIR`, then `~/.config/zellij` or `$XDG_CONFIG_HOME/zellij`.
+It follows `layout_dir` and `theme_dir` in that config, and `CLAUDE_CONFIG_DIR` for Claude Code.
 
-   ```kdl
-   theme "cockpit"
-   ```
-
-   It is zellij's default theme, with pane frames and their titles in your terminal's own colors: its green for the focused pane, its normal text color for the others.
-   zellij's default colors, a dark green and a gray, are hard to read on some dark backgrounds.
-
-   Use `theme`, not `theme_dark`.
-   Some terminals report light mode even with a dark background, for example when macOS is in light mode.
-   zellij then skips `theme_dark` and uses its light theme: pale purple and dark green titles, and dark text in the right-click menu.
-   With `theme`, zellij uses the cockpit theme whatever the terminal reports.
+Use `theme`, not `theme_dark`, if you set the theme yourself.
+Some terminals report light mode even with a dark background, for example when macOS is in light mode.
+zellij then skips `theme_dark` and uses its light theme: pale purple and dark green titles, and dark text in the right-click menu.
+With `theme`, zellij uses the cockpit theme whatever the terminal reports.
 
 The attention icons and the running-command marker need no setup: zellij provides them.
 
@@ -559,14 +559,10 @@ zellij asks again once: focus the bar and press `y`.
 - The attention hooks in `~/.claude/settings.json`: the ones that run `zellij pipe --name "cockpit::attention::..."` on `UserPromptSubmit`, `Notification` and `Stop`.
   Remove them.
   They do no harm, but each one starts a `zellij` process for nothing.
+  `just setup` counts them, but leaves them for you to remove.
 - The line that sources `cockpit-shell.sh` in your `~/.zshrc` or `~/.bashrc`.
   `just install` deletes that file, so a line guarded with `[ -f ... ]` already does nothing.
   You can remove it.
-
-On first run, Zellij prompts to grant the plugin **RunCommands** and
-**ReadApplicationState** permissions.
-Accept them.
-Without them the helper can't run, and the plugin can't read the tabs, the attention state or the running commands.
 
 ### Platform support
 
