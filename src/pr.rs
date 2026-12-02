@@ -196,10 +196,14 @@ pub const STATUS_QUERY: &str = "query($owner: String!, $name: String!, $number: 
     pullRequest(number: $number) {
       state isDraft mergeable reviewDecision
       author { login }
-      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      commits(last: 1) { nodes { commit {
+        committedDate author { user { login } } committer { user { login } }
+        statusCheckRollup { state }
+      } } }
       latestReviews(last: 20) { nodes { state } }
+      reviews(last: 100) { nodes { submittedAt author { login } } }
       reviewThreads(first: 100) { nodes { isResolved } }
-      comments(last: 100) { nodes { author { login __typename } } }
+      comments(last: 100) { nodes { createdAt author { login __typename } } }
     }
   }
 }";
@@ -215,8 +219,8 @@ pub struct PrStatus {
 ///
 /// - CI: `CI…` running, `CI✓` passed, `CI✗` failed.
 /// - Review: `✓approved` or `✗changes`.
-/// - `💬N`: unresolved review threads, plus top-level comments by people other
-///   than the author. Bot comments are left out: bots post a summary on every PR.
+/// - `💬N`: unresolved review threads, plus top-level comments still waiting for
+///   the author. See `waiting_comments`.
 /// - `⚠conflict` and `draft`.
 pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
     let state = pr["state"].as_str()?;
@@ -247,16 +251,10 @@ pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
         _ => {}
     }
 
-    let author = pr["author"]["login"].as_str().unwrap_or("");
     let open_threads = nodes(&pr["reviewThreads"])
         .filter(|t| t["isResolved"].as_bool() == Some(false))
         .count();
-    let comments = nodes(&pr["comments"])
-        .filter(|c| {
-            c["author"]["__typename"].as_str() != Some("Bot")
-                && c["author"]["login"].as_str() != Some(author)
-        })
-        .count();
+    let comments = waiting_comments(pr);
     if open_threads + comments > 0 {
         badges.push(format!("💬{}", open_threads + comments));
     }
@@ -271,6 +269,49 @@ pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
         finished: false,
         badges: badges.join(" "),
     })
+}
+
+/// Top-level comments still waiting for the PR author.
+///
+/// GitHub cannot resolve a top-level comment, so counting all of them would
+/// only grow. A comment counts until the author answers it, after it: with a
+/// commit they wrote or committed, a top-level comment, or a review (a reply in
+/// a review thread is a review too). Comments by the author and by bots never
+/// count: bots post a summary on every PR.
+///
+/// The commit time is its committer date: GitHub no longer reports when a
+/// commit was pushed. A commit made before a comment but pushed after it does
+/// not answer it, so the comment keeps counting. That errs on the safe side.
+fn waiting_comments(pr: &serde_json::Value) -> usize {
+    let author = pr["author"]["login"].as_str().unwrap_or("");
+    let is_author = |c: &serde_json::Value| c["author"]["login"].as_str() == Some(author);
+    let commit = &pr["commits"]["nodes"][0]["commit"];
+    let by_author = ["author", "committer"]
+        .iter()
+        .any(|who| commit[who]["user"]["login"].as_str() == Some(author));
+    let last_commit = time(&commit["committedDate"]).filter(|_| by_author);
+    let last_comment = nodes(&pr["comments"])
+        .filter(|c| is_author(c))
+        .filter_map(|c| time(&c["createdAt"]));
+    let last_review = nodes(&pr["reviews"])
+        .filter(|r| is_author(r))
+        .filter_map(|r| time(&r["submittedAt"]));
+    let answered = last_comment.chain(last_review).chain(last_commit).max();
+    nodes(&pr["comments"])
+        .filter(|c| c["author"]["__typename"].as_str() != Some("Bot") && !is_author(c))
+        // When unsure, the comment counts: better a stale 💬 than a missed one.
+        // So does a comment from the same second as the answer.
+        .filter(|c| match (time(&c["createdAt"]), answered) {
+            (Some(at), Some(answered)) => at >= answered,
+            _ => true,
+        })
+        .count()
+}
+
+/// A GitHub timestamp. `committedDate` keeps the committer's own offset, so
+/// compare parsed times, never the strings.
+fn time(v: &serde_json::Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok()
 }
 
 fn nodes(v: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
@@ -540,6 +581,81 @@ mod tests {
                 badges: "CI✓ 💬2".into()
             }
         );
+    }
+
+    #[test]
+    fn counts_only_comments_the_author_has_not_answered() {
+        let badges = |commit: &str, comments: &[String], reviews: &[String]| {
+            status(&format!(
+                r#"{{"state":"OPEN","author":{{"login":"me"}},
+                    "commits":{{"nodes":[{{"commit":{commit}}}]}},
+                    "comments":{{"nodes":[{}]}},
+                    "reviews":{{"nodes":[{}]}}}}"#,
+                comments.join(","),
+                reviews.join(",")
+            ))
+            .badges
+        };
+        // A commit at `at`, written and committed by `by`.
+        let commit = |at: &str, by: &str| {
+            format!(
+                r#"{{"committedDate":"{at}","author":{{"user":{{"login":"{by}"}}}},
+                    "committer":{{"user":{{"login":"{by}"}}}}}}"#
+            )
+        };
+        let comment = |at: &str, login: &str, kind: &str| {
+            format!(
+                r#"{{"createdAt":"{at}","author":{{"login":"{login}","__typename":"{kind}"}}}}"#
+            )
+        };
+        let alice = |at: &str| comment(at, "alice", "User");
+        let me = |at: &str| comment(at, "me", "User");
+        let review = |at: &str, login: &str| {
+            format!(r#"{{"submittedAt":"{at}","author":{{"login":"{login}"}}}}"#)
+        };
+        let early = commit("2026-12-01T09:00:00Z", "me");
+
+        // Two comments after the last commit: both wait.
+        let two = [alice("2026-12-01T10:00:00Z"), alice("2026-12-01T11:00:00Z")];
+        assert_eq!(badges(&early, &two, &[]), "💬2");
+        // A commit by the author after the first one answers it.
+        assert_eq!(
+            badges(&commit("2026-12-01T10:30:00Z", "me"), &two, &[]),
+            "💬1"
+        );
+        // A commit by someone else answers nothing.
+        assert_eq!(
+            badges(&commit("2026-12-01T12:00:00Z", "bob"), &two, &[]),
+            "💬2"
+        );
+        // So does a commit with no GitHub user behind it.
+        let unknown = r#"{"committedDate":"2026-12-01T12:00:00Z"}"#;
+        assert_eq!(badges(unknown, &two, &[]), "💬2");
+        // A reply by the author after both answers both.
+        let mut replied = two.to_vec();
+        replied.push(me("2026-12-01T12:00:00Z"));
+        assert_eq!(badges(&early, &replied, &[]), "");
+        // So does a review by the author, such as a reply in a review thread,
+        // but not a review by someone else.
+        let late = |login| [review("2026-12-01T12:00:00Z", login)];
+        assert_eq!(badges(&early, &two, &late("me")), "");
+        assert_eq!(badges(&early, &two, &late("alice")), "💬2");
+        // A comment after the reply waits again. Bots never count.
+        let mut again = replied.clone();
+        again.push(alice("2026-12-01T13:00:00Z"));
+        again.push(comment("2026-12-01T13:00:00Z", "ci", "Bot"));
+        assert_eq!(badges(&early, &again, &[]), "💬1");
+        // A comment from the same second as the answer still counts.
+        let same = [alice("2026-12-01T12:00:00Z")];
+        assert_eq!(badges(&early, &same, &late("me")), "💬1");
+        // committedDate keeps the committer's offset: 11:30-05:00 is 16:30Z,
+        // after a comment at 12:00Z, even though "11:30" sorts before "12:00".
+        let offset = commit("2026-12-01T11:30:00-05:00", "me");
+        assert_eq!(badges(&offset, &[alice("2026-12-01T12:00:00Z")], &[]), "");
+        // No date to compare with: the comment counts.
+        assert_eq!(badges("null", &two, &[]), "💬2");
+        let undated = [r#"{"author":{"login":"alice","__typename":"User"}}"#.to_owned()];
+        assert_eq!(badges(&early, &undated, &[]), "💬1");
     }
 
     #[test]
