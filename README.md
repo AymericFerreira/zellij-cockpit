@@ -165,8 +165,9 @@ It refreshes every 2 seconds. Keys:
 | `p` | show or hide the preview |
 | `→` | answer the question the selected pane waits on; `←` goes back |
 | `z` | show or hide the panes idle for more than a day |
+| `/` | filter the panes, see below |
 | `r` | refresh now |
-| `q` or `Esc` | quit |
+| `q` or `Esc` | quit; with a filter, `Esc` clears it first |
 
 The copy goes to the clipboard of the computer you type on, also over SSH.
 It uses the OSC 52 escape sequence, which zellij sends on to your terminal.
@@ -194,6 +195,19 @@ To open PRs on your Mac this way, set it up once:
 
 The tree cannot show a password prompt, so the key must work on its own.
 If something is missing, the footer says what ssh said, and the link is still copied.
+
+`/` filters the tree as you type.
+A pane stays when the text is in its repo name or folder, its session, tab, title or agent name, or one of its PRs: `#441`, `441` or the PR's link.
+Case does not matter.
+The tree keeps the repo line above each pane that stays, with the pane's PR and task lines.
+Panes idle for more than a day show too, under their row, when they match.
+The line at the top still counts every pane, so it still tells you when a pane needs you.
+The footer shows the filter and how many panes match, such as `/zen  3 of 9`.
+`Backspace` edits the filter, `Enter` keeps it and gives the keys back to the tree, and `Esc` clears it.
+Press `/` again to edit a filter you kept.
+While you type, every key goes to the filter: `q` or `o` types a letter, it does not quit or open a PR.
+The filter stays when the tree refreshes.
+Folders match too, so a word like `home` can match almost every pane.
 
 `cockpit-tree --once` prints the tree once and exits. It does the same when its output is not a terminal, for example `cockpit-tree | less`.
 It prints the folded row closed, with its count.
