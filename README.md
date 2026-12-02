@@ -116,9 +116,8 @@ On a narrow window, the preview goes under the tree.
 
 PR links and the http and https links in the preview are clickable, also when the text is cut or wrapped.
 A click opens the browser of the computer you sit at, so it works from a Mac attached over SSH.
-Most terminals open a link with Cmd+click on a Mac and Ctrl+click on Linux.
-zellij takes plain clicks for itself.
-Only plain links get through: http or https, made of printable ASCII.
+Your terminal must support OSC 8 hyperlinks, and decides which click opens one, often Cmd+click on a Mac or Ctrl+click on Linux.
+Only plain links get through: http or https, made of printable ASCII, without `;`.
 zellij links the other URLs it sees on screen on its own.
 
 It refreshes every 2 seconds. Keys:
@@ -135,11 +134,9 @@ It refreshes every 2 seconds. Keys:
 
 The copy goes to the clipboard of the computer you type on, also over SSH.
 It uses the OSC 52 escape sequence, which zellij sends on to your terminal.
-Your terminal must allow it: in iTerm2, turn on "Applications in terminal may access clipboard".
-macOS Terminal does not support it.
+Your terminal must allow it: some ask first, and some have a setting for it.
 If your zellij config sets `copy_command`, zellij runs that command on the computer that runs zellij instead.
 `o` cannot tell which attached terminal pressed it, so from a Mac over SSH, click the link or press `y` instead.
-Without a graphical session, `o` only copies.
 
 `cockpit-tree --once` prints the tree once and exits. It does the same when its output is not a terminal, for example `cockpit-tree | less`.
 

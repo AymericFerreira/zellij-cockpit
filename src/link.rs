@@ -165,22 +165,53 @@ fn fnv1a(text: &str) -> u32 {
 /// redraws the cells that changed, so a link opened in one cell and closed
 /// in another could be left open over other text. The escape sequence takes
 /// no room on the screen, so each cell keeps the width of its text.
+///
+/// zellij reads each screen row on its own. When a row's part of a URL
+/// starts with `http://` or `https://`, only the text zellij takes for a URL
+/// on that row gets the link, see `on_row`. Otherwise zellij would replace
+/// the whole link with one to the cut text.
 pub fn link_cells(buf: &mut Buffer, area: Rect, y: u16, x: u16, x_end: u16, url: &str) {
     if safe_url(url).is_none() || y < area.top() || y >= area.bottom() {
         return;
     }
-    let mut x = x.max(area.left());
     let x_end = x_end.min(area.right());
+    let mut cells = Vec::new(); // (x, width, where its text starts)
+    let mut text = String::new();
+    let mut x = x.max(area.left());
     while x < x_end {
+        let symbol = buf[(x, y)].symbol();
+        let width = symbol.cell_width().max(1);
+        cells.push((x, width, text.len()));
+        text.push_str(symbol);
+        x = x.saturating_add(width);
+    }
+    let keep = on_row(&text);
+    for (x, width, at) in cells {
+        if at >= keep {
+            break;
+        }
         let cell = &mut buf[(x, y)];
-        let width = cell.symbol().cell_width().max(1);
         let text = cell.symbol().to_owned();
         cell.set_symbol(&osc8(url, &text))
             .set_diff_option(CellDiffOption::ForcedWidth(
                 NonZeroU16::new(width).unwrap_or(NonZeroU16::MIN),
             ));
-        x = x.saturating_add(width);
     }
+}
+
+/// How many bytes of `piece`, a row's part of a URL, can carry the link.
+///
+/// When the piece starts with the scheme, zellij takes it for a URL: up to
+/// the first character that ends one, without a last `.,;!?`. zellij keeps
+/// a link only when it covers exactly that text, so the rest of the piece,
+/// like a `?` or an open `(` where the row was cut, stays plain text.
+fn on_row(piece: &str) -> usize {
+    if !piece.starts_with("http://") && !piece.starts_with("https://") {
+        return piece.len();
+    }
+    piece[..url_end(piece, 0)]
+        .trim_end_matches(['.', ',', ';', '!', '?'])
+        .len()
 }
 
 /// The sequence that puts `text` on the clipboard of the terminal.
@@ -377,6 +408,37 @@ mod tests {
         }
         // Nothing changed: nothing is sent.
         assert!(after.diff(&after.clone()).is_empty());
+    }
+
+    /// The text of the cells on row `y` that carry a link.
+    fn linked_text(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol())
+            .filter(|s| s.contains("\x1b]8;"))
+            .map(strip_osc8)
+            .collect()
+    }
+
+    #[test]
+    fn a_cut_url_links_only_what_zellij_takes_on_that_row() {
+        let url = "https://a.io/x?y=1&z=(2)";
+        for (row, linked) in [
+            // The row starts the URL and ends where it was cut.
+            ("https://a.io/x?", "https://a.io/x"),
+            ("https://a.io/x?y=1&z=(", "https://a.io/x?y=1&z="),
+            ("https://a.io/x?y=1&z=(2", "https://a.io/x?y=1&z="),
+            ("https://a.io/x.", "https://a.io/x"),
+            // The whole URL, and a row that goes on with it: all of it.
+            (url, url),
+            ("y=1&z=(2)", "y=1&z=(2)"),
+            ("?", "?"),
+        ] {
+            let area = Rect::new(0, 0, 30, 1);
+            let mut buf = Buffer::empty(area);
+            buf.set_string(0, 0, row, Style::new());
+            link_cells(&mut buf, area, 0, 0, row.len() as u16, url);
+            assert_eq!(linked_text(&buf, 0), linked, "{row:?}");
+        }
     }
 
     #[test]

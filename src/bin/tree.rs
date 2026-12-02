@@ -465,7 +465,9 @@ impl App {
     ///
     /// The copy reaches the clipboard of the computer you type on, also over
     /// SSH. The browser opens where cockpit-tree runs: nothing tells which
-    /// attached terminal pressed the key. Over SSH, click the link instead.
+    /// attached terminal pressed the key, and the panes of a session started
+    /// over SSH have no display variables even when a browser runs here.
+    /// Over SSH, click the link or press `y` instead.
     fn open_pr(&mut self, done: &mpsc::Sender<Done>) {
         let url = match self.pr_url() {
             Ok(url) => url,
@@ -478,10 +480,6 @@ impl App {
             Ok(()) => "copied the link",
             Err(_) => "cannot copy the link",
         };
-        if !can_open() {
-            self.message = Some(format!("{copied}, no screen here to open it on"));
-            return;
-        }
         let done = done.clone();
         std::thread::spawn(move || {
             let message = match open(&url) {
@@ -745,13 +743,6 @@ fn copy(url: &str) -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
     out.write_all(link::osc52(url).as_bytes())?;
     out.flush()
-}
-
-/// A browser can open here: on a Mac, or with a graphical session to show
-/// it in. Without one, `xdg-open` would fail or start a text browser.
-fn can_open() -> bool {
-    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    cfg!(target_os = "macos") || set("WAYLAND_DISPLAY") || set("DISPLAY")
 }
 
 /// Open `url` in the browser. Not through `process::run`: the opener can
