@@ -19,7 +19,8 @@ use zellij_tile::prelude::*;
 
 use zellij_cockpit::activity::{PaneRun, Tracker};
 use zellij_cockpit::bar::{
-    Attn, TabView, fit_title, human_duration, render_tabs, tab_attention, visible_len, window_label,
+    Attn, TabView, fit_title, human_duration, tab_at, tab_attention, tab_chips, visible_len,
+    window_label,
 };
 use zellij_cockpit::config::DisplayConfig;
 use zellij_cockpit::types::{Metrics, ProviderUsage};
@@ -42,6 +43,8 @@ struct State {
     helper_cmd: String,
     got_perms: bool,
     display: DisplayConfig,
+    /// The tabs as last drawn, with their positions, to find the one under a click.
+    drawn_tabs: Vec<(usize, String)>,
 }
 
 register_plugin!(State);
@@ -72,6 +75,8 @@ impl ZellijPlugin for State {
         request_permission(&[
             PermissionType::RunCommands,
             PermissionType::ReadApplicationState,
+            // To switch tabs on a click, like zellij's own tab bar.
+            PermissionType::ChangeApplicationState,
         ]);
         subscribe(&[
             EventType::PermissionRequestResult,
@@ -81,6 +86,7 @@ impl ZellijPlugin for State {
             EventType::PaneUpdate,
             EventType::CommandStarted,
             EventType::CommandFinished,
+            EventType::Mouse,
         ]);
         // NOTE: do not call set_selectable(false) here. The permission prompt is
         // answered by focusing this pane and pressing `y`; a non-selectable pane
@@ -123,6 +129,18 @@ impl ZellijPlugin for State {
                 true
             }
             Event::PaneUpdate(manifest) => self.pane_update(manifest),
+            Event::Mouse(Mouse::LeftClick(_, col)) => {
+                // A click on a tab goes to it. zellij numbers tabs from 1.
+                if let Some(position) = tab_at(&self.drawn_tabs, col)
+                    && self
+                        .tabs
+                        .iter()
+                        .any(|t| t.position == position && !t.active)
+                {
+                    switch_tab_to(position as u32 + 1);
+                }
+                false
+            }
             Event::CommandStarted(PaneId::Terminal(pane), _) => self.activity.started(pane),
             Event::CommandFinished(PaneId::Terminal(pane), _) => self.activity.finished(pane),
             _ => false,
@@ -134,7 +152,12 @@ impl ZellijPlugin for State {
             return;
         }
 
-        let left = self.render_tabs();
+        self.drawn_tabs = self.tab_chips();
+        let left: String = self
+            .drawn_tabs
+            .iter()
+            .map(|(_, chip)| chip.as_str())
+            .collect();
         let left_w = visible_len(&left);
         let sep = format!(" {} ", "|".bright_black());
 
@@ -228,7 +251,7 @@ impl State {
         self.focused_title.get(&active.position).map(String::as_str)
     }
 
-    fn render_tabs(&self) -> String {
+    fn tab_chips(&self) -> Vec<(usize, String)> {
         let tabs: Vec<TabView> = self
             .tabs
             .iter()
@@ -238,7 +261,7 @@ impl State {
                 active: tab.active,
             })
             .collect();
-        render_tabs(
+        tab_chips(
             &tabs,
             &self.attention,
             &self.activity,

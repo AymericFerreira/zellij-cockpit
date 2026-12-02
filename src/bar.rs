@@ -88,8 +88,22 @@ pub fn render_tabs(
     pane_to_tab: &BTreeMap<u32, usize>,
     display: &DisplayConfig,
 ) -> String {
+    tab_chips(tabs, attention, activity, pane_to_tab, display)
+        .into_iter()
+        .map(|(_, chip)| chip)
+        .collect()
+}
+
+/// Each tab as drawn on the bar, with its position, left to right.
+pub fn tab_chips(
+    tabs: &[TabView],
+    attention: &BTreeMap<usize, Attn>,
+    activity: &Tracker,
+    pane_to_tab: &BTreeMap<u32, usize>,
+    display: &DisplayConfig,
+) -> Vec<(usize, String)> {
     let running = &display.glyphs.running;
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts: Vec<(usize, String)> = Vec::new();
     for tab in tabs {
         let busy = display.show_activity && activity.tab_is_busy(tab.position, pane_to_tab);
         if tab.active {
@@ -98,7 +112,7 @@ pub fn render_tabs(
             } else {
                 format!(" {} ", tab.name)
             };
-            parts.push(format!("{}", label.black().on_green().bold()));
+            parts.push((tab.position, format!("{}", label.black().on_green().bold())));
         } else {
             let mut chip = format!(" {}", tab.name.bold());
             if busy {
@@ -108,10 +122,24 @@ pub fn render_tabs(
                 chip.push_str(&format!(" {}", attn.glyph(&display.glyphs)));
             }
             chip.push(' ');
-            parts.push(chip);
+            parts.push((tab.position, chip));
         }
     }
-    parts.join("")
+    parts
+}
+
+/// The position of the tab drawn at column `col`, from the left edge of the
+/// bar, if any.
+pub fn tab_at(chips: &[(usize, String)], col: usize) -> Option<usize> {
+    let mut start = 0;
+    for (position, chip) in chips {
+        let end = start + visible_len(chip);
+        if (start..end).contains(&col) {
+            return Some(*position);
+        }
+        start = end;
+    }
+    None
 }
 
 /// The length of a rate-limit window, as the bar labels it: "5h", "7d",
@@ -460,6 +488,41 @@ mod tests {
     #[test]
     fn visible_len_counts_an_emoji_as_two_columns() {
         assert_eq!(visible_len("💬2"), 3);
+    }
+
+    #[test]
+    fn a_click_finds_the_tab_under_it() {
+        let chips = vec![
+            (0, " ethernetIP ".to_owned()),
+            (1, format!("{}", " UISG ".black().on_green())),
+            (2, " #195 ● ".to_owned()),
+        ];
+        // " ethernetIP " is columns 0 to 11, " UISG " 12 to 17, " #195 ● " 18 to 25.
+        assert_eq!(tab_at(&chips, 0), Some(0));
+        assert_eq!(tab_at(&chips, 11), Some(0));
+        assert_eq!(tab_at(&chips, 12), Some(1));
+        assert_eq!(tab_at(&chips, 25), Some(2));
+        // Past the last tab: the pane title or the metrics.
+        assert_eq!(tab_at(&chips, 26), None);
+        assert_eq!(tab_at(&[], 0), None);
+    }
+
+    #[test]
+    fn the_tabs_are_the_chips_side_by_side() {
+        let display = config(&[]);
+        let pane_to_tab = panes();
+        let activity = Tracker::default();
+        let chips = tab_chips(&tabs(), &BTreeMap::new(), &activity, &pane_to_tab, &display);
+        let joined: String = chips.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(
+            joined,
+            render_tabs(&tabs(), &BTreeMap::new(), &activity, &pane_to_tab, &display)
+        );
+        let positions: Vec<usize> = chips.iter().map(|(p, _)| *p).collect();
+        assert_eq!(
+            positions,
+            tabs().iter().map(|t| t.position).collect::<Vec<_>>()
+        );
     }
 
     #[test]
