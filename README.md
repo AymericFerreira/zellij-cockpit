@@ -117,8 +117,10 @@ work  7 agents · 1 needs you
   The time is real elapsed time: a weekday with a DST change counts 23 or 25 hours.
   Only idle panes fold.
   A pane that needs you, failed, is done or is working stays in view, however old.
-  So does an idle pane with a running subagent or background task.
-  A pane whose idle time zellij does not know never folds, for example after the session restarts.
+  So does an idle pane with a running subagent or background task, and a pane in a state the tree does not know (`?`).
+  After a session restart, zellij forgets when a pane went idle.
+  The tree then uses the time the agent itself reported.
+  A pane with neither time never folds.
 
 Beside the tree, a preview shows the last lines of the selected pane.
 You can read what an agent asks, or the permission it waits for, without jumping to it.

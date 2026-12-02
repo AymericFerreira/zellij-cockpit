@@ -24,6 +24,9 @@ pub enum Status {
     Failed,
     Done,
     Working,
+    /// A state this version does not know, from a newer zellij. It might
+    /// need you, so it never folds.
+    Unknown,
     Idle,
 }
 
@@ -34,7 +37,9 @@ impl Status {
             "Failed" => Status::Failed,
             "Done" => Status::Done,
             "Working" => Status::Working,
-            _ => Status::Idle,
+            // No state at all: zellij has nothing to say about the pane.
+            "Idle" | "" => Status::Idle,
+            _ => Status::Unknown,
         }
     }
 }
@@ -105,6 +110,15 @@ pub fn panes(session: &str, json: &Value, tags: &[PaneTag], now_ms: u64) -> Vec<
                 Some(t) => t.base.clone(),
                 None => p["title"].as_str().unwrap_or("").to_owned(),
             };
+            let status = Status::parse(attention["status"].as_str().unwrap_or(""));
+            let since_ms = match attention["changed_ms"].as_u64() {
+                Some(changed) if changed > 0 => changed,
+                // After a session restart, zellij has no time for a pane that
+                // has not changed since. An idle agent's own report still
+                // says when it went idle.
+                _ if status == Status::Idle => idle_since(p).unwrap_or(0),
+                _ => 0,
+            };
             Some(Pane {
                 session: session.to_owned(),
                 id,
@@ -112,9 +126,9 @@ pub fn panes(session: &str, json: &Value, tags: &[PaneTag], now_ms: u64) -> Vec<
                 title: one_line(&title),
                 cwd: p["pane_cwd"].as_str().unwrap_or("").to_owned(),
                 app,
-                status: Status::parse(attention["status"].as_str().unwrap_or("")),
+                status,
                 text: one_line(attention["text"].as_str().unwrap_or("")),
-                since_ms: attention["changed_ms"].as_u64().unwrap_or(0),
+                since_ms,
                 unseen: attention["seen"].as_bool() == Some(false),
                 tasks,
                 prs: tag.map(|t| t.prs.clone()).unwrap_or_default(),
@@ -137,6 +151,17 @@ fn app(p: &Value) -> Option<String> {
     let program = p["pane_command"].as_str()?.split_whitespace().next()?;
     let name = program.rsplit('/').next()?;
     matches!(name, "claude" | "codex").then(|| name.to_owned())
+}
+
+/// When the pane's agent reported that it went idle, from its own entry in
+/// `program_status`: the one without an id.
+fn idle_since(p: &Value) -> Option<u64> {
+    p["program_status"]
+        .as_array()?
+        .iter()
+        .find(|s| !s["id"].is_string())
+        .filter(|s| s["state"].as_str() == Some("Idle"))?["updated_ms"]
+        .as_u64()
 }
 
 fn one_line(s: &str) -> String {
@@ -307,14 +332,33 @@ pub fn weekday_ms<Tz: TimeZone>(tz: &Tz, from_ms: u64, to_ms: u64) -> u64 {
     total
 }
 
-/// When `day` starts in `tz`, in ms since the epoch. A DST change can skip
-/// midnight: then the day starts at the first time that exists.
+/// When `day` starts in `tz`, in ms since the epoch.
 fn day_start<Tz: TimeZone>(tz: &Tz, day: NaiveDate) -> Option<u64> {
     let midnight = day.and_hms_opt(0, 0, 0)?;
-    (0..=24 * 4)
-        .map(|quarter| midnight + chrono::Duration::minutes(15 * quarter))
-        .find_map(|local| tz.from_local_datetime(&local).earliest())
-        .and_then(|t| u64::try_from(t.timestamp_millis()).ok())
+    if let Some(start) = tz.from_local_datetime(&midnight).earliest() {
+        return u64::try_from(start.timestamp_millis()).ok();
+    }
+    // The clocks jump over midnight, or over the whole day. Then the day
+    // starts at the first instant whose local time is past midnight. A UTC
+    // offset is less than a day, so that instant lies within two days of
+    // midnight read as UTC. Search for it, to the ms.
+    const TWO_DAYS: i64 = 2 * 24 * 60 * 60 * 1000;
+    let wall = midnight.and_utc().timestamp_millis();
+    let past = |ms: i64| {
+        tz.timestamp_millis_opt(ms)
+            .single()
+            .is_some_and(|t| t.naive_local() >= midnight)
+    };
+    let (mut low, mut high) = (wall - TWO_DAYS, wall + TWO_DAYS);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if past(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    u64::try_from(low).ok()
 }
 
 /// "12s", "4m", "3h", "2d".
@@ -558,6 +602,7 @@ fn icon(status: Status) -> (&'static str, Tone) {
         Status::Failed => ("✗", Tone::Red),
         Status::Done => ("✓", Tone::Green),
         Status::Working => ("◐", Tone::Yellow),
+        Status::Unknown => ("?", Tone::Dim),
         Status::Idle => ("·", Tone::Dim),
     }
 }
@@ -570,6 +615,7 @@ fn state_spans(pane: &Pane, now_ms: u64) -> Vec<Span> {
         Status::Done if pane.unseen => ("done, not seen yet", Tone::Green),
         Status::Done => ("done", Tone::Green),
         Status::Working => ("working", Tone::Yellow),
+        Status::Unknown => ("unknown state", Tone::Dim),
         Status::Idle => ("idle", Tone::Dim),
     };
     let mut spans = vec![span(word, tone)];
@@ -690,6 +736,22 @@ mod tests {
             (Status::NeedsYou, "needs approval", true)
         );
         assert_eq!(ago(NOW, p.since_ms), "2m");
+    }
+
+    #[test]
+    fn an_idle_agent_without_a_zellij_time_uses_its_own() {
+        let mut idle = pane_json(1, "/w/a", "Idle", "");
+        idle["attention"]["changed_ms"] = json!(0);
+        idle["program_status"][0]["updated_ms"] = json!(NOW - 5_000);
+        // The same, but its agent does not say it is idle.
+        let mut working = idle.clone();
+        working["id"] = json!(2);
+        working["program_status"][0]["state"] = json!("Working");
+        let mut needs = pane_json(3, "/w/a", "NeedsYou", "");
+        needs["attention"]["changed_ms"] = json!(0);
+        let got = panes("s", &json!([idle, working, needs]), &[], NOW);
+        let since: Vec<u64> = got.iter().map(|p| p.since_ms).collect();
+        assert_eq!(since, vec![NOW - 5_000, 0, 0]);
     }
 
     #[test]
@@ -1173,6 +1235,46 @@ mod tests {
         let sat = at(&skip, (2026, 3, 14), 0, 0);
         let mon = at(&skip, (2026, 3, 16), 0, 0);
         assert_eq!(weekday_ms(&skip, sat, mon), 0);
+    }
+
+    #[test]
+    fn a_skipped_day_counts_nothing() {
+        // Samoa skipped Friday the 30th of December 2011: Thursday ended at
+        // 24:00 at UTC-10, and Saturday began at UTC+14.
+        let samoa = OneSwitch {
+            at_ms: at(&chrono::Utc, (2011, 12, 30), 10, 0) as i64,
+            before: -10 * 3600,
+            after: 14 * 3600,
+        };
+        let thu = at(&samoa, (2011, 12, 29), 0, 0);
+        let mon = at(&samoa, (2012, 1, 2), 0, 0);
+        assert_eq!(weekday_ms(&samoa, thu, mon), 24 * HOUR);
+    }
+
+    #[test]
+    fn a_day_starts_when_its_gap_ends() {
+        // The clocks jump from Monday 0:00 to 1:07: Monday has 22h53m.
+        let odd = OneSwitch {
+            at_ms: at(&chrono::Utc, (2026, 3, 9), 5, 0) as i64,
+            before: EST,
+            after: EST + 67 * 60,
+        };
+        let sat = at(&odd, (2026, 3, 7), 0, 0);
+        let tue = at(&odd, (2026, 3, 10), 0, 0);
+        assert_eq!(weekday_ms(&odd, sat, tue), 23 * HOUR - 7 * 60 * 1000);
+    }
+
+    #[test]
+    fn an_unknown_state_shows_and_never_folds() {
+        let tz = est();
+        let list = json!([pane_json(1, "/w/a", "Snoozing", "")]);
+        let mut pane = panes("s", &list, &[], NOW).remove(0);
+        assert_eq!(pane.status, Status::Unknown);
+        pane.since_ms = at(&tz, MON, 9, 0);
+        assert!(!folds(&pane, at(&tz, WED, 10, 0), &tz));
+        let repos = group(vec![pane], |c| Some(c.to_owned()));
+        let rows = rows(&unfolded(repos), false, false, NOW);
+        assert_eq!(rows[2].text(), "   └─ ? tab 1  title 1");
     }
 
     /// Old panes in three repos, as of Wednesday 10:00. Pane 4 went idle an
