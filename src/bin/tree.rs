@@ -3,9 +3,10 @@
 //!
 //! In a terminal it runs as a TUI that refreshes on its own: move with the
 //! arrows or j/k, Enter jumps to the pane, → answers its question, o opens
-//! a PR, y copies its link, z shows the panes idle for more than a day, q
-//! quits. PR links and the URLs in the preview are clickable. With
-//! `--once`, or when its output is not a terminal, it prints the tree once.
+//! a PR, y copies its link, z shows the panes idle for more than a day, /
+//! filters the panes by what you type, q quits. PR links and the URLs in
+//! the preview are clickable. With `--once`, or when its output is not a
+//! terminal, it prints the tree once.
 //! With `--popup`, a jump also quits, so a floating pane opened by a
 //! shortcut closes once it has done its job.
 //!
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use colored::Colorize;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -268,6 +269,12 @@ struct App {
     /// `→` came before this pane was read: answer once it is, if it is
     /// still the selected one.
     answer_wanted: Option<PaneKey>,
+    /// Show only the panes that match this text. Empty: show them all.
+    filter: String,
+    /// The filter is being typed: every key goes to it.
+    typing: bool,
+    /// How many panes match the filter, and how many there are.
+    matched: (usize, usize),
 }
 
 /// What the preview read from a pane.
@@ -440,7 +447,20 @@ impl App {
                     self.answer_key(key.code, &done);
                     break;
                 }
+                if self.typing {
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        return Ok(());
+                    }
+                    self.filter_key(key);
+                    break;
+                }
                 match key.code {
+                    KeyCode::Esc if !self.filter.is_empty() => {
+                        self.filter.clear();
+                        self.show();
+                    }
                     KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         return Ok(());
@@ -462,6 +482,12 @@ impl App {
                         self.show();
                     }
                     KeyCode::Right | KeyCode::Char('l') => self.start_answer(),
+                    KeyCode::Char('/') => {
+                        // A `→` still waiting for its read would start an
+                        // answer while you type, and a digit would answer.
+                        self.answer_wanted = None;
+                        self.typing = true;
+                    }
                     KeyCode::Char('r') => {
                         let _ = wake.send(());
                     }
@@ -478,12 +504,43 @@ impl App {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let rows = snapshot.rows(self.show_folded);
+        let rows = tree::rows_matching(
+            &snapshot.tree,
+            &self.filter,
+            self.show_folded,
+            snapshot.many_sessions,
+            snapshot.now,
+        );
+        self.matched = (
+            tree::filter(&snapshot.tree, &self.filter).panes().count(),
+            snapshot.tree.panes().count(),
+        );
         let previous = self.target().cloned();
         let at = tree::reselect(&rows, previous.as_ref());
         self.rows = rows;
         self.loaded = true;
         self.list.select(at);
+    }
+
+    /// Keys while typing the filter. Every letter is text, never a command:
+    /// `q` or `o` must not quit or open anything here.
+    fn filter_key(&mut self, key: KeyEvent) {
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Enter => self.typing = false,
+            KeyCode::Esc => {
+                self.typing = false;
+                self.filter.clear();
+            }
+            KeyCode::Backspace => {
+                self.filter.pop();
+            }
+            KeyCode::Char(c) if plain => self.filter.push(c),
+            _ => return,
+        }
+        self.show();
     }
 
     fn target(&self) -> Option<&Target> {
@@ -736,21 +793,70 @@ impl App {
         if let Some(t) = &self.trouble {
             spans.push(Span::styled(format!("{t}   "), Style::new().fg(Color::Red)));
         }
+        if self.typing || !self.filter.is_empty() {
+            spans.extend(self.filter_spans(footer.width as usize / 2));
+        }
         // The short help still fits a floating pane in an 80-column terminal.
+        // The shortest one leaves room for a filter.
         let room = (footer.width as usize).saturating_sub(Line::from(spans.clone()).width());
-        let full = "↑↓ move · enter jump · → answer · o open PR · y copy link · p preview · z folded · r refresh · q quit";
-        let help = if Line::from(full).width() <= room {
-            full
+        let helps: &[&str] = if self.typing {
+            &["enter keep · esc clear"]
         } else {
-            "↑↓ move · enter jump · → answer · o open · y copy · z fold · q quit"
+            &[
+                "↑↓ move · enter jump · → answer · o open PR · y copy link · p preview · z folded · / filter · r refresh · q quit",
+                "↑↓ move · enter jump · → answer · o open · y copy · z fold · / filter · q quit",
+                "↑↓ move · enter jump · / filter · q quit",
+            ]
         };
-        spans.push(Span::styled(help, Style::new().add_modifier(Modifier::DIM)));
+        spans.push(Span::styled(
+            fit_help(helps, room),
+            Style::new().add_modifier(Modifier::DIM),
+        ));
         let text = Line::from(spans);
         frame.render_widget(Paragraph::new(text), footer);
     }
 }
 
 impl App {
+    /// "/zen  3 of 9", with a cursor while you type it. A filter wider than
+    /// `max` columns shows only its end, which is what you type.
+    fn filter_spans(&self, max: usize) -> Vec<Span<'static>> {
+        let text = preview::printable(&self.filter);
+        let mut shown: String = text.chars().rev().take(max.max(2) - 1).collect();
+        shown = shown.chars().rev().collect();
+        if shown.len() < text.len() {
+            shown.replace_range(..shown.chars().next().map_or(0, char::len_utf8), "…");
+        }
+        let (count, all) = self.matched;
+        let mut spans = vec![Span::styled(
+            format!("/{shown}"),
+            Style::new().add_modifier(Modifier::BOLD),
+        )];
+        if self.typing {
+            spans.push(Span::styled(
+                " ",
+                Style::new().add_modifier(Modifier::REVERSED),
+            ));
+        }
+        let count_style = if count == 0 {
+            Style::new().fg(Color::Red)
+        } else {
+            Style::new()
+        };
+        // Before the first read, there is nothing to count yet.
+        if self.loaded {
+            spans.push(Span::styled(format!("  {count} of {all}"), count_style));
+        }
+        if !self.typing {
+            spans.push(Span::styled(
+                " · esc clear",
+                Style::new().add_modifier(Modifier::DIM),
+            ));
+        }
+        spans.push(Span::raw("   "));
+        spans
+    }
+
     /// The last lines of the selected pane, with "tab · repo" on top.
     fn draw_preview(&self, frame: &mut Frame, area: ratatui::layout::Rect, borders: Borders) {
         let dim = Style::new().add_modifier(Modifier::DIM);
@@ -824,6 +930,27 @@ impl App {
             }
         }
     }
+}
+
+/// The first help that fits in `room` columns. When none does, the first
+/// keys of the last one that fit: a key is never cut in half.
+fn fit_help(helps: &[&str], room: usize) -> String {
+    if let Some(help) = helps.iter().find(|h| Line::from(**h).width() <= room) {
+        return (*help).to_owned();
+    }
+    let mut help = String::new();
+    for key in helps.last().into_iter().flat_map(|h| h.split(" · ")) {
+        let longer = if help.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{help} · {key}")
+        };
+        if Line::from(longer.as_str()).width() > room {
+            break;
+        }
+        help = longer;
+    }
+    help
 }
 
 /// The pane's lines at the bottom of `area`, wrapped to its width, with
@@ -1129,4 +1256,18 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_help;
+
+    #[test]
+    fn the_help_fits_without_cutting_a_key() {
+        let helps = ["a long help · with keys", "short · help · q quit"];
+        assert_eq!(fit_help(&helps, 40), "a long help · with keys");
+        assert_eq!(fit_help(&helps, 21), "short · help · q quit");
+        assert_eq!(fit_help(&helps, 20), "short · help");
+        assert_eq!(fit_help(&helps, 4), "");
+    }
 }

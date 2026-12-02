@@ -436,27 +436,8 @@ impl Row {
 /// row. `many_sessions` adds the session name to each pane, which only
 /// matters when there is more than one.
 pub fn rows(tree: &Tree, show_folded: bool, many_sessions: bool, now_ms: u64) -> Vec<Row> {
-    let mut out = Vec::new();
-    let panes: Vec<&Pane> = tree.panes().map(|(_, p)| p).collect();
-    let needs = panes
-        .iter()
-        .filter(|p| p.status == Status::NeedsYou)
-        .count();
-    let agents = if panes.len() == 1 { "agent" } else { "agents" };
-    let mut head = vec![
-        span("work", Tone::Bold),
-        span(format!("  {} {agents}", panes.len()), Tone::Plain),
-    ];
-    if needs > 0 {
-        let verb = if needs == 1 { "needs" } else { "need" };
-        head.push(span(" · ", Tone::Plain));
-        head.push(span(format!("{needs} {verb} you"), Tone::RedBold));
-    }
-    out.push(Row {
-        spans: head,
-        target: None,
-    });
-    if panes.is_empty() {
+    let mut out = vec![head(tree)];
+    if tree.panes().next().is_none() {
         out.push(Row {
             spans: vec![
                 span("└─ ", Tone::Plain),
@@ -491,6 +472,108 @@ pub fn rows(tree: &Tree, show_folded: bool, many_sessions: bool, now_ms: u64) ->
             }
         }
     }
+    out
+}
+
+/// "work  9 agents · 1 needs you".
+fn head(tree: &Tree) -> Row {
+    let (count, needs) = tree.panes().fold((0, 0), |(count, needs), (_, p)| {
+        (count + 1, needs + usize::from(p.status == Status::NeedsYou))
+    });
+    let agents = if count == 1 { "agent" } else { "agents" };
+    let mut spans = vec![
+        span("work", Tone::Bold),
+        span(format!("  {count} {agents}"), Tone::Plain),
+    ];
+    if needs > 0 {
+        let verb = if needs == 1 { "needs" } else { "need" };
+        spans.push(span(" · ", Tone::Plain));
+        spans.push(span(format!("{needs} {verb} you"), Tone::RedBold));
+    }
+    Row {
+        spans,
+        target: None,
+    }
+}
+
+/// The pane holds `query`, ignoring case, in its repo name or folder, its
+/// session, tab, title or agent, or one of its PRs: `#441`, `441` or the
+/// PR's URL. `session/tab` matches too, as the tree shows it with many
+/// sessions. The query is trimmed. An empty one matches every pane.
+pub fn matches(repo: &Repo, pane: &Pane, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    let mut fields = [
+        &repo.name,
+        &repo.path,
+        &pane.cwd,
+        &pane.session,
+        &pane.tab,
+        &pane.title,
+        &pane.app,
+    ]
+    .into_iter()
+    .cloned()
+    .chain([format!("{}/{}", pane.session, pane.tab)])
+    .chain(
+        pane.prs
+            .iter()
+            .flat_map(|pr| [format!("#{}", pr.number), pr.url.clone()]),
+    );
+    fields.any(|field| field.to_lowercase().contains(&query))
+}
+
+/// The tree with only the panes that match `query`, folded or not. A repo
+/// left with no pane goes away.
+pub fn filter(tree: &Tree, query: &str) -> Tree {
+    let keep = |repos: &[Repo]| -> Vec<Repo> {
+        repos
+            .iter()
+            .map(|repo| Repo {
+                panes: repo
+                    .panes
+                    .iter()
+                    .filter(|p| matches(repo, p, query))
+                    .cloned()
+                    .collect(),
+                ..repo.clone()
+            })
+            .filter(|repo| !repo.panes.is_empty())
+            .collect()
+    };
+    Tree {
+        repos: keep(&tree.repos),
+        folded: keep(&tree.folded),
+    }
+}
+
+/// Like `rows`, with only the panes that match `query`. Matching folded panes
+/// show under their row. The head still counts every pane, so a filter never
+/// hides that a pane needs you. An empty query filters nothing.
+pub fn rows_matching(
+    tree: &Tree,
+    query: &str,
+    show_folded: bool,
+    many_sessions: bool,
+    now_ms: u64,
+) -> Vec<Row> {
+    if query.trim().is_empty() {
+        return rows(tree, show_folded, many_sessions, now_ms);
+    }
+    let found = filter(tree, query);
+    if found.panes().next().is_none() {
+        return vec![
+            head(tree),
+            Row {
+                spans: vec![
+                    span("└─ ", Tone::Plain),
+                    span(format!("no pane matches \"{}\"", query.trim()), Tone::Dim),
+                ],
+                target: None,
+            },
+        ];
+    }
+    let mut out = rows(&found, true, many_sessions, now_ms);
+    out[0] = head(tree);
     out
 }
 
@@ -1481,6 +1564,130 @@ mod tests {
         assert_eq!(offset(&rows, Some(7), 4, 40), 0);
         assert_eq!(offset(&rows, None, 4, 6), 4);
         assert_eq!(offset(&[], None, 4, 6), 0);
+    }
+
+    fn texts(rows: &[Row]) -> Vec<String> {
+        rows.iter().map(Row::text).collect()
+    }
+
+    #[test]
+    fn a_filter_ignores_case() {
+        let repos = sample();
+        let zenith = &repos[0];
+        let pane = &zenith.panes[0];
+        for query in [
+            "ZEN",
+            "/W/Zenith",
+            "Tab 3",
+            "TITLE 3",
+            "Claude",
+            "s",
+            "S/tab 3",
+            "  zen ",
+        ] {
+            assert!(matches(zenith, pane, query), "{query}");
+        }
+        assert!(!matches(zenith, pane, "probe"));
+        assert!(!matches(zenith, pane, "zen ith"));
+    }
+
+    #[test]
+    fn a_filter_finds_a_pr_with_or_without_its_hash() {
+        let repos = sample();
+        let (probe, pane) = (&repos[1], &repos[1].panes[0]);
+        for query in ["#9", "9", "pull/9", "GITHUB.COM/O/R"] {
+            assert!(matches(probe, pane, query), "{query}");
+        }
+        // The other repo's panes have no PR.
+        assert!(!matches(&repos[0], &repos[0].panes[0], "#9"));
+        let tree = unfolded(repos.clone());
+        assert_eq!(
+            texts(&rows_matching(&tree, "#9", false, false, NOW)),
+            vec![
+                "work  3 agents · 1 needs you",
+                "└─ probe  /w/probe",
+                "   └─ ✗ tab 2  title 2",
+                "         failed · 2m  claude",
+                "         PR #9 CI✓  https://github.com/o/r/pull/9",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_filter_keeps_the_repo_of_a_matching_pane() {
+        let tree = unfolded(sample());
+        let rows = rows_matching(&tree, "tab 1", false, false, NOW);
+        assert_eq!(
+            texts(&rows),
+            vec![
+                "work  3 agents · 1 needs you",
+                "└─ zenith  /w/zenith",
+                "   └─ · tab 1  title 1",
+                "         idle · 2m  claude",
+            ]
+        );
+        // The selection lands on the matching pane, not on the one that
+        // needs you, which is hidden.
+        let at = reselect(&rows, None).unwrap();
+        assert_eq!(rows[at].target.as_ref().map(|t| t.pane), Some(1));
+        // A selected pane that still matches stays selected.
+        let picked = rows[at].target.clone();
+        let again = rows_matching(&tree, "tab", false, false, NOW);
+        let at = reselect(&again, picked.as_ref()).unwrap();
+        assert_eq!(again[at].target, picked);
+    }
+
+    #[test]
+    fn a_filter_shows_matching_folded_panes() {
+        let (repos, now) = old_panes();
+        let tree = fold(repos, now, &est());
+        // Folded or not, `z` makes no difference.
+        for show in [false, true] {
+            assert_eq!(
+                texts(&rows_matching(&tree, "PROBE", show, false, now)),
+                vec![
+                    "work  5 agents · 1 needs you",
+                    "└─ ▾ 1 idle for more than a day",
+                    "   └─ probe  /w/probe",
+                    "      └─ · tab 3  title 3",
+                    "            idle · 2d  claude",
+                ]
+            );
+        }
+        // A query on both sides: the repo shows in each part.
+        let both = filter(&tree, "zenith");
+        assert_eq!(shape(&both.repos), vec![("zenith".into(), vec![2, 4])]);
+        assert_eq!(shape(&both.folded), vec![("zenith".into(), vec![1])]);
+    }
+
+    #[test]
+    fn a_filter_with_no_match_says_so() {
+        let tree = unfolded(sample());
+        let rows = rows_matching(&tree, " nothing ", false, false, NOW);
+        assert_eq!(
+            texts(&rows),
+            vec![
+                "work  3 agents · 1 needs you",
+                "└─ no pane matches \"nothing\"",
+            ]
+        );
+        assert_eq!(reselect(&rows, None), None);
+        // What you type never reaches the terminal as a control character.
+        let rows = rows_matching(&tree, "\u{1b}[2J", false, false, NOW);
+        assert!(!rows[1].text().chars().any(char::is_control));
+    }
+
+    #[test]
+    fn an_empty_filter_shows_everything() {
+        let (repos, now) = old_panes();
+        let tree = fold(repos, now, &est());
+        for query in ["", "   "] {
+            assert_eq!(
+                rows_matching(&tree, query, false, false, now),
+                rows(&tree, false, false, now)
+            );
+        }
+        assert_eq!(filter(&tree, ""), tree);
     }
 
     #[test]
