@@ -184,6 +184,8 @@ A worktree you deleted still has its conversations.
 They show with `(gone)` when the worktree was inside the repo folder, like the ones Claude Code makes in `.claude/worktrees/`.
 A deleted worktree outside the repo folder cannot be told apart from another repo, so its conversations are not listed.
 What a conversation does after it starts, like a `cd` into a worktree, does not count: only the folder it started in.
+A repo of its own inside the repo folder keeps its conversations, as it keeps its panes.
+A pane outside any git repo lists only the conversations started in its exact folder.
 The work of a subagent in its own worktree is part of the conversation that started it, so resume that one.
 Pick one with `↑` `↓` and `Enter`: a new tab runs `claude --resume <id>` in the folder the conversation started in.
 When that folder is gone, the tab runs in the repo folder.

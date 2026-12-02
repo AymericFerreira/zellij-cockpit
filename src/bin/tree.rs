@@ -1720,21 +1720,23 @@ fn past(path: &str) -> Result<Vec<Conversation>, String> {
     .map(|out| conversations::worktree_paths(&out))
     .unwrap_or_default();
     let projects = home.join(".claude/projects");
-    let mut list = conversations::read(&projects, path, &worktrees, &running)?;
-    // A folder inside the repo can be a repo of its own. Its conversations
-    // go with that repo, as its panes do.
-    let mut roots: HashMap<String, Option<String>> = HashMap::new();
-    list.retain(|c| {
-        let worktree = worktrees.iter().any(|w| conversations::within(&c.cwd, w));
-        if c.gone || c.cwd == path || worktree {
-            return true;
-        }
-        let root = roots
-            .entry(c.cwd.clone())
-            .or_insert_with(|| repo_root(&c.cwd));
-        root.as_deref().is_none_or(|r| r == path)
-    });
-    Ok(list)
+    let list = conversations::read(&projects, path, &worktrees, &running)?;
+    // Each folder is asked once. A folder that is gone is asked about the
+    // nearest folder above it that still exists.
+    let mut roots: HashMap<std::path::PathBuf, Option<String>> = HashMap::new();
+    let root_of = |cwd: &str| {
+        let there = std::path::Path::new(cwd)
+            .ancestors()
+            .find(|p| p.is_dir())?
+            .to_path_buf();
+        roots
+            .entry(there)
+            .or_insert_with_key(|p| repo_root(&p.to_string_lossy()))
+            .clone()
+    };
+    Ok(conversations::without_inner_repos(
+        list, path, &worktrees, root_of,
+    ))
 }
 
 /// One row of the past conversations: how long ago, where it started when
