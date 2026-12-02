@@ -8,7 +8,7 @@ build-all:
 
 [group("build")]
 build-helper:
-    cargo build --release --bin cockpit-helper --bin cockpit-pr --bin cockpit-tree --bin cockpit-restart --features native
+    cargo build --release --bin cockpit-helper --bin cockpit-pr --bin cockpit-tree --bin cockpit-restart --bin cockpit-setup --features native
 
 [group("build")]
 build-plugin:
@@ -27,6 +27,7 @@ dist: build-all
     cp target/wasm32-wasip1/release/zellij-cockpit.wasm \
         target/release/cockpit-helper target/release/cockpit-pr \
         target/release/cockpit-tree target/release/cockpit-restart \
+        target/release/cockpit-setup \
         dist/stage/plugins/
     cp assets/themes/cockpit.kdl dist/stage/themes/
     tar -czf "dist/zellij-cockpit-$host.tar.gz" --owner=0 --group=0 --numeric-owner \
@@ -48,7 +49,7 @@ install: build-all
     mkdir -p "{{plugins_dir}}"
     @# Copy, then rename over the old file: a running cockpit-pr watcher makes a
     @# plain cp fail with "Text file busy", and the rename keeps it running.
-    for f in target/wasm32-wasip1/release/zellij-cockpit.wasm target/release/cockpit-helper target/release/cockpit-pr target/release/cockpit-tree target/release/cockpit-restart; do \
+    for f in target/wasm32-wasip1/release/zellij-cockpit.wasm target/release/cockpit-helper target/release/cockpit-pr target/release/cockpit-tree target/release/cockpit-restart target/release/cockpit-setup; do \
         cp "$f" "{{plugins_dir}}/.$(basename "$f").new" && mv -f "{{plugins_dir}}/.$(basename "$f").new" "{{plugins_dir}}/$(basename "$f")" || exit 1; \
     done
     @# zellij 0.46 tracks commands itself. Removing the old shell script turns a
@@ -58,17 +59,20 @@ install: build-all
     mkdir -p "{{themes_dir}}"
     cp assets/themes/cockpit.kdl "{{themes_dir}}/cockpit.kdl"
     @echo ""
-    @echo "Installed plugin, helper, cockpit-pr, cockpit-tree and cockpit-restart to {{plugins_dir}}"
+    @echo "Installed plugin, helper, cockpit-pr, cockpit-tree, cockpit-restart and cockpit-setup to {{plugins_dir}}"
     @echo "Installed the cockpit theme to {{themes_dir}}"
-    @echo "Next:"
-    @echo "  1. Add the default_tab_template from assets/layout.kdl to your zellij config/layout."
-    @echo "  2. For the PR tags, merge assets/cockpit-hooks.json into ~/.claude/settings.json (keep your existing hooks)."
-    @echo "  3. Optional, for readable pane titles: add theme \"cockpit\" to your zellij config."
+    @echo "Next: run 'just setup'. It shows each change to your zellij and Claude Code config, and asks first."
+
+# Set up the zellij config and the Claude Code hooks: shows a diff, asks once, backs up.
+# `just setup --dry-run` only shows the changes; `just setup --yes` does not ask.
+[group("install")]
+setup *args:
+    "{{plugins_dir}}/cockpit-setup" {{args}}
 
 [group("install")]
 uninstall:
     rm -f "{{themes_dir}}/cockpit.kdl"
-    rm -f "{{plugins_dir}}/zellij-cockpit.wasm" "{{plugins_dir}}/cockpit-helper" "{{plugins_dir}}/cockpit-shell.sh" "{{plugins_dir}}/cockpit-pr" "{{plugins_dir}}/cockpit-tree" "{{plugins_dir}}/cockpit-restart"
+    rm -f "{{plugins_dir}}/zellij-cockpit.wasm" "{{plugins_dir}}/cockpit-helper" "{{plugins_dir}}/cockpit-shell.sh" "{{plugins_dir}}/cockpit-pr" "{{plugins_dir}}/cockpit-tree" "{{plugins_dir}}/cockpit-restart" "{{plugins_dir}}/cockpit-setup"
 
 # Rebuild + install, then hot-reload the bar in the running zellij session (no restart).
 #

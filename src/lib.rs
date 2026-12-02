@@ -61,6 +61,10 @@ pub mod restart;
 #[cfg(feature = "native")]
 pub mod conversations;
 
+/// `cockpit-setup`: the layout, theme, key and hooks of the README, set up safely.
+#[cfg(feature = "native")]
+pub mod setup;
+
 /// The JSON report of `cockpit-tree --json`.
 #[cfg(feature = "native")]
 pub mod export;
