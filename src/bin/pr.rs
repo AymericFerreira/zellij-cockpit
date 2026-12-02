@@ -159,10 +159,7 @@ fn opened() -> bool {
             log(&format!(
                 "{session}/{pane}: cannot save the tag ({e}), undoing the rename"
             ));
-            zellij(
-                &session,
-                &["undo-rename-pane", "--pane-id", &pane.to_string()],
-            );
+            restore(&tag);
             false
         }
     }
@@ -289,15 +286,8 @@ fn refresh() -> Vec<JoinHandle<()>> {
 /// Make the pane show what `tag` says, and save the tag.
 /// A failed rename keeps the old `applied`, so the next refresh tries again.
 fn update_pane(path: &Path, mut tag: PaneTag) {
-    let pane = tag.pane.to_string();
     if tag.prs.is_empty() {
-        // The name the pane had, or no name, so its program's title shows.
-        let restored = if tag.named {
-            rename(&tag.session, tag.pane, &tag.base)
-        } else {
-            zellij(&tag.session, &["undo-rename-pane", "--pane-id", &pane]).is_some()
-        };
-        if restored {
+        if restore(&tag) {
             log(&format!(
                 "{}/{}: all PRs done, name restored",
                 tag.session, tag.pane
@@ -334,6 +324,16 @@ fn tag_files(dir: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
         .collect()
+}
+
+/// Give the pane back what it showed before the tag: its name, or no name,
+/// so its program's title shows again. Returns false if zellij failed.
+fn restore(tag: &PaneTag) -> bool {
+    if tag.named {
+        return rename(&tag.session, tag.pane, &tag.base);
+    }
+    let pane = tag.pane.to_string();
+    zellij(&tag.session, &["undo-rename-pane", "--pane-id", &pane]).is_some()
 }
 
 fn rename(session: &str, pane: u32, name: &str) -> bool {
