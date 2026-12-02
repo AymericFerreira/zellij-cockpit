@@ -29,3 +29,10 @@ pub mod codex;
 
 #[cfg(feature = "native")]
 pub mod pr;
+
+#[cfg(feature = "native")]
+pub mod process;
+
+/// The session tree of `cockpit-tree`.
+#[cfg(feature = "native")]
+pub mod tree;
