@@ -21,10 +21,11 @@ test:
 [group("install")]
 install: build-all
     mkdir -p "{{plugins_dir}}"
-    cp target/wasm32-wasip1/release/zellij-cockpit.wasm "{{plugins_dir}}/"
-    cp target/release/cockpit-helper "{{plugins_dir}}/"
-    cp target/release/cockpit-pr "{{plugins_dir}}/"
-    cp target/release/cockpit-tree "{{plugins_dir}}/"
+    @# Copy, then rename over the old file: a running cockpit-pr watcher makes a
+    @# plain cp fail with "Text file busy", and the rename keeps it running.
+    for f in target/wasm32-wasip1/release/zellij-cockpit.wasm target/release/cockpit-helper target/release/cockpit-pr target/release/cockpit-tree; do \
+        cp "$f" "{{plugins_dir}}/.$(basename "$f").new" && mv -f "{{plugins_dir}}/.$(basename "$f").new" "{{plugins_dir}}/$(basename "$f")" || exit 1; \
+    done
     @# zellij 0.46 tracks commands itself. Removing the old shell script turns a
     @# leftover `[ -f ... ] && . .../cockpit-shell.sh` line in a shell rc into a no-op.
     rm -f "{{plugins_dir}}/cockpit-shell.sh"
