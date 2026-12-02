@@ -375,6 +375,18 @@ Then:
    The hooks call `cockpit-pr` on `PostToolUse` / `PostToolUseFailure` (Bash) and `Stop`.
    The PR tags need the [`gh`](https://cli.github.com) CLI, logged in.
 
+3. **Make pane titles readable (optional).** `just install` also copies the
+   [`cockpit` theme](assets/themes/cockpit.kdl) to `~/.config/zellij/themes/`.
+   Turn it on in your zellij config:
+
+   ```kdl
+   theme_dark "cockpit"
+   ```
+
+   It is zellij's default theme, with pane frames and their titles in your terminal's own colors: its green for the focused pane, its normal text color for the others.
+   zellij's default colors, a dark green and a gray, are hard to read on some dark backgrounds.
+   Your terminal's light theme still uses zellij's `default-light`.
+
 The attention icons and the running-command marker need no setup: zellij provides them.
 
 **Upgrading from a cockpit older than zellij 0.46?** Two old pieces are no longer used:
