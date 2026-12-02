@@ -16,6 +16,19 @@
 //! Claude Code writes the title records again near the end of the file as
 //! the conversation goes on. So only the start and the end of each file are
 //! read: a conversation file can be tens of MB.
+//!
+//! A repo's conversations are not all in one folder. A conversation started
+//! in a git worktree, or in a sub-folder, has the folder of that path. The
+//! folder name cannot tell which repo it belongs to: `-` stands for many
+//! characters, so `repo-old` and `repo/old` give the same name. So each
+//! file is checked by the `cwd` its records hold: the folder Claude Code ran
+//! in. The first one is where the conversation started, as Claude Code
+//! itself reads it. A conversation can `cd` elsewhere later, so later
+//! `cwd`s do not count.
+//!
+//! The transcripts of subagents, in `<id>/subagents/`, are left out:
+//! `claude --resume` takes only a conversation id. Their work is part of the
+//! conversation that started them.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -40,6 +53,23 @@ pub struct Conversation {
     pub title: String,
     /// When the file last changed, in ms since the epoch.
     pub modified_ms: u64,
+    /// The folder it started in: the repo, a worktree, or a sub-folder.
+    pub cwd: String,
+    /// Where it started, short, when that is not the repo folder itself.
+    pub place: Option<String>,
+    /// Its folder is gone, like a deleted worktree.
+    pub gone: bool,
+}
+
+/// The folder a conversation runs in when it is resumed: the one it
+/// started in, or the repo when that one is gone. Claude Code finds the
+/// conversation from any folder, by its id.
+pub fn resume_in<'a>(conversation: &'a Conversation, repo: &'a str) -> &'a str {
+    if conversation.gone {
+        repo
+    } else {
+        &conversation.cwd
+    }
 }
 
 /// Past this, Claude Code cuts the folder name and adds a hash.
@@ -76,6 +106,116 @@ pub fn find_folder<'a>(cwd: &str, names: impl IntoIterator<Item = &'a str>) -> O
         (Some(one), None) => Some(one),
         _ => None,
     }
+}
+
+/// The folders among `names` that can hold conversations of the repo at
+/// `repo`: the exact folder of the repo and of each of its `worktrees`, and
+/// every folder whose name starts like the repo's, for its sub-folders and
+/// deleted worktrees. Some of these are another repo's, like `repo-old`:
+/// `belongs` tells them apart by the `cwd` inside the files.
+pub fn candidates<'a>(repo: &str, worktrees: &[String], names: &'a [String]) -> Vec<&'a str> {
+    let names_str = || names.iter().map(String::as_str);
+    let mut found: Vec<&str> = std::iter::once(repo)
+        .chain(worktrees.iter().map(String::as_str))
+        .filter_map(|path| find_folder(path, names_str()))
+        .collect();
+    let full = project_folder(repo);
+    let start = format!("{}-", &full[..full.len().min(FOLDER_CHARS)]);
+    found.extend(names_str().filter(|n| n.starts_with(&start)));
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// Whether the folder `cwd` is in the repo at `repo`: the repo itself, a
+/// folder inside it, or one of its `worktrees`, wherever they are.
+pub fn belongs(cwd: &str, repo: &str, worktrees: &[String]) -> bool {
+    within(cwd, repo) || worktrees.iter().any(|w| within(cwd, w))
+}
+
+/// `path` is `folder` or inside it. Compares whole names, so `/w/repo-old`
+/// is not inside `/w/repo`.
+pub fn within(path: &str, folder: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    let folder = folder.trim_end_matches('/');
+    path == folder
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Where a conversation started, short, to show beside its title. None for
+/// the repo folder itself. A worktree shows by its folder name, a
+/// sub-folder by its path in the repo.
+pub fn place(cwd: &str, repo: &str, worktrees: &[String]) -> Option<String> {
+    let cwd = cwd.trim_end_matches('/');
+    let repo = repo.trim_end_matches('/');
+    if cwd == repo {
+        return None;
+    }
+    // The longest worktree first: a worktree can be inside the repo folder.
+    let worktree = worktrees
+        .iter()
+        .map(|w| w.trim_end_matches('/'))
+        .filter(|w| *w != repo && within(cwd, w))
+        .max_by_key(|w| w.len());
+    let short = match worktree {
+        Some(w) => {
+            let name = w.rsplit('/').next().unwrap_or(w);
+            format!("{name}{}", &cwd[w.len()..])
+        }
+        None => match cwd.strip_prefix(repo).and_then(|r| r.strip_prefix('/')) {
+            // Claude Code puts its own worktrees there: the name is enough.
+            Some(inside) => inside
+                .strip_prefix(".claude/worktrees/")
+                .unwrap_or(inside)
+                .to_owned(),
+            None => cwd.rsplit('/').next().unwrap_or(cwd).to_owned(),
+        },
+    };
+    Some(cut(&crate::preview::printable(&short), PLACE_CHARS))
+}
+
+/// Places are cut to this many characters.
+pub const PLACE_CHARS: usize = 24;
+
+/// The paths of the worktrees in the output of
+/// `git worktree list --porcelain`. The first one is the main checkout.
+pub fn worktree_paths(porcelain: &str) -> Vec<String> {
+    porcelain
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The folder a conversation started in, from the start (`head`) and the
+/// end (`tail`) of its file: the first `cwd` of its records. When Claude
+/// Code moved the conversation to another folder, with `/cd`, it wrote a
+/// `relocated` record, and the newest one wins.
+pub fn started_in(head: &str, tail: &str) -> Option<String> {
+    let mut first = None;
+    let mut moved = None;
+    for line in head.lines().chain(tail.lines()) {
+        // Most lines hold neither: skip them without parsing.
+        if !line.contains("\"cwd\"") && !line.contains("\"relocatedCwd\"") {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if record["type"].as_str() == Some("relocated")
+            && let Some(cwd) = record["relocatedCwd"].as_str().filter(|c| !c.is_empty())
+        {
+            moved = Some(cwd.to_owned());
+        } else if first.is_none()
+            && let Some(cwd) = record["cwd"].as_str().filter(|c| !c.is_empty())
+        {
+            first = Some(cwd.to_owned());
+        }
+    }
+    moved.or(first)
 }
 
 /// The title of a conversation, from the start (`head`) and the end
@@ -168,19 +308,28 @@ fn cut(text: &str, max: usize) -> String {
     format!("{}…", kept.trim_end())
 }
 
-/// Leave out the conversations in `running`, and put the newest first.
+/// Leave out the conversations in `running`, and put the newest first. An
+/// id found twice, in two folders, is kept once: the newest file.
 pub fn newest_first(mut list: Vec<Conversation>, running: &HashSet<String>) -> Vec<Conversation> {
     list.retain(|c| !running.contains(&c.id));
     list.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then(a.id.cmp(&b.id)));
+    let mut seen = HashSet::new();
+    list.retain(|c| seen.insert(c.id.clone()));
     list
 }
 
-/// The past conversations started in `cwd`, newest first, without the ones
-/// in `running`. `projects` is `~/.claude/projects`. A folder with no
+/// The past conversations of the repo at `repo`, newest first, without the
+/// ones in `running`. `projects` is `~/.claude/projects`. `worktrees` are
+/// the repo's live worktrees, from `git worktree list`. A conversation
+/// counts when it started in the repo folder, in a folder inside it, or in
+/// one of these worktrees. A worktree deleted since counts only when it was
+/// inside the repo folder, like Claude Code's own `.claude/worktrees/`:
+/// nothing else in the files tells which repo it was. A repo with no
 /// conversation yet gives an empty list.
 pub fn read(
     projects: &Path,
-    cwd: &str,
+    repo: &str,
+    worktrees: &[String],
     running: &HashSet<String>,
 ) -> Result<Vec<Conversation>, String> {
     let names: Vec<String> = match std::fs::read_dir(projects) {
@@ -191,46 +340,70 @@ pub fn read(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("cannot read {}: {e}", projects.display())),
     };
-    let Some(folder) = find_folder(cwd, names.iter().map(String::as_str)) else {
-        return Ok(Vec::new());
-    };
-    let dir = projects.join(folder);
-    let entries =
-        std::fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let own = find_folder(repo, names.iter().map(String::as_str));
     let mut list = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
+    for folder in candidates(repo, worktrees, &names) {
+        let dir = projects.join(folder);
+        let in_own = Some(folder) == own;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // The repo's own folder must be readable. Another one, maybe
+            // not even this repo's, is skipped.
+            Err(e) if in_own => return Err(format!("cannot read {}: {e}", dir.display())),
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            if let Some(found) = conversation(&entry, repo, worktrees, running, in_own) {
+                list.push(found);
+            }
         }
-        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        // Only a file, not a link: a link could point anywhere.
-        let Some(meta) = entry.metadata().ok().filter(|m| m.is_file()) else {
-            continue;
-        };
-        if running.contains(id) {
-            continue;
-        }
-        let Ok((head, tail)) = head_and_tail(&path, meta.len()) else {
-            continue;
-        };
-        let Some(title) = title(&head, &tail) else {
-            continue;
-        };
-        let modified_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_millis() as u64);
-        list.push(Conversation {
-            id: id.to_owned(),
-            title,
-            modified_ms,
-        });
     }
     Ok(newest_first(list, running))
+}
+
+/// The conversation in the file `entry`, if it is one of the repo's.
+/// `in_own`: the file is in the repo's own folder, so a file with no `cwd`
+/// at all is the repo's too.
+fn conversation(
+    entry: &std::fs::DirEntry,
+    repo: &str,
+    worktrees: &[String],
+    running: &HashSet<String>,
+    in_own: bool,
+) -> Option<Conversation> {
+    let path = entry.path();
+    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        return None;
+    }
+    let id = path.file_stem().and_then(|s| s.to_str())?;
+    // Only a file, not a link: a link could point anywhere.
+    let meta = entry.metadata().ok().filter(|m| m.is_file())?;
+    if running.contains(id) {
+        return None;
+    }
+    let (head, tail) = head_and_tail(&path, meta.len()).ok()?;
+    let cwd = match started_in(&head, &tail) {
+        Some(cwd) if belongs(&cwd, repo, worktrees) => cwd,
+        // Another folder with the same name, like `/w/repo_old` for
+        // `/w/repo-old`, or one that only `cd`ed into the repo later.
+        Some(_) => return None,
+        None if in_own => repo.to_owned(),
+        None => return None,
+    };
+    let title = title(&head, &tail)?;
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64);
+    Some(Conversation {
+        id: id.to_owned(),
+        title,
+        modified_ms,
+        place: place(&cwd, repo, worktrees),
+        gone: !Path::new(&cwd).is_dir(),
+        cwd,
+    })
 }
 
 /// The start and the end of a file. A small file is read once, as the head.
@@ -397,14 +570,228 @@ mod tests {
 
     #[test]
     fn newest_first_leaves_out_the_running_ones() {
-        let c = |id: &str, ms: u64| Conversation {
+        let running = HashSet::from(["b".to_owned()]);
+        let got = newest_first(vec![at("a", 1), at("b", 3), at("c", 2)], &running);
+        assert_eq!(got, [at("c", 2), at("a", 1)]);
+    }
+
+    fn at(id: &str, ms: u64) -> Conversation {
+        Conversation {
             id: id.into(),
             title: id.into(),
             modified_ms: ms,
+            cwd: "/w/repo".into(),
+            place: None,
+            gone: false,
+        }
+    }
+
+    #[test]
+    fn newest_first_keeps_an_id_once() {
+        let mut old = at("a", 1);
+        old.cwd = "/w/repo/old".into();
+        let got = newest_first(vec![old, at("b", 2), at("a", 3)], &HashSet::new());
+        assert_eq!(got, [at("a", 3), at("b", 2)]);
+    }
+
+    #[test]
+    fn within_compares_whole_names() {
+        assert!(within("/w/repo", "/w/repo"));
+        assert!(within("/w/repo/", "/w/repo"));
+        assert!(within("/w/repo/src", "/w/repo/"));
+        assert!(!within("/w/repo-old", "/w/repo"));
+        assert!(!within("/w/repo_old/x", "/w/repo"));
+        assert!(!within("/w", "/w/repo"));
+    }
+
+    #[test]
+    fn belongs_takes_the_repo_and_its_worktrees() {
+        let worktrees = ["/w/repo".to_owned(), "/w/repo-feat".to_owned()];
+        assert!(belongs(
+            "/w/repo/.claude/worktrees/gone",
+            "/w/repo",
+            &worktrees
+        ));
+        assert!(belongs("/w/repo-feat/src", "/w/repo", &worktrees));
+        assert!(!belongs("/w/repo-old", "/w/repo", &worktrees));
+        assert!(!belongs("/w", "/w/repo", &worktrees));
+    }
+
+    #[test]
+    fn candidates_are_the_exact_folders_and_the_ones_that_start_alike() {
+        let names: Vec<String> = [
+            "-w-repo",
+            "-w-repo-old",
+            "-w-repo--claude-worktrees-gone",
+            "-w-repo-feat",
+            "-w-other-wt",
+            "-w-other",
+            "-w-rep",
+            "-w",
+        ]
+        .map(String::from)
+        .into();
+        let worktrees = ["/w/repo".to_owned(), "/w/other-wt".to_owned()];
+        assert_eq!(
+            candidates("/w/repo", &worktrees, &names),
+            [
+                "-w-other-wt",
+                "-w-repo",
+                "-w-repo--claude-worktrees-gone",
+                "-w-repo-feat",
+                "-w-repo-old",
+            ]
+        );
+    }
+
+    #[test]
+    fn candidates_find_long_names_by_their_cut_start() {
+        let repo = format!("/w/{}", "x".repeat(250));
+        let start = &project_folder(&repo)[..FOLDER_CHARS];
+        let own = format!("{start}-h1");
+        let worktree = format!("{start}-h2");
+        let names = vec![own.clone(), worktree.clone(), "-w-x".to_owned()];
+        assert_eq!(candidates(&repo, &[], &names), [own, worktree]);
+    }
+
+    #[test]
+    fn place_is_short_and_says_where() {
+        let worktrees = [
+            "/w/repo".to_owned(),
+            "/w/repo/.claude/worktrees/theme".to_owned(),
+            "/w/repo-feat".to_owned(),
+        ];
+        let place = |cwd: &str| place(cwd, "/w/repo", &worktrees);
+        assert_eq!(place("/w/repo"), None);
+        assert_eq!(place("/w/repo/"), None);
+        assert_eq!(
+            place("/w/repo/.claude/worktrees/theme"),
+            Some("theme".into())
+        );
+        assert_eq!(place("/w/repo/.claude/worktrees/gone"), Some("gone".into()));
+        assert_eq!(place("/w/repo-feat"), Some("repo-feat".into()));
+        assert_eq!(place("/w/repo-feat/src"), Some("repo-feat/src".into()));
+        assert_eq!(place("/w/repo/src/ui"), Some("src/ui".into()));
+        let long = place(&format!("/w/repo/{}", "a".repeat(40))).unwrap();
+        assert_eq!(long.chars().count(), PLACE_CHARS);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn worktree_paths_reads_the_porcelain_list() {
+        let out = "worktree /w/repo\nHEAD 56c4\nbranch refs/heads/main\n\n\
+                   worktree /w/repo/.claude/worktrees/a b\nHEAD 56c4\nbranch refs/heads/x\nlocked\n\n\
+                   worktree /w/gone\nHEAD 1234\ndetached\nprunable gitdir file points to non-existent location\n";
+        assert_eq!(
+            worktree_paths(out),
+            ["/w/repo", "/w/repo/.claude/worktrees/a b", "/w/gone"]
+        );
+    }
+
+    #[test]
+    fn started_in_is_the_first_cwd_unless_it_moved() {
+        let head = lines(&[
+            json!({"type": "file-history-snapshot"}),
+            json!({"type": "user", "cwd": "/w/repo", "message": {"content": "hi"}}),
+            json!({"type": "user", "cwd": "/w/repo/.claude/worktrees/x"}),
+        ]);
+        assert_eq!(started_in(&head, ""), Some("/w/repo".into()));
+        let tail = lines(&[
+            json!({"type": "relocated", "relocatedCwd": "/w/a"}),
+            json!({"type": "relocated", "relocatedCwd": "/w/b"}),
+            json!({"type": "user", "cwd": "/w/c"}),
+        ]);
+        assert_eq!(started_in(&head, &tail), Some("/w/b".into()));
+        assert_eq!(started_in("", ""), None);
+    }
+
+    #[test]
+    fn read_finds_the_worktrees_and_leaves_out_other_repos() {
+        let root = std::env::temp_dir().join(format!("cockpit-worktrees-{}", std::process::id()));
+        let root_s = root.to_str().unwrap().to_owned();
+        let repo = format!("{root_s}/w/repo");
+        let live = format!("{root_s}/w/repo-feat");
+        let gone = format!("{repo}/.claude/worktrees/old");
+        std::fs::create_dir_all(format!("{repo}/a-b")).unwrap();
+        std::fs::create_dir_all(format!("{repo}/a/b")).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        let projects = root.join("projects");
+        let mut ms = 0;
+        let mut write = |cwd: &str, folder_of: &str, id: &str, extra: &[Value]| {
+            let dir = projects.join(project_folder(folder_of));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut records = vec![json!({"type": "user", "cwd": cwd,
+                                           "message": {"content": format!("in {id}")}})];
+            records.extend_from_slice(extra);
+            let file = dir.join(format!("{id}.jsonl"));
+            std::fs::write(&file, lines(&records)).unwrap();
+            ms += 1_000;
+            File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(ms))
+                .unwrap();
         };
-        let running = HashSet::from(["b".to_owned()]);
-        let got = newest_first(vec![c("a", 1), c("b", 3), c("c", 2)], &running);
-        assert_eq!(got, [c("c", 2), c("a", 1)]);
+        // It started in the repo, then went into worktrees: the repo's.
+        let moved = json!({"type": "user", "cwd": live});
+        write(&repo, &repo, "main", &[moved]);
+        write(&live, &live, "feat", &[]);
+        write(&gone, &gone, "deleted", &[]);
+        write(&format!("{repo}/a-b"), &format!("{repo}/a-b"), "dash", &[]);
+        write(&format!("{repo}/a/b"), &format!("{repo}/a-b"), "slash", &[]);
+        // Another repo whose folder starts alike.
+        let old = format!("{root_s}/w/repo-old");
+        write(&old, &old, "other", &[]);
+        // Another folder with the very same name.
+        let twin = format!("{root_s}/w/repo_old");
+        write(&twin, &old, "twin", &[]);
+        // Started above the repo, then went into it: not the repo's.
+        let into = json!({"type": "user", "cwd": repo});
+        let above = format!("{root_s}/w");
+        write(&above, &above, "above", &[into]);
+        // The same id in two folders: the newest file wins.
+        write(&repo, &repo, "twice", &[]);
+        write(&live, &live, "twice", &[]);
+        // A subagent's transcript is not a conversation to resume.
+        let subagents = projects.join(project_folder(&repo)).join("main/subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        std::fs::write(
+            subagents.join("agent-a1.jsonl"),
+            lines(&[json!({"type": "user", "cwd": gone, "message": {"content": "sub"}})]),
+        )
+        .unwrap();
+        let worktrees = [repo.clone(), live.clone()];
+        let got = read(&projects, &repo, &worktrees, &HashSet::new());
+        let _ = std::fs::remove_dir_all(&root);
+        let got: Vec<(String, String, Option<String>, bool)> = got
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.id, c.cwd, c.place, c.gone))
+            .collect();
+        let row = |id: &str, cwd: &str, place: Option<&str>, gone: bool| {
+            (id.to_owned(), cwd.to_owned(), place.map(String::from), gone)
+        };
+        assert_eq!(
+            got,
+            [
+                row("twice", &live, Some("repo-feat"), false),
+                row("slash", &format!("{repo}/a/b"), Some("a/b"), false),
+                row("dash", &format!("{repo}/a-b"), Some("a-b"), false),
+                row("deleted", &gone, Some("old"), true),
+                row("feat", &live, Some("repo-feat"), false),
+                row("main", &repo, None, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_in_uses_the_repo_when_the_folder_is_gone() {
+        let mut c = at("a", 1);
+        c.cwd = "/w/repo-feat".into();
+        assert_eq!(resume_in(&c, "/w/repo"), "/w/repo-feat");
+        c.gone = true;
+        assert_eq!(resume_in(&c, "/w/repo"), "/w/repo");
     }
 
     #[test]
@@ -445,8 +832,8 @@ mod tests {
         at("new.jsonl", 3_000);
         at("big.jsonl", 2_000);
         let running = HashSet::from(["live".to_owned()]);
-        let got = read(&projects, "/work/repo", &running);
-        let missing = read(&projects, "/work/other", &running);
+        let got = read(&projects, "/work/repo", &[], &running);
+        let missing = read(&projects, "/work/other", &[], &running);
         let _ = std::fs::remove_dir_all(&projects);
         let got: Vec<(String, String, u64)> = got
             .unwrap()
