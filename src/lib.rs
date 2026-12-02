@@ -45,6 +45,10 @@ pub mod preview;
 #[cfg(feature = "native")]
 pub mod link;
 
+/// Where `cockpit-tree` opens a link: here, or on the computer you SSH from.
+#[cfg(feature = "native")]
+pub mod opener;
+
 /// The record and the plan of `cockpit-restart`.
 #[cfg(feature = "native")]
 pub mod restart;

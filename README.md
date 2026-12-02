@@ -159,7 +159,7 @@ It refreshes every 2 seconds. Keys:
 |-----|------|
 | `↑` `↓` or `k` `j` | move between panes and PRs |
 | `Enter` | jump to the pane: zellij switches to its tab, and to its session if needed |
-| `o` | open the selected PR in a browser on the computer that runs zellij, and copy its link |
+| `o` | open the selected PR in a browser, and copy its link: on your Mac when you are attached from it over SSH, on this computer otherwise |
 | `y` | copy the selected PR's link |
 | `p` | show or hide the preview |
 | `→` | answer the question the selected pane waits on; `←` goes back |
@@ -171,7 +171,28 @@ The copy goes to the clipboard of the computer you type on, also over SSH.
 It uses the OSC 52 escape sequence, which zellij sends on to your terminal.
 Your terminal must allow it: some ask first, and some have a setting for it.
 If your zellij config sets `copy_command`, zellij runs that command on the computer that runs zellij instead.
-`o` cannot tell which attached terminal pressed it, so from a Mac over SSH, click the link or press `y` instead.
+
+`o` opens the PR on the computer you sit at.
+It looks at the terminals attached to the session.
+When all of them came over SSH from the same computer, it runs `ssh <that computer> open <url>`, so the PR opens there.
+That computer must be a Mac: `open` is the macOS command that opens a link in the browser.
+Otherwise it opens the PR on the computer that runs zellij: nothing tells which of several terminals pressed the key.
+
+To open PRs on your Mac this way, set it up once:
+
+1. On the Mac, turn on Remote Login: System Settings, General, Sharing, Remote Login.
+2. On the computer that runs zellij, copy your SSH key to the Mac: `ssh-copy-id <mac user>@<mac address>`.
+3. If your user name on the Mac is not the same, add it to `~/.ssh/config` on the computer that runs zellij:
+
+   ```
+   Host <mac address>
+       User <mac user>
+   ```
+
+4. Run `ssh <mac address> true` once by hand, and accept the Mac's host key.
+
+The tree cannot show a password prompt, so the key must work on its own.
+If something is missing, the footer says what ssh said, and the link is still copied.
 
 `cockpit-tree --once` prints the tree once and exits. It does the same when its output is not a terminal, for example `cockpit-tree | less`.
 It prints the folded row closed, with its count.
