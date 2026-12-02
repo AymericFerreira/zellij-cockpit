@@ -350,7 +350,9 @@ fn pr_status(p: &pr::Pr) -> Option<pr::PrStatus> {
 }
 
 /// Refresh in a loop while any pane is tagged. Only one watcher runs at a time:
-/// it holds `.watch` for as long as it lives, and the kernel frees it if it dies.
+/// it holds `.watch` while it refreshes, and the kernel frees it if it dies.
+/// When it finds no tag, it lets go of `.watch` before it looks one last
+/// time, and takes it again if a tag appeared (see `pr::watch_while`).
 fn watch() {
     let Some(dir) = pr::tags_dir() else { return };
     let mut started = false;

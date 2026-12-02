@@ -612,7 +612,11 @@ mod tests {
                 // The tag goes away after one refresh, like a merged PR.
                 ticks.get() == 0
             },
-            || ticks.set(ticks.get() + 1),
+            || {
+                // Only the watcher holding the lock may refresh.
+                assert!(Lock::try_acquire(&path).unwrap().is_none());
+                ticks.set(ticks.get() + 1);
+            },
         );
         assert_eq!(ticks.get(), 1, "the new tag was never refreshed");
         // And the watcher let go of the lock when it stopped.
