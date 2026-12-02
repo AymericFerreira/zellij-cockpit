@@ -107,15 +107,35 @@ mod tests {
     use super::*;
     use crate::activity::Message;
 
-    /// Render without colors, so a test reads the text the way a user sees it.
+    /// Render, then drop the color codes, so a test reads the text the way a
+    /// user sees it. Tests must not switch colors off with
+    /// `colored::control::set_override`: that is global, and tests run in
+    /// parallel, so one test would switch colors back on under another.
     fn plain(
         tabs: &[TabView],
         attention: &BTreeMap<usize, Attn>,
         activity: &Tracker,
         display: &DisplayConfig,
     ) -> String {
-        colored::control::set_override(false);
-        render_tabs(tabs, attention, activity, &panes(), display)
+        strip_colors(&render_tabs(tabs, attention, activity, &panes(), display))
+    }
+
+    /// Drop ANSI escape sequences (`\x1b[ … letter`).
+    fn strip_colors(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
     }
 
     /// Pane 7 lives on tab 0, pane 8 on tab 1.
@@ -240,11 +260,10 @@ mod tests {
 
     #[test]
     fn visible_len_ignores_color_codes() {
-        colored::control::set_override(true);
-        let colored_text = format!("{}", "edit".bold());
-        assert!(colored_text.len() > 4, "should carry escape codes");
-        assert_eq!(visible_len(&colored_text), 4);
-        colored::control::set_override(false);
+        // Bold green "edit", written out: `colored` would only emit codes
+        // when the global override is on.
+        assert_eq!(visible_len("\x1b[1;32medit\x1b[0m"), 4);
+        assert_eq!(strip_colors("\x1b[1;32medit\x1b[0m"), "edit");
     }
 
     #[test]

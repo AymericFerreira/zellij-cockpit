@@ -260,8 +260,8 @@ The parts worth knowing about:
 - **`src/activity.rs`** owns what a hook message means: when a marker appears, when it clears,
   which message wins when two disagree. That logic is invisible when it breaks - a wrong state
   draws nothing at all - so it is tested directly rather than through the bar.
-- **`src/bar.rs`** renders the tab strip. Tests assert the exact text with color turned off, so
-  " edit ▶  build " is checked the way you read it.
+- **`src/bar.rs`** renders the tab strip. Tests strip the color codes from the output and
+  assert the exact text, so " edit ▶  build " is checked the way you read it.
 - **`tests/shell_hooks.sh`** runs zsh and bash under a pty with a stub `zellij` on `PATH`, and
   asserts the pipe names they send. The pty is the point: the hooks send their pipe in the
   background, and a background process that reads the terminal is stopped with `SIGTTIN`. That
