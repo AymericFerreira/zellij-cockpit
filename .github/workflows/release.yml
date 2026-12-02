@@ -40,14 +40,19 @@ jobs:
       # release-please pushes the release PR with GITHUB_TOKEN.
       # GitHub starts no push or pull_request workflow for that push, so CI
       # would never run on the release PR. A workflow_dispatch event is the
-      # exception, so start CI by hand on the PR branch. Its checks then show
-      # on the PR. The output is set only when the PR was opened or changed.
+      # exception, so start CI by hand on the PR branch. Its "report" job
+      # posts the result on the PR as a commit status named "CI".
+      # prs_created is true only when the PR was opened or changed.
+      # jq reads the branch in the shell. fromJSON in `env` failed this step
+      # on an empty output, even on a run where `if` should have skipped it.
       - name: Run CI on the release PR
-        if: steps.release.outputs.pr
+        if: steps.release.outputs.prs_created == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          BRANCH: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
-        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          PR: ${{ steps.release.outputs.pr }}
+        run: |
+          branch="$(jq -r .headBranchName <<< "$PR")"
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
 
   # The tag comes from GITHUB_TOKEN too, so a workflow on tag push would
   # never start. Build the release files here, in the same run.
