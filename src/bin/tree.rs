@@ -6,6 +6,9 @@
 //! `--once`, or when its output is not a terminal, it prints the tree once.
 //! With `--popup`, a jump also quits, so a floating pane opened by a
 //! shortcut closes once it has done its job.
+//!
+//! Beside the tree, a preview shows the last lines of the selected pane, so
+//! you can read what an agent asks without jumping to it. `p` hides it.
 
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
@@ -17,11 +20,12 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use serde_json::Value;
 
 use zellij_cockpit::pr::{self, PaneTag};
+use zellij_cockpit::preview;
 use zellij_cockpit::process;
 use zellij_cockpit::tree::{self, Pane, Repo, Row, Target, Tone};
 
@@ -52,6 +56,7 @@ fn main() {
     let terminal = ratatui::init();
     let app = App {
         popup,
+        preview_on: true,
         ..App::default()
     };
     let result = app.run(terminal);
@@ -236,7 +241,18 @@ struct App {
     /// A jump is running. Only one runs at a time: a second one could land
     /// after the first and leave you on the wrong pane.
     jumping: bool,
+    /// Show the preview of the selected pane.
+    preview_on: bool,
+    /// The pane the preview thread was last asked to read.
+    previewing: Option<PaneKey>,
+    /// The last read of a pane: its useful lines, or why it failed.
+    preview: Option<(PaneKey, Result<Vec<String>, String>)>,
+    /// "tab · repo" for each pane, as the preview's title.
+    about: HashMap<PaneKey, String>,
 }
+
+/// A pane in a zellij session.
+type PaneKey = (String, u32);
 
 /// What a jump or an open reports back to the screen.
 enum Done {
@@ -267,16 +283,54 @@ impl App {
         // Jumping and opening a PR run on threads too, and report back here.
         let (done, results) = mpsc::channel::<Done>();
 
+        // The preview reads the selected pane on its own thread, again on
+        // each refresh, and at once when the selection moves.
+        let (want, wanted) = mpsc::channel::<Option<PaneKey>>();
+        let (read_tx, reads) = mpsc::channel::<(PaneKey, Result<Vec<String>, String>)>();
+        std::thread::spawn(move || {
+            let mut current: Option<PaneKey> = None;
+            loop {
+                match wanted.recv_timeout(REFRESH_EVERY) {
+                    Ok(pane) => current = pane,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                // Only the latest selection matters.
+                while let Ok(pane) = wanted.try_recv() {
+                    current = pane;
+                }
+                if let Some(pane) = &current
+                    && read_tx.send((pane.clone(), read_pane(pane))).is_err()
+                {
+                    return;
+                }
+            }
+        });
+
         loop {
             while let Ok(read) = rx.try_recv() {
                 match read {
                     Ok(snapshot) => {
                         self.trouble = snapshot.errors.first().cloned();
+                        self.about = about(&snapshot.repos);
                         self.show(snapshot.rows());
                     }
                     // Keep the last rows: they are better than nothing.
                     Err(e) => self.trouble = Some(e),
                 }
+            }
+            while let Ok((pane, read)) = reads.try_recv() {
+                if self.previewing.as_ref() == Some(&pane) {
+                    self.preview = Some((pane, read));
+                }
+            }
+            let selected = self
+                .target()
+                .filter(|_| self.preview_on)
+                .map(|t| (t.session.clone(), t.pane));
+            if selected != self.previewing {
+                self.previewing = selected.clone();
+                let _ = want.send(selected);
             }
             while let Ok(result) = results.try_recv() {
                 match result {
@@ -319,6 +373,7 @@ impl App {
                     }
                     KeyCode::Enter => self.jump(&done),
                     KeyCode::Char('o') => self.open_pr(&done),
+                    KeyCode::Char('p') => self.preview_on = !self.preview_on,
                     KeyCode::Char('r') => {
                         let _ = wake.send(());
                     }
@@ -400,6 +455,26 @@ impl App {
         if !self.loaded {
             frame.render_widget(Paragraph::new("reading the zellij sessions…"), body);
         } else {
+            let body = if self.preview_on {
+                // Beside the tree when there is room, under it otherwise.
+                let (tree, side, borders) = if body.width >= 110 {
+                    let [tree, side] = Layout::horizontal([
+                        Constraint::Percentage(55),
+                        Constraint::Percentage(45),
+                    ])
+                    .areas(body);
+                    (tree, side, Borders::LEFT)
+                } else {
+                    let [tree, side] =
+                        Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)])
+                            .areas(body);
+                    (tree, side, Borders::TOP)
+                };
+                self.draw_preview(frame, side, borders);
+                tree
+            } else {
+                body
+            };
             let items: Vec<ListItem> = self
                 .rows
                 .iter()
@@ -415,7 +490,7 @@ impl App {
             let list = List::new(items).highlight_style(Style::new().bg(Color::DarkGray));
             frame.render_stateful_widget(list, body, &mut self.list);
         }
-        let help = "↑↓ move · enter jump · o open PR · r refresh · q quit";
+        let help = "↑↓ move · enter jump · o open PR · p preview · r refresh · q quit";
         let mut spans = Vec::new();
         if let Some(m) = &self.message {
             spans.push(Span::styled(
@@ -430,6 +505,81 @@ impl App {
         let text = Line::from(spans);
         frame.render_widget(Paragraph::new(text), footer);
     }
+}
+
+impl App {
+    /// The last lines of the selected pane, with "tab · repo" on top.
+    fn draw_preview(&self, frame: &mut Frame, area: ratatui::layout::Rect, borders: Borders) {
+        let dim = Style::new().add_modifier(Modifier::DIM);
+        let title = self
+            .previewing
+            .as_ref()
+            .and_then(|pane| self.about.get(pane))
+            .map(|about| format!(" {about} "))
+            .unwrap_or_default();
+        let block = Block::new()
+            .borders(borders)
+            .border_style(dim)
+            .title(Span::styled(
+                title,
+                Style::new().add_modifier(Modifier::BOLD),
+            ));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        // Leave a column between the border and the text.
+        let inner = ratatui::layout::Rect {
+            x: inner.x + 1,
+            width: inner.width.saturating_sub(1),
+            ..inner
+        };
+        let text = match (&self.previewing, &self.preview) {
+            (None, _) => Paragraph::new("select a pane to see its last lines").style(dim),
+            (Some(want), Some((pane, read))) if pane == want => match read {
+                Ok(lines) => {
+                    let rows = preview::bottom(
+                        preview::wrap(lines, inner.width as usize),
+                        inner.height as usize,
+                    );
+                    Paragraph::new(rows.into_iter().map(Line::from).collect::<Vec<_>>())
+                }
+                Err(e) => Paragraph::new(format!("cannot read the pane: {e}"))
+                    .style(Style::new().fg(Color::Red)),
+            },
+            _ => Paragraph::new("reading the pane…").style(dim),
+        };
+        frame.render_widget(text, inner);
+    }
+}
+
+/// "tab · repo" for each pane. Pane titles and tab names come from the
+/// programs in the panes, so control characters are dropped.
+fn about(repos: &[Repo]) -> HashMap<PaneKey, String> {
+    let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+    repos
+        .iter()
+        .flat_map(|repo| {
+            repo.panes.iter().map(move |pane| {
+                (
+                    (pane.session.clone(), pane.id),
+                    clean(&format!("{} · {}", pane.tab, repo.name)),
+                )
+            })
+        })
+        .collect()
+}
+
+/// The screen of a pane, cut to what is worth showing.
+fn read_pane((session, pane): &PaneKey) -> Result<Vec<String>, String> {
+    let pane = format!("terminal_{pane}");
+    let args = [
+        "--session",
+        session.as_str(),
+        "action",
+        "dump-screen",
+        "--pane-id",
+        pane.as_str(),
+    ];
+    process::run("zellij", &args, ZELLIJ_TIMEOUT).map(|screen| preview::screen_lines(&screen))
 }
 
 fn style(tone: Tone) -> Style {

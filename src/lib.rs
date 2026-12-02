@@ -36,3 +36,7 @@ pub mod process;
 /// The session tree of `cockpit-tree`.
 #[cfg(feature = "native")]
 pub mod tree;
+
+/// The pane preview of `cockpit-tree`.
+#[cfg(feature = "native")]
+pub mod preview;

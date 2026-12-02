@@ -109,6 +109,11 @@ work  7 agents · 1 needs you
   A task not updated for an hour is left out: its "working" state outlived the work.
 - **PR lines** come from the [PR tags](#what-it-shows), with the pane's own title instead of the tag.
 
+Beside the tree, a preview shows the last lines of the selected pane.
+You can read what an agent asks, or the permission it waits for, without jumping to it.
+It leaves out Claude Code's input box and the status lines under it, which look the same in every pane.
+On a narrow window, the preview goes under the tree.
+
 It refreshes every 2 seconds. Keys:
 
 | Key | Does |
@@ -116,6 +121,7 @@ It refreshes every 2 seconds. Keys:
 | `↑` `↓` or `k` `j` | move between panes and PRs |
 | `Enter` | jump to the pane: zellij switches to its tab, and to its session if needed |
 | `o` | open the selected PR in the browser |
+| `p` | show or hide the preview |
 | `r` | refresh now |
 | `q` or `Esc` | quit |
 
