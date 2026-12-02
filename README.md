@@ -158,6 +158,84 @@ bind "Alt t" {
 }
 ```
 
+## Restarting a session
+
+Sometimes a zellij session has to restart, for example when a plugin runs out of memory after days of work.
+A restart stops every Claude Code agent in the session.
+`cockpit-restart` brings the conversations back where they were.
+
+```bash
+cockpit-restart                     # show the plan for the session "cockpit", change nothing
+cockpit-restart work                # the same, for the session "work"
+cockpit-restart --go                # restart "cockpit" and reopen its conversations
+cockpit-restart --go --from FILE    # reopen the tabs saved in FILE, if a restart went wrong
+```
+
+Run it from a terminal outside that session: it refuses to restart the session it runs in.
+From another computer, run it in a plain SSH shell.
+
+What it keeps:
+
+- The tabs that run Claude Code, in the same order and with the same names.
+- Each Claude Code pane of these tabs, with its folder and its exact conversation.
+  A tab with two Claude panes gets both back, split in two.
+- The Claude Code version each pane ran.
+  When that version is gone, it uses `claude` from your PATH.
+
+What it cannot keep:
+
+- The running agents stop.
+  Each conversation is resumed with `claude --resume <id>`, so its history is back, but work in progress is not.
+- Panes and tabs without Claude Code are not reopened.
+- Background Claude sessions are not in a pane, so it does not reopen them.
+  The plan lists each one with the command to resume it.
+- The exact pane sizes.
+  zellij splits a tab with two panes in its own way.
+
+How it works:
+
+1. It reads the tabs and panes with `zellij action list-panes --json`.
+2. It finds the Claude Code conversations in `~/.claude/sessions/<pid>.json`, the registry Claude Code keeps of its running sessions.
+   Each process has `ZELLIJ_SESSION_NAME` and `ZELLIJ_PANE_ID` in its environment, which tells the pane it runs in.
+3. It saves a record, then prints the plan.
+   Without `--go`, it stops there.
+4. With `--go`, it kills and deletes the session, then attaches to a new one with your default layout.
+5. A copy of it runs in the background.
+   It waits for the new client, opens each tab with its conversations, then closes the tab of the default layout.
+   Claude Code asks the terminal questions when it starts, so the tabs must open once a client is attached.
+   It writes what it did to a `.log` file next to the record.
+
+The records go to `$XDG_STATE_HOME/cockpit-restart/`, or `~/.local/state/cockpit-restart/` when that is not set.
+Each one is named `<session>-<date>-<time>.json` and looks like this:
+
+```json
+{
+  "version": 1,
+  "session": "cockpit",
+  "saved_at": "2026-12-02T14:05:00-05:00",
+  "tabs": [
+    {
+      "name": "PR hub",
+      "panes": [
+        {
+          "cwd": "/home/me/Work",
+          "id": "5b4b72ba-c090-4d20-aa77-d1598ce5864d",
+          "name": "work-f4",
+          "program": "/home/me/.local/share/mise/installs/claude/2.1.334/claude"
+        }
+      ]
+    }
+  ],
+  "background": [
+    { "id": "9565cdcf-877f-44d6-bfc6-f7bab0b527fb", "name": "API cleanup", "cwd": "/home/me/Work/Zenith" }
+  ]
+}
+```
+
+`tabs` is in order, and the `panes` of a tab go top to bottom, then left to right.
+`id` is the conversation id, `name` is the conversation name, and `program` is the Claude Code binary the pane ran.
+You can edit a record before you pass it to `--from`, for example to leave out a tab.
+
 ## How it works
 
 No always-on daemon.
@@ -247,8 +325,15 @@ It tracks commands with its own shell hooks, and has no session tree.
 just install
 ```
 
-This builds the binaries and copies them to `~/.config/zellij/plugins/`
-(`zellij-cockpit.wasm`, `cockpit-helper` and `cockpit-pr`). Then:
+This builds the binaries and copies them to `~/.config/zellij/plugins/`:
+`zellij-cockpit.wasm`, `cockpit-helper`, `cockpit-pr`, `cockpit-tree` and `cockpit-restart`.
+To run `cockpit-restart` by name, link it into a folder on your PATH:
+
+```bash
+ln -s ~/.config/zellij/plugins/cockpit-restart ~/.local/bin/cockpit-restart
+```
+
+Then:
 
 1. **Add the top bar.** Put the `default_tab_template` block from
    [`assets/layout.kdl`](assets/layout.kdl) into your Zellij config or a layout file.
@@ -338,6 +423,8 @@ The parts worth knowing about:
   a wrong state draws nothing at all - so it is tested directly rather than through the bar.
 - **`src/bar.rs`** renders the tab strip. Tests strip the color codes from the output and
   assert the exact text, so " edit ▶  build " is checked the way you read it.
+- **`src/restart.rs`** builds the record of `cockpit-restart` from fixtures: tab and pane order,
+  plugin panes, panes without Claude, background sessions, and the zellij commands that reopen them.
 
 ## Configuration
 

@@ -56,3 +56,8 @@ required-features = ["native"]
 name = "cockpit-tree"
 path = "src/bin/tree.rs"
 required-features = ["native"]
+
+[[bin]]
+name = "cockpit-restart"
+path = "src/bin/restart.rs"
+required-features = ["native"]
