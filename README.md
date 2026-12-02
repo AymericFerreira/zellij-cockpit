@@ -76,6 +76,7 @@ See [Session tree](#session-tree).
     A review thread stops counting when someone resolves it.
     GitHub cannot resolve a top-level comment, so it stops counting once you push a commit
     or post a comment after it.
+    Once answered, it stays answered, even when someone else pushes a commit after yours.
     Bot comments never count: bots post a summary on every PR.
   - `⚠conflict` for a merge conflict, `draft` for a draft PR
   - several PRs: `#438 CI✓ | #441 CI… · ...`
@@ -406,6 +407,16 @@ The events:
 One refresh can send several events for the same PR, for example `ci_passed` and `ready`.
 The first check of a new PR sends nothing, so tagging a pane does not fire a burst of events.
 
+Each change runs the hook once per PR, even when several panes hold the same PR.
+The JSON then names one pane and lists them all in `panes`.
+
+An event fires when a badge changes between two states GitHub is sure of.
+After a push, GitHub takes a moment to compute whether the PR can merge.
+While it does, it says `UNKNOWN`, and the badges keep the last state GitHub knew.
+So `✓ready` and `⚠conflict` do not blink, and their events do not fire again.
+An event fires again only when its badge really went away and came back.
+For example, `ready` fires again after a push made CI run again and pass.
+
 The JSON:
 
 ```json
@@ -420,7 +431,10 @@ The JSON:
   "session": "work",
   "tab": "Zenith",
   "pane_id": 7,
-  "pane_title": "Fix camera timeout"
+  "pane_title": "Fix camera timeout",
+  "panes": [
+    { "session": "work", "tab": "Zenith", "pane_id": 7, "pane_title": "Fix camera timeout" }
+  ]
 }
 ```
 
@@ -432,6 +446,9 @@ The JSON:
   `tab` is null when zellij did not say.
 - `pane_title` is the pane's own title, without the PR tag.
   It is null when the pane had no title.
+- `panes` lists every pane that holds the PR, sorted by session, then pane id.
+  Each entry has `session`, `tab`, `pane_id` and `pane_title`.
+  The top-level `session`, `tab`, `pane_id` and `pane_title` are the first entry.
 - `repo` is `owner/name`.
 
 New fields may come later.
@@ -593,6 +610,9 @@ Four pieces:
     Only one runs at a time, and it stops by itself once no tag is left.
   - It keeps one small JSON file per tagged pane in `~/.cache/zellij-cockpit/prs/`,
     and logs what it does to `~/.cache/zellij-cockpit/pr.log`.
+    When several panes hold the same PR, each refresh writes the same PR state to all of them.
+    An answer from `gh` that is older than the one already saved is dropped,
+    so two refreshes that ask at the same time cannot bring an old state back.
     PR links can name private repos, so these folders are owner-only (`0700`) and the files `0600`.
   - A file lock covers every change to these files, so hooks that run at the same time do not
     overwrite each other. The `gh` calls run outside the lock.

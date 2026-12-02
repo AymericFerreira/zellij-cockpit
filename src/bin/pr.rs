@@ -203,50 +203,81 @@ fn refresh() -> Vec<JoinHandle<()>> {
 
     // 2. No lock: ask GitHub. These calls are the slow part.
     let mut seen = HashSet::new();
-    let statuses: HashMap<String, pr::PrStatus> = due
+    let answers: HashMap<String, pr::Answer> = due
         .iter()
         .flat_map(|(_, t)| t.prs.iter())
         .filter(|p| seen.insert(p.url.clone()))
         // gh failed: no entry, so the PR keeps its tag and its old badges.
-        .filter_map(|p| Some((p.url.clone(), pr_status(p)?)))
+        .filter_map(|p| Some((p.url.clone(), ask(p)?)))
         .collect();
+    let due: HashSet<PathBuf> = due.into_iter().map(|(path, _)| path).collect();
 
-    // 3. Under the lock again: reload each tag, since `opened` may have added a
-    //    PR meanwhile, check the pane, then rename and save.
+    // 3. Under the lock again: reload the tags, since `opened` or another
+    //    refresh may have changed them meanwhile. Take every tag that holds
+    //    a PR we have news about, due or not: one PR in two panes must send
+    //    each event once (see `pr::apply`). Check the panes, then rename and save.
     let Ok(lock) = pr::Lock::acquire(&dir) else {
         log("cannot take the tag lock");
         return Vec::new();
     };
-    let mut notices = Vec::new();
+    let mut loaded: Vec<(PathBuf, bool)> = Vec::new();
+    let mut tags: Vec<PaneTag> = Vec::new();
+    let mut places: HashMap<String, Vec<pr::Place>> = HashMap::new();
     let mut panes_by_session: HashMap<String, Option<Vec<Value>>> = HashMap::new();
-    for (path, _) in due {
-        let Some(mut tag) = pr::load(&path) else {
+    for path in tag_files(&dir) {
+        let Some(tag) = pr::load(&path) else {
             continue;
         };
+        if !due.contains(&path) && !tag.prs.iter().any(|p| answers.contains_key(&p.url)) {
+            continue;
+        }
         let panes = panes_by_session
             .entry(tag.session.clone())
             .or_insert_with(|| panes(&tag.session));
-        let Some(panes) = panes else {
-            if !session_exists(&tag.session) {
+        // True when zellij showed us the pane, so a rename is safe.
+        let pane_seen = match panes {
+            Some(panes) if title_in(panes, tag.pane).as_deref() != Some(tag.applied.as_str()) => {
+                log(&format!(
+                    "{}/{}: pane gone or renamed, dropping the tag",
+                    tag.session, tag.pane
+                ));
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            Some(_) => true,
+            None if !session_exists(&tag.session) => {
                 log(&format!("{}: session gone, dropping the tag", tag.session));
                 let _ = fs::remove_file(&path);
+                continue;
             }
-            continue;
+            // zellij did not answer. The tag still takes the new PR state,
+            // so it stays in step with the other panes, but the pane waits
+            // for a refresh that can see it.
+            None => false,
         };
-        if title_in(panes, tag.pane).as_deref() != Some(tag.applied.as_str()) {
-            log(&format!(
-                "{}/{}: pane gone or renamed, dropping the tag",
-                tag.session, tag.pane
-            ));
-            let _ = fs::remove_file(&path);
-            continue;
+        let tab = panes.as_deref().and_then(|panes| tab_in(panes, tag.pane));
+        for p in &tag.prs {
+            places
+                .entry(p.url.clone())
+                .or_default()
+                .push(tag.place(tab.as_deref()));
         }
-        let changes = tag.apply(&statuses);
-        for change in &changes {
-            log(&change.log_line());
+        loaded.push((path, pane_seen));
+        tags.push(tag);
+    }
+    let changes = pr::apply(&mut tags, &answers);
+    let mut notices = Vec::new();
+    for change in &changes {
+        log(&change.log_line());
+        let places = places.get(&change.pr.url).map(Vec::as_slice);
+        notices.extend(change.notices(places.unwrap_or_default()));
+    }
+    for ((path, pane_seen), tag) in loaded.into_iter().zip(tags) {
+        if pane_seen {
+            update_pane(&path, tag);
+        } else {
+            save(&path, &tag);
         }
-        notices.extend(tag.notices(tab_in(panes, tag.pane).as_deref(), &changes));
-        update_pane(&path, tag);
     }
     // The hooks run without the lock, so a slow one never holds up a tag.
     drop(lock);
@@ -274,7 +305,11 @@ fn update_pane(path: &Path, mut tag: PaneTag) {
             tag.applied = name;
         }
     }
-    if let Err(e) = pr::save(path, &tag) {
+    save(path, &tag);
+}
+
+fn save(path: &Path, tag: &PaneTag) {
+    if let Err(e) = pr::save(path, tag) {
         log(&format!(
             "{}/{}: cannot save the tag: {e}",
             tag.session, tag.pane
@@ -339,8 +374,10 @@ fn session_exists(session: &str) -> bool {
 }
 
 /// One GraphQL call: state, CI, reviews, threads and comments of a PR.
-fn pr_status(p: &pr::Pr) -> Option<pr::PrStatus> {
+fn ask(p: &pr::Pr) -> Option<pr::Answer> {
     let (owner, name) = p.repo()?;
+    // Taken before the call: of two answers, the one asked for later is newer.
+    let asked_at = now_ms();
     let out = run(
         "gh",
         &[
@@ -361,17 +398,18 @@ fn pr_status(p: &pr::Pr) -> Option<pr::PrStatus> {
         ],
         GH_TIMEOUT,
     )?;
-    let status = serde_json::from_str(&out)
+    let answer = serde_json::from_str(&out)
         .ok()
-        .and_then(|v| pr::summarize(&v));
-    if status.is_none() {
+        .filter(|v| pr::summarize(v, &pr::Known::default()).is_some())
+        .map(|v| pr::Answer { asked_at, pr: v });
+    if answer.is_none() {
         log(&format!(
             "{}: unexpected answer from gh: {}",
             p.url,
             out.trim()
         ));
     }
-    status
+    answer
 }
 
 /// Refresh in a loop while any pane is tagged. Only one watcher runs at a time:
@@ -517,9 +555,13 @@ fn run(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
 }
 
 fn now() -> u64 {
+    now_ms() / 1000
+}
+
+fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
