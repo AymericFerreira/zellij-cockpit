@@ -231,6 +231,7 @@ Folders match too, so a word like `home` can match almost every pane.
 
 `cockpit-tree --once` prints the tree once and exits. It does the same when its output is not a terminal, for example `cockpit-tree | less`.
 It prints the folded row closed, with its count.
+`cockpit-tree --json` prints it as JSON instead, see [JSON for scripts](#json-for-scripts).
 
 To open it in a floating pane with a key, add a binding to your zellij config, for example in `shared_except "locked"`.
 With `--popup`, a jump or a new tab also quits the tree, so the floating pane closes once you are on the pane.
@@ -248,6 +249,127 @@ bind "Alt t" {
         height "90%"
     }
 }
+```
+
+### JSON for scripts
+
+`cockpit-tree --json` prints the tree once as JSON, then exits.
+It is for scripts and assistants, for example to ask "what waits for me?" from a phone.
+It only reads: it never sends keys, jumps, or changes a pane.
+
+`--json --questions` also reads the question each waiting pane shows, with its numbered choices.
+That costs a `zellij action dump-screen` for each pane that needs you, and a second one when a long question scrolled off its screen.
+So it is off by default.
+Without it, every `question` is `null`, and `questions_read` is `false`.
+
+```json
+{
+  "version": 1,
+  "generated_at": "2026-12-02T16:22:50-05:00",
+  "generated_unix": 1796246570,
+  "questions_read": true,
+  "sessions": [{ "name": "work", "read": true, "pane_count": 2 }],
+  "repos": [
+    { "name": "shop", "path": "/home/me/Work/shop", "state": "needs_you", "pane_count": 2, "folded_count": 0 }
+  ],
+  "panes": [
+    {
+      "session": "work", "tab": "api", "tab_position": 0, "pane_id": 0,
+      "title": "Fix the login page", "agent": "claude",
+      "state": "needs_you", "state_text": "needs approval", "unseen": false,
+      "state_since": "2026-12-02T16:22:10-05:00", "state_since_unix": 1796246530, "state_seconds": 40,
+      "cwd": "/home/me/Work/shop-login", "repo_path": "/home/me/Work/shop", "branch": "feature-login",
+      "own_pane": false, "folded": false, "tasks": [],
+      "prs": [
+        {
+          "number": 42, "url": "https://github.com/you/shop/pull/42", "github_repo": "you/shop",
+          "badges": "CI✓ ✓ready 💬1", "checked": true,
+          "ci": "passed", "review": "approved", "ready": true,
+          "conflict": false, "draft": false, "comments": 1
+        }
+      ],
+      "question": {
+        "lines": ["Bash command", "rm -rf build/cache", "Do you want to proceed?"],
+        "choices": [{ "number": 1, "text": "Yes" }, { "number": 2, "text": "No" }],
+        "selected": 1
+      }
+    },
+    {
+      "session": "work", "tab": "docs", "tab_position": 1, "pane_id": 1,
+      "title": "Write the guide", "agent": "claude",
+      "state": "working", "state_text": "working", "unseen": true,
+      "state_since": "2026-12-02T16:22:10-05:00", "state_since_unix": 1796246530, "state_seconds": 40,
+      "cwd": "/home/me/Work/shop", "repo_path": "/home/me/Work/shop", "branch": "main",
+      "own_pane": false, "folded": false,
+      "tasks": [{ "title": "Run the tests", "updated_at": "2026-12-02T16:22:40-05:00", "updated_unix": 1796246560 }],
+      "prs": [], "question": null
+    }
+  ],
+  "errors": []
+}
+```
+
+The fields:
+
+- `version`: the schema version, now 1.
+  It changes only when a field is removed or changes its meaning.
+  New fields can appear without a new version, so ignore the ones you do not know.
+- `generated_at` and `generated_unix`: when the tree was read.
+  Every time comes twice: RFC 3339 with your local offset, and unix seconds.
+- `questions_read`: true when `--questions` read the waiting panes.
+- `sessions`: each zellij session, with its `name`, whether it could be `read`, and its `pane_count` of agent panes.
+- `repos`: each repo once, with its `name`, `path`, the most urgent `state` of its panes, its `pane_count`, and its `folded_count`.
+  A folder outside git is its own repo.
+- `panes`: every agent pane, in the order the tree shows them, the folded ones last.
+  - `session`, `tab`, `tab_position` and `pane_id`.
+    `tab_position` counts from 0, as zellij does.
+  - `title`, without the PR tag that `cockpit-pr` adds.
+  - `agent`: `claude`, `codex`, or the app zellij names.
+  - `state`: `needs_you`, `failed`, `done`, `working`, `idle`, or `unknown` for a state the tree does not know.
+  - `state_text`: why, as zellij says it.
+  - `unseen`: you have not looked at the pane since its state changed.
+  - `state_since`, `state_since_unix` and `state_seconds`: when the state started, and how long ago.
+    They are `null` when zellij does not know.
+  - `cwd`: the pane's folder.
+  - `repo_path`: the `path` of its repo in `repos`.
+    A worktree has the path of its main checkout.
+  - `branch`: the git branch checked out in `cwd`.
+    It is `null` outside git or on a detached HEAD.
+  - `own_pane`: the pane this command runs in, from `ZELLIJ_SESSION_NAME` and `ZELLIJ_PANE_ID`.
+    It is always false outside zellij.
+  - `folded`: idle for more than a day, so the text view hides it under `z`.
+  - `tasks`: its running subagents and background tasks, each with its `title`, `updated_at` and `updated_unix`.
+  - `prs`: its PRs, from `cockpit-pr`, each with its `number`, `url`, and `github_repo` as `owner/name`.
+    `badges` is the text the tree shows.
+    `ci` (`running`, `passed` or `failed`), `review` (`approved` or `changes_requested`), `ready`, `conflict`, `draft` and `comments` say the same as fields.
+    `ready` means approved, and nothing blocks the merge.
+    `comments` counts the open review threads and the comments that wait for the author.
+    All these fields are `null` until `cockpit-pr` got an answer from GitHub.
+    Then `checked` is true, and `ci` or `review` is `null` only when there is no CI or no review decision.
+  - `question`: the numbered question a pane that needs you shows, with `--questions`.
+    `lines` holds its title, the command or the file, and the question.
+    A long command or file is cut after 12 lines, with a `…` line.
+    Each of the `choices` has the `number` to press and its `text`.
+    `selected` is the number the cursor is on.
+    `question` is `null` when the pane shows no numbered question.
+- `errors`: what could not be read, each with its `session`, its `pane_id` when only one pane failed, and a `message`.
+  `session` is `null` when the sessions could not be listed at all.
+  A session that could not be read has no panes in the report.
+
+The exit code is 0 when the tree could be read, even if a session or a pane failed: see `errors`.
+It is 1 when nothing could be read: the sessions cannot be listed, no zellij session runs, or every session failed.
+Even then, the output is one JSON document, with the reason in `errors`.
+
+The panes that wait for an answer, with their question:
+
+```sh
+cockpit-tree --json --questions | jq -r '
+  .panes[] | select(.state == "needs_you")
+  | "\(.session)/\(.tab): \(.title) - \(.question.lines[-1] // .state_text)"'
+```
+
+```
+work/api: Fix the login page - Do you want to proceed?
 ```
 
 ## PR notifications
@@ -661,6 +783,9 @@ The parts worth knowing about:
   assert the exact text, so " edit ▶  build " is checked the way you read it.
 - **`src/pr.rs`** turns badge changes into [notify hook](#pr-notifications) events, and builds the JSON the hook gets.
   Tests check each event, the changes that send nothing, the first check of a PR, and the exact JSON.
+- **`src/export.rs`** builds the JSON of [`cockpit-tree --json`](#json-for-scripts).
+  A test checks the whole JSON of a fixed tree.
+  Another reads back the badges that `pr::summarize` makes, so the two cannot drift apart.
 - **`src/restart.rs`** builds the record of `cockpit-restart` from fixtures: tab and pane order,
   plugin panes, panes without Claude, background sessions, and the zellij commands that reopen them.
 

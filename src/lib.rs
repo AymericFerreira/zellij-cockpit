@@ -60,3 +60,7 @@ pub mod restart;
 /// The past Claude Code conversations of a folder, for `cockpit-tree`.
 #[cfg(feature = "native")]
 pub mod conversations;
+
+/// The JSON report of `cockpit-tree --json`.
+#[cfg(feature = "native")]
+pub mod export;

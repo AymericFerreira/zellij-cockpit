@@ -16,6 +16,10 @@
 //! you can read what an agent asks without jumping to it. `p` hides it.
 //! When the pane waits on a numbered choice, like a permission prompt, `→`
 //! answers it from the tree.
+//!
+//! With `--json`, it prints the tree once as JSON for scripts, and never
+//! changes anything: see `zellij_cockpit::export`. `--questions` also reads
+//! the question of each pane that needs you.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
@@ -51,6 +55,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let once = args.iter().any(|a| a == "--once");
     let popup = args.iter().any(|a| a == "--popup");
+    if let Some(code) = json_mode(&args) {
+        std::process::exit(code);
+    }
     if once || !std::io::stdout().is_terminal() {
         match Reader::default().read() {
             Ok(snapshot) => {
@@ -87,6 +94,8 @@ struct Snapshot {
     now: u64,
     /// Sessions that could not be read this time. Their last panes are kept.
     errors: Vec<String>,
+    /// Each session listed, and why it could not be read.
+    sessions: Vec<zellij_cockpit::export::SessionRead>,
 }
 
 impl Snapshot {
@@ -114,8 +123,14 @@ impl Reader {
         let sessions = sessions()?;
         let mut panes = Vec::new();
         let mut errors = Vec::new();
+        let mut reads = Vec::new();
         for session in &sessions {
-            match session_panes(session, &tags, now) {
+            let read = session_panes(session, &tags, now);
+            reads.push(zellij_cockpit::export::SessionRead {
+                name: session.clone(),
+                error: read.as_ref().err().cloned(),
+            });
+            match read {
                 Ok(read) => {
                     self.last.insert(session.clone(), read.clone());
                     panes.extend(read);
@@ -142,6 +157,7 @@ impl Reader {
             many_sessions: sessions.len() > 1,
             now,
             errors,
+            sessions: reads,
         })
     }
 }
@@ -242,6 +258,107 @@ fn print(rows: &[Row]) {
         out.push('\n');
     }
     let _ = std::io::stdout().write_all(out.as_bytes());
+}
+
+/// `--json` prints the tree once as JSON, see `export`. `--questions` also
+/// reads the dialog of each pane that needs you. Returns the exit code, or
+/// None without `--json`.
+fn json_mode(args: &[String]) -> Option<i32> {
+    let questions = args.iter().any(|a| a == "--questions");
+    if !args.iter().any(|a| a == "--json") {
+        if questions {
+            eprintln!("cockpit-tree: --questions needs --json");
+            return Some(2);
+        }
+        return None;
+    }
+    let (report, code) = json_report(questions);
+    let mut out = serde_json::to_string_pretty(&report).unwrap_or_default();
+    out.push('\n');
+    // A closed pipe, as with `| head`, is fine.
+    let _ = std::io::stdout().write_all(out.as_bytes());
+    Some(code)
+}
+
+/// The report, and the exit code: 1 when nothing could be read.
+fn json_report(questions: bool) -> (zellij_cockpit::export::Report, i32) {
+    use zellij_cockpit::export;
+    let snapshot = match Reader::default().read() {
+        Ok(snapshot) => snapshot,
+        Err(e) => return (export::failed(now_ms(), &chrono::Local, questions, e), 1),
+    };
+    let (dialogs, mut errors) = if questions {
+        let (dialogs, errors) = waiting_dialogs(&snapshot.tree);
+        (Some(dialogs), errors)
+    } else {
+        (None, Vec::new())
+    };
+    let input = export::Input {
+        tree: &snapshot.tree,
+        sessions: &snapshot.sessions,
+        now_ms: snapshot.now,
+        questions: dialogs.as_ref(),
+    };
+    let mut branches: HashMap<String, Option<String>> = HashMap::new();
+    let mut report = export::report(
+        &input,
+        &chrono::Local,
+        |p| own_pane(&p.session, p.id),
+        |cwd| {
+            branches
+                .entry(cwd.to_owned())
+                .or_insert_with(|| branch(cwd))
+                .clone()
+        },
+    );
+    report.errors.append(&mut errors);
+    let none_read = snapshot.sessions.iter().all(|s| s.error.is_some());
+    let code = if !snapshot.sessions.is_empty() && none_read {
+        1
+    } else {
+        0
+    };
+    (report, code)
+}
+
+/// The dialog of each pane that needs you, read with `dump-screen`. A pane
+/// that cannot be read is an error, not a failed report.
+fn waiting_dialogs(
+    tree: &Tree,
+) -> (
+    HashMap<PaneKey, preview::Dialog>,
+    Vec<zellij_cockpit::export::Error>,
+) {
+    let mut dialogs = HashMap::new();
+    let mut errors = Vec::new();
+    for (_, pane) in tree.panes() {
+        if pane.status != tree::Status::NeedsYou {
+            continue;
+        }
+        let key = (pane.session.clone(), pane.id);
+        match dump_pane(&key, false).and_then(|screen| dialog_in(&key, &screen)) {
+            Ok(Some(dialog)) => {
+                dialogs.insert(key, dialog);
+            }
+            Ok(None) => {}
+            Err(e) => errors.push(zellij_cockpit::export::Error {
+                session: Some(pane.session.clone()),
+                pane_id: Some(pane.id),
+                message: format!("cannot read pane {}: {e}", pane.id),
+            }),
+        }
+    }
+    (dialogs, errors)
+}
+
+/// The branch checked out in `cwd`, or None outside git or on a detached
+/// HEAD.
+fn branch(cwd: &str) -> Option<String> {
+    if cwd.is_empty() {
+        return None;
+    }
+    let out = process::run("git", &["-C", cwd, "branch", "--show-current"], GIT_TIMEOUT).ok()?;
+    Some(out.trim().to_owned()).filter(|b| !b.is_empty())
 }
 
 #[derive(Default)]
