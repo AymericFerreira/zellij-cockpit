@@ -60,6 +60,10 @@ pub struct Known {
     /// The CI state (`statusCheckRollup.state`) of that commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<String>,
+    /// The last time the PR author answered the comments, as RFC 3339.
+    /// See `waiting_comments`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<String>,
 }
 
 impl Known {
@@ -621,7 +625,7 @@ pub fn summarize(pr: &serde_json::Value, before: &Known) -> Option<PrStatus> {
             ..Default::default()
         });
     }
-    let known = known_now(pr, before);
+    let mut known = known_now(pr, before);
     let mut badges: Vec<String> = Vec::new();
 
     let ci = known.ci.as_deref();
@@ -642,7 +646,8 @@ pub fn summarize(pr: &serde_json::Value, before: &Known) -> Option<PrStatus> {
     let open_threads = nodes(&pr["reviewThreads"])
         .filter(|t| t["isResolved"].as_bool() == Some(false))
         .count();
-    let comments = waiting_comments(pr);
+    let (comments, answered) = waiting_comments(pr, known.answered.as_deref());
+    known.answered = answered.map(|t| t.to_rfc3339());
     if open_threads + comments > 0 {
         badges.push(format!("💬{}", open_threads + comments));
     }
@@ -666,9 +671,10 @@ pub fn summarize(pr: &serde_json::Value, before: &Known) -> Option<PrStatus> {
 /// - `mergeable` and `mergeStateStatus` say `UNKNOWN` while GitHub computes
 ///   them. A missing field counts as unknown too.
 /// - `statusCheckRollup` is null when the commit has no check at all. That is
-///   true for a new commit, before its checks start. But a commit that already
-///   had a CI state cannot lose it, so for the same commit, a null keeps the
-///   old state.
+///   normal for a new commit, before its checks start. GitHub does not say
+///   that a commit can lose its CI state for a moment. But if it ever does,
+///   `CI✗` must not come back as a new failure, so for the same commit, a
+///   null keeps the old state.
 ///
 /// The other fields we read (`state`, `isDraft`, `reviewDecision`, reviews,
 /// threads and comments) have no unknown value.
@@ -692,6 +698,7 @@ fn known_now(pr: &serde_json::Value, before: &Known) -> Known {
         merge_state: fresh("mergeStateStatus", &before.merge_state),
         commit: oid,
         ci,
+        answered: before.answered.clone(),
     }
 }
 
@@ -757,7 +764,16 @@ fn ready_to_merge(pr: &serde_json::Value, known: &Known) -> bool {
 /// The commit time is its committer date: GitHub no longer reports when a
 /// commit was pushed. A commit made before a comment but pushed after it does
 /// not answer it, so the comment keeps counting. That errs on the safe side.
-fn waiting_comments(pr: &serde_json::Value) -> usize {
+///
+/// An answer stays an answer. `answered_before` is the last answer time we
+/// saw, and the answer time never goes back. Without it, the count could go
+/// up with no new comment: when someone else pushes on top of the author's
+/// commit, or when the author's answer drops out of the last 100 comments.
+/// Returns the count and the answer time to keep.
+fn waiting_comments(
+    pr: &serde_json::Value,
+    answered_before: Option<&str>,
+) -> (usize, Option<chrono::DateTime<chrono::FixedOffset>>) {
     let author = pr["author"]["login"].as_str().unwrap_or("");
     let is_author = |c: &serde_json::Value| c["author"]["login"].as_str() == Some(author);
     let commit = &pr["commits"]["nodes"][0]["commit"];
@@ -771,8 +787,13 @@ fn waiting_comments(pr: &serde_json::Value) -> usize {
     let last_review = nodes(&pr["reviews"])
         .filter(|r| is_author(r))
         .filter_map(|r| time(&r["submittedAt"]));
-    let answered = last_comment.chain(last_review).chain(last_commit).max();
-    nodes(&pr["comments"])
+    let before = answered_before.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+    let answered = last_comment
+        .chain(last_review)
+        .chain(last_commit)
+        .chain(before)
+        .max();
+    let count = nodes(&pr["comments"])
         .filter(|c| c["author"]["__typename"].as_str() != Some("Bot") && !is_author(c))
         // When unsure, the comment counts: better a stale 💬 than a missed one.
         // So does a comment from the same second as the answer.
@@ -780,7 +801,8 @@ fn waiting_comments(pr: &serde_json::Value) -> usize {
             (Some(at), Some(answered)) => at >= answered,
             _ => true,
         })
-        .count()
+        .count();
+    (count, answered)
 }
 
 /// A GitHub timestamp. `committedDate` keeps the committer's own offset, so
@@ -1688,6 +1710,43 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_once_answered_stays_answered() {
+        // Alice comments at 10:00. The author answers with a commit at 10:30.
+        let answer = |at: u64, commit_by: &str, commit_at: &str| Answer {
+            asked_at: at,
+            pr: serde_json::json!({
+                "state": "OPEN",
+                "author": {"login": "me"},
+                "commits": {"nodes": [{"commit": {
+                    "oid": format!("{commit_by}-{commit_at}"),
+                    "committedDate": commit_at,
+                    "author": {"user": {"login": commit_by}},
+                    "committer": {"user": {"login": commit_by}},
+                }}]},
+                "comments": {"nodes": [{
+                    "createdAt": "2026-12-01T10:00:00Z",
+                    "author": {"login": "alice", "__typename": "User"},
+                }]},
+            }),
+        };
+        let p = checked("💬1");
+        let mut tags = [tag_with(1, [p.clone()])];
+        let log = apply(
+            &mut tags,
+            &answers(&[(&p, answer(1, "me", "2026-12-01T10:30:00Z"))]),
+        );
+        assert_eq!(log[0].badges, "");
+        // Bob pushes a commit on top. The last commit is no longer the
+        // author's, but alice's comment was still answered at 10:30.
+        let log = apply(
+            &mut tags,
+            &answers(&[(&p, answer(2, "bob", "2026-12-01T11:00:00Z"))]),
+        );
+        assert!(log.is_empty(), "{log:?}");
+        assert_eq!(tags[0].prs[0].badges, "");
+    }
+
+    #[test]
     fn known_values_round_trip_and_old_tags_load() {
         let mut p = checked("CI✓ ✓ready");
         p.asked_at = 7;
@@ -1696,6 +1755,7 @@ mod tests {
             merge_state: Some("CLEAN".into()),
             commit: Some("c1".into()),
             ci: Some("SUCCESS".into()),
+            answered: Some("2026-12-01T10:30:00+00:00".into()),
         };
         let back: Pr = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(back, p);

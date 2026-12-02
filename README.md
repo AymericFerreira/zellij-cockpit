@@ -76,6 +76,7 @@ See [Session tree](#session-tree).
     A review thread stops counting when someone resolves it.
     GitHub cannot resolve a top-level comment, so it stops counting once you push a commit
     or post a comment after it.
+    Once answered, it stays answered, even when someone else pushes a commit after yours.
     Bot comments never count: bots post a summary on every PR.
   - `⚠conflict` for a merge conflict, `draft` for a draft PR
   - several PRs: `#438 CI✓ | #441 CI… · ...`
