@@ -1,132 +1,149 @@
-//! Which panes are running a foreground shell command.
+//! Which panes are running a shell command, from zellij's own pane state.
 //!
-//! The shell hooks (`assets/cockpit-shell.sh`) pipe a message around every
-//! command. This module owns what those messages mean; the plugin only feeds
-//! them in and asks which tabs are busy.
+//! zellij 0.46 tracks the command in each pane (`command_state`) and tells
+//! plugins when one starts or finishes. This module decides which of those
+//! the bar marks. The plugin feeds it plain data, so it is tested natively.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// One pane's foreground-command state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Activity {
-    /// Which shell is talking: its start time. A pane has one shell at a time,
-    /// so a different era simply means a new shell, and whatever it says is the
-    /// truth - eras are never compared. Ranking them would let one bad value (a
-    /// clock jump, a stray message) silence the pane for good.
-    pub era: u64,
-    /// That shell's command counter. The hooks fire in the background, so pipes
-    /// from the same shell can arrive out of order; an older seq is dropped.
-    pub seq: u64,
+/// A command must still run at this many refreshes before it is drawn, so
+/// short commands never make the bar blink. It also gives a coding agent the
+/// time to report its state, so starting one never flashes the marker.
+pub const SHOW_AFTER_TICKS: u8 = 2;
+
+/// What the plugin reads from zellij about one terminal pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PaneRun {
+    /// zellij sees a command running in the pane.
     pub running: bool,
-    /// Only drawn once it has survived a refresh. Commands that finish inside
-    /// one tick never draw, so the bar doesn't flicker on every `ls`.
-    pub shown: bool,
+    /// That command is a coding agent, which reports its own state.
+    pub agent: bool,
 }
 
-/// A parsed `cockpit::activity::…` message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Message {
-    /// `<start|end>::<pane_id>::<era>::<seq>`
-    Command {
-        pane: u32,
-        era: u64,
-        seq: u64,
+impl PaneRun {
+    /// Build it from zellij's fields:
+    /// - `running`: `command_state.phase` is Running.
+    /// - `started_ms`: `command_state.running.started_ms`.
+    /// - `remembered`: `attention.remembered` is set. zellij keeps it while the
+    ///   program in the pane reports its state, and drops it when it exits.
+    /// - `reported_ms`: the `updated_ms` of each `program_status` record.
+    ///
+    /// A command is an agent when zellij remembers a reporter, or when a status
+    /// record changed after the command started: then the command (or what it
+    /// started) is what reports. The second rule still holds after
+    /// `zellij action mark-pane-seen`, which drops `remembered` from an idle
+    /// agent. Records left behind by an agent that exited are older than the
+    /// next command, so that command still gets its marker.
+    pub fn new(
         running: bool,
-    },
-    /// `reset` - drop every marker. The escape hatch for a stuck bar.
-    Reset,
-}
-
-impl Message {
-    /// Parse what follows `cockpit::activity::` in the pipe name.
-    pub fn parse(rest: &str) -> Option<Self> {
-        if rest.trim() == "reset" {
-            return Some(Message::Reset);
-        }
-        let mut parts = rest.split("::");
-        let (state, pane, era, seq) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-        let running = match state {
-            "start" => true,
-            "end" => false,
-            _ => return None,
-        };
-        Some(Message::Command {
-            pane: pane.trim().parse().ok()?,
-            era: era.trim().parse().ok()?,
-            seq: seq.trim().parse().ok()?,
+        started_ms: Option<u64>,
+        remembered: bool,
+        reported_ms: impl IntoIterator<Item = u64>,
+    ) -> PaneRun {
+        let reported_since_start =
+            started_ms.is_some_and(|started| reported_ms.into_iter().any(|at| at >= started));
+        PaneRun {
             running,
-        })
+            agent: remembered || reported_since_start,
+        }
     }
 }
 
-/// Every pane the shell hooks have told us about.
+#[derive(Clone, Copy, Debug, Default)]
+struct Entry {
+    run: PaneRun,
+    /// Refreshes this command has survived, up to `SHOW_AFTER_TICKS`.
+    ticks: u8,
+}
+
+impl Entry {
+    fn busy(&self) -> bool {
+        self.run.running && !self.run.agent && self.ticks >= SHOW_AFTER_TICKS
+    }
+}
+
+/// Every terminal pane zellij has told us about.
 #[derive(Default, Debug)]
 pub struct Tracker {
-    panes: BTreeMap<u32, Activity>,
+    panes: BTreeMap<u32, Entry>,
 }
 
 impl Tracker {
-    /// Apply a message. Returns whether the drawn bar has to change now.
-    pub fn apply(&mut self, message: Message) -> bool {
-        let (pane, era, seq, running) = match message {
-            Message::Reset => {
-                let had_marker = self.panes.values().any(|a| a.running && a.shown);
-                self.panes.clear();
-                return had_marker;
+    /// The full picture, from a pane update. Panes not listed are gone.
+    /// Returns whether the drawn bar has to change.
+    pub fn sync(&mut self, panes: impl IntoIterator<Item = (u32, PaneRun)>) -> bool {
+        self.changes(|tracker| {
+            let old = std::mem::take(&mut tracker.panes);
+            for (pane, run) in panes {
+                // A command that was already running keeps its count.
+                let ticks = match old.get(&pane) {
+                    Some(e) if e.run.running && run.running => e.ticks,
+                    _ => 0,
+                };
+                tracker.panes.insert(pane, Entry { run, ticks });
             }
-            Message::Command {
+        })
+    }
+
+    /// zellij says a command started in `pane`. It is not known to be an agent
+    /// yet: an agent reports soon after it starts, and the pane update that
+    /// follows says so.
+    pub fn started(&mut self, pane: u32) -> bool {
+        self.changes(|tracker| {
+            tracker.panes.insert(
                 pane,
-                era,
-                seq,
-                running,
-            } => (pane, era, seq, running),
-        };
-
-        // Within one shell, a late pipe from an older command must not
-        // resurrect it. Across shells, the newcomer always wins.
-        let previous = self.panes.get(&pane).copied();
-        if previous.is_some_and(|p| p.era == era && seq < p.seq) {
-            return false;
-        }
-        let was_shown = previous.is_some_and(|p| p.running && p.shown);
-        self.panes.insert(
-            pane,
-            Activity {
-                era,
-                seq,
-                running,
-                shown: false,
-            },
-        );
-        // Starting draws nothing yet (`tick` decides); ending has to repaint if
-        // the marker was up.
-        was_shown && !running
+                Entry {
+                    run: PaneRun {
+                        running: true,
+                        agent: false,
+                    },
+                    ticks: 0,
+                },
+            );
+        })
     }
 
-    /// One refresh went by. A command still running is now worth drawing.
-    /// Returns whether anything became visible.
-    pub fn tick(&mut self) -> bool {
-        let mut changed = false;
-        for activity in self.panes.values_mut() {
-            if activity.running && !activity.shown {
-                activity.shown = true;
-                changed = true;
+    /// zellij says the command in `pane` finished.
+    pub fn finished(&mut self, pane: u32) -> bool {
+        self.changes(|tracker| {
+            if let Some(entry) = tracker.panes.get_mut(&pane) {
+                entry.run.running = false;
+                entry.ticks = 0;
             }
-        }
-        changed
+        })
     }
 
-    /// Forget panes that no longer exist, so a pane closed mid-command does not
-    /// leave its tab marked.
-    pub fn retain_panes(&mut self, exists: impl Fn(u32) -> bool) {
-        self.panes.retain(|pane, _| exists(*pane));
+    /// One refresh went by.
+    pub fn tick(&mut self) -> bool {
+        self.changes(|tracker| {
+            for entry in tracker.panes.values_mut() {
+                if entry.run.running {
+                    entry.ticks = (entry.ticks + 1).min(SHOW_AFTER_TICKS);
+                }
+            }
+        })
     }
 
-    /// Is a command running in any pane of this tab?
+    /// Is a shell command running in any pane of this tab?
     pub fn tab_is_busy(&self, tab: usize, pane_to_tab: &BTreeMap<u32, usize>) -> bool {
         self.panes
             .iter()
-            .any(|(pane, a)| a.running && a.shown && pane_to_tab.get(pane) == Some(&tab))
+            .any(|(pane, e)| e.busy() && pane_to_tab.get(pane) == Some(&tab))
+    }
+
+    fn busy_panes(&self) -> BTreeSet<u32> {
+        self.panes
+            .iter()
+            .filter(|(_, e)| e.busy())
+            .map(|(pane, _)| *pane)
+            .collect()
+    }
+
+    /// Run `change`, and say whether the set of busy panes moved.
+    fn changes(&mut self, change: impl FnOnce(&mut Tracker)) -> bool {
+        let before = self.busy_panes();
+        change(self);
+        before != self.busy_panes()
     }
 }
 
@@ -134,144 +151,105 @@ impl Tracker {
 mod tests {
     use super::*;
 
-    fn cmd(pane: u32, era: u64, seq: u64, running: bool) -> Message {
-        Message::Command {
-            pane,
-            era,
-            seq,
-            running,
-        }
-    }
+    const SHELL: PaneRun = PaneRun {
+        running: true,
+        agent: false,
+    };
+    const AGENT: PaneRun = PaneRun {
+        running: true,
+        agent: true,
+    };
+    const IDLE: PaneRun = PaneRun {
+        running: false,
+        agent: false,
+    };
 
-    fn one_pane_on_tab_0() -> BTreeMap<u32, usize> {
-        BTreeMap::from([(7, 0)])
-    }
-
-    fn busy(tracker: &Tracker) -> bool {
-        tracker.tab_is_busy(0, &one_pane_on_tab_0())
-    }
-
-    #[test]
-    fn parses_both_message_shapes() {
-        assert_eq!(
-            Message::parse("start::7::100::3"),
-            Some(cmd(7, 100, 3, true))
-        );
-        assert_eq!(
-            Message::parse("end::7::100::4"),
-            Some(cmd(7, 100, 4, false))
-        );
-        assert_eq!(Message::parse("reset"), Some(Message::Reset));
+    fn busy(tracker: &Tracker) -> Vec<u32> {
+        tracker.busy_panes().into_iter().collect()
     }
 
     #[test]
-    fn rejects_malformed_messages() {
-        for bad in [
-            "start::7::100",      // no seq: the pre-era format
-            "sleep::7::100::3",   // not a state
-            "start::abc::100::3", // pane is not a number
-            "start::7::era::3",   // era is not a number
-            "start::7::100::seq", // seq is not a number
-            "start::-1::100::3",  // pane is not unsigned
-            "",                   // nothing at all
-            "resetting::7::1::1", // reset is exact, not a prefix
-        ] {
-            assert_eq!(Message::parse(bad), None, "{bad:?} should not parse");
-        }
+    fn a_command_shows_after_two_refreshes() {
+        let mut t = Tracker::default();
+        assert!(!t.started(7));
+        assert!(!t.tick());
+        assert!(busy(&t).is_empty(), "one refresh is not enough");
+        assert!(t.tick(), "the second refresh draws it");
+        assert_eq!(busy(&t), vec![7]);
+        assert!(t.finished(7), "finishing has to repaint");
+        assert!(busy(&t).is_empty());
     }
 
     #[test]
-    fn a_command_draws_only_after_it_survives_a_refresh() {
-        let mut tracker = Tracker::default();
-        assert!(!tracker.apply(cmd(7, 100, 1, true)));
-        assert!(!busy(&tracker), "must not draw before the first tick");
-        assert!(tracker.tick());
-        assert!(busy(&tracker));
+    fn a_short_command_never_shows() {
+        let mut t = Tracker::default();
+        t.started(7);
+        t.tick();
+        assert!(!t.finished(7));
+        assert!(!t.tick());
+        assert!(busy(&t).is_empty());
     }
 
     #[test]
-    fn a_command_that_ends_within_one_tick_never_draws() {
-        let mut tracker = Tracker::default();
-        tracker.apply(cmd(7, 100, 1, true));
-        assert!(!tracker.apply(cmd(7, 100, 2, false)));
-        assert!(!tracker.tick(), "nothing is running, nothing to reveal");
-        assert!(!busy(&tracker));
+    fn an_agent_never_shows() {
+        let mut t = Tracker::default();
+        t.started(7);
+        t.tick();
+        // The agent reported, and zellij sent a pane update.
+        t.sync([(7, AGENT)]);
+        t.tick();
+        t.tick();
+        assert!(busy(&t).is_empty());
     }
 
     #[test]
-    fn ending_a_drawn_command_clears_the_marker_and_repaints() {
-        let mut tracker = Tracker::default();
-        tracker.apply(cmd(7, 100, 1, true));
-        tracker.tick();
-        assert!(tracker.apply(cmd(7, 100, 2, false)), "must repaint");
-        assert!(!busy(&tracker));
+    fn a_pane_update_keeps_the_count_of_a_running_command() {
+        let mut t = Tracker::default();
+        t.started(7);
+        t.tick();
+        t.sync([(7, SHELL), (8, IDLE)]);
+        assert!(t.tick(), "still on its second refresh");
+        assert_eq!(busy(&t), vec![7]);
+        // A running command seen for the first time in an update starts at 0.
+        t.sync([(7, SHELL), (8, SHELL)]);
+        assert_eq!(busy(&t), vec![7]);
+        t.tick();
+        t.tick();
+        assert_eq!(busy(&t), vec![7, 8]);
     }
 
     #[test]
-    fn an_older_message_from_the_same_shell_is_dropped() {
-        // The hooks fire in the background, so start(1) can land after end(2).
-        let mut tracker = Tracker::default();
-        tracker.apply(cmd(7, 100, 2, false));
-        tracker.apply(cmd(7, 100, 1, true));
-        tracker.tick();
-        assert!(
-            !busy(&tracker),
-            "a late start must not resurrect the command"
-        );
+    fn a_closed_pane_drops_its_marker() {
+        let mut t = Tracker::default();
+        t.started(7);
+        t.tick();
+        t.tick();
+        assert!(t.sync([(8, IDLE)]));
+        assert!(busy(&t).is_empty());
     }
 
     #[test]
-    fn a_new_shell_wins_however_its_era_compares() {
-        // This is the bug that silenced a pane: one far-future value used to
-        // make every later message look old.
-        for stray_era in [u64::MAX, 9_999_999_999, 0] {
-            let mut tracker = Tracker::default();
-            tracker.apply(cmd(7, stray_era, u64::MAX, false));
-            tracker.apply(cmd(7, 100, 1, true));
-            tracker.tick();
-            assert!(busy(&tracker), "stray era {stray_era} silenced the pane");
-        }
+    fn tabs_are_busy_through_their_panes() {
+        let mut t = Tracker::default();
+        t.started(7);
+        t.tick();
+        t.tick();
+        let pane_to_tab = BTreeMap::from([(7, 0), (8, 1)]);
+        assert!(t.tab_is_busy(0, &pane_to_tab));
+        assert!(!t.tab_is_busy(1, &pane_to_tab));
     }
 
     #[test]
-    fn reset_clears_every_marker_and_repaints_only_when_one_was_up() {
-        let mut tracker = Tracker::default();
-        assert!(!tracker.apply(Message::Reset), "nothing was drawn");
-        tracker.apply(cmd(7, 100, 1, true));
-        tracker.tick();
-        assert!(tracker.apply(Message::Reset));
-        assert!(!busy(&tracker));
-        // A shell that keeps talking after a reset is believed again.
-        tracker.apply(cmd(7, 100, 2, true));
-        tracker.tick();
-        assert!(busy(&tracker));
-    }
-
-    #[test]
-    fn a_pane_that_closes_mid_command_drops_its_marker() {
-        let mut tracker = Tracker::default();
-        tracker.apply(cmd(7, 100, 1, true));
-        tracker.tick();
-        assert!(busy(&tracker));
-        tracker.retain_panes(|pane| pane != 7);
-        assert!(!busy(&tracker));
-    }
-
-    #[test]
-    fn only_the_tab_holding_the_pane_is_busy() {
-        let mut tracker = Tracker::default();
-        let panes = BTreeMap::from([(7, 0), (8, 1)]);
-        tracker.apply(cmd(8, 100, 1, true));
-        tracker.tick();
-        assert!(!tracker.tab_is_busy(0, &panes));
-        assert!(tracker.tab_is_busy(1, &panes));
-    }
-
-    #[test]
-    fn a_pane_the_bar_does_not_know_yet_marks_nothing() {
-        let mut tracker = Tracker::default();
-        tracker.apply(cmd(99, 100, 1, true));
-        tracker.tick();
-        assert!(!busy(&tracker));
+    fn who_counts_as_an_agent() {
+        // zellij remembers a reporter.
+        assert!(PaneRun::new(true, Some(1_000), true, []).agent);
+        // A record changed after the command started: what runs reports.
+        assert!(PaneRun::new(true, Some(1_000), false, [500, 1_000]).agent);
+        // Only records from before it: an agent ran here and exited.
+        assert!(!PaneRun::new(true, Some(1_000), false, [500, 999]).agent);
+        // A plain shell command.
+        assert!(!PaneRun::new(true, Some(1_000), false, []).agent);
+        // No start time: only `remembered` can say.
+        assert!(!PaneRun::new(true, None, false, [5_000]).agent);
     }
 }

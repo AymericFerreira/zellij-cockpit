@@ -5,20 +5,20 @@
 //! Data flows:
 //!   * metrics (pull): a Timer fires `cockpit-helper` via run_command; its JSON
 //!     stdout arrives as RunCommandResult and is rendered.
-//!   * attention (push): Claude Code hooks send `zellij pipe --name
-//!     "cockpit::attention::<state>::$ZELLIJ_PANE_ID"`; the name is parsed here,
-//!     the pane is mapped to its tab, and that tab gets an icon until focused.
-//!   * activity (push): shell hooks send `zellij pipe --name
-//!     "cockpit::activity::<start|end>::$ZELLIJ_PANE_ID::<era>::<seq>"` around
-//!     every foreground command, so a tab can say "a command is running here".
+//!   * attention (push): zellij 0.46 tracks what each pane's program is doing.
+//!     Coding agents like Claude Code report it themselves (OSC 7501). Every
+//!     PaneUpdate carries it, and each tab shows its most urgent pane.
+//!   * activity (push): zellij also tracks the command running in each pane.
+//!     CommandStarted/CommandFinished and PaneUpdate feed it, so a tab can say
+//!     "a command is running here".
 
 use std::collections::BTreeMap;
 
 use colored::Colorize;
 use zellij_tile::prelude::*;
 
-use zellij_cockpit::activity::{self, Tracker};
-use zellij_cockpit::bar::{Attn, TabView, render_tabs, visible_len};
+use zellij_cockpit::activity::{PaneRun, Tracker};
+use zellij_cockpit::bar::{Attn, TabView, render_tabs, tab_attention, visible_len};
 use zellij_cockpit::config::DisplayConfig;
 use zellij_cockpit::types::{Metrics, ProviderUsage};
 
@@ -26,7 +26,7 @@ use zellij_cockpit::types::{Metrics, ProviderUsage};
 struct State {
     metrics: Metrics,
     tabs: Vec<TabInfo>,
-    /// tab position -> attention state.
+    /// tab position -> its most urgent attention, from zellij.
     attention: BTreeMap<usize, Attn>,
     /// terminal pane id -> tab position (from PaneManifest).
     pane_to_tab: BTreeMap<u32, usize>,
@@ -62,8 +62,8 @@ impl ZellijPlugin for State {
         self.helper_cmd = format!("exec \"{helper_path}\"{offline}");
 
         // RunCommands: spawn the helper. ReadApplicationState: receive
-        // TabUpdate/PaneUpdate (without it we never learn the tabs or which
-        // pane is in which tab, so tab names and attention mapping break).
+        // TabUpdate/PaneUpdate and the command events (without it we never
+        // learn the tabs, their panes, or what runs in them).
         request_permission(&[
             PermissionType::RunCommands,
             PermissionType::ReadApplicationState,
@@ -74,6 +74,8 @@ impl ZellijPlugin for State {
             EventType::RunCommandResult,
             EventType::TabUpdate,
             EventType::PaneUpdate,
+            EventType::CommandStarted,
+            EventType::CommandFinished,
         ]);
         // NOTE: do not call set_selectable(false) here. The permission prompt is
         // answered by focusing this pane and pressing `y`; a non-selectable pane
@@ -99,7 +101,7 @@ impl ZellijPlugin for State {
             Event::Timer(_) => {
                 self.fetch();
                 set_timeout(self.interval);
-                // A command still running one tick later is worth showing.
+                // A command still running a few ticks later is worth showing.
                 self.activity.tick()
             }
             Event::RunCommandResult(_code, stdout, _stderr, _ctx) => {
@@ -113,63 +115,13 @@ impl ZellijPlugin for State {
             }
             Event::TabUpdate(tabs) => {
                 self.tabs = tabs;
-                // Clear attention on the focused tab — if you're looking at it,
-                // it no longer needs to flag for your attention.
-                if let Some(active) = self.tabs.iter().find(|t| t.active) {
-                    self.attention.remove(&active.position);
-                }
                 true
             }
-            Event::PaneUpdate(manifest) => {
-                self.pane_to_tab.clear();
-                for (tab_pos, panes) in manifest.panes {
-                    for pane in panes {
-                        if !pane.is_plugin {
-                            self.pane_to_tab.insert(pane.id, tab_pos);
-                        }
-                    }
-                }
-                // A pane that closed mid-command must not leave its tab marked.
-                let known = &self.pane_to_tab;
-                self.activity.retain_panes(|pane| known.contains_key(&pane));
-                false
-            }
+            Event::PaneUpdate(manifest) => self.pane_update(manifest),
+            Event::CommandStarted(PaneId::Terminal(pane), _) => self.activity.started(pane),
+            Event::CommandFinished(PaneId::Terminal(pane), _) => self.activity.finished(pane),
             _ => false,
         }
-    }
-
-    fn pipe(&mut self, message: PipeMessage) -> bool {
-        if let Some(rest) = message.name.strip_prefix("cockpit::activity::") {
-            return self.activity_pipe(rest);
-        }
-        // Hooks broadcast via `zellij pipe --name`, so the payload is the name.
-        let Some(rest) = message.name.strip_prefix("cockpit::attention::") else {
-            return false;
-        };
-        let mut parts = rest.split("::");
-        let (Some(state), Some(pane_id)) = (parts.next(), parts.next()) else {
-            return false;
-        };
-        let (Some(attn), Ok(pane_id)) = (Attn::parse(state), pane_id.trim().parse::<u32>()) else {
-            return false;
-        };
-        let Some(&tab) = self.pane_to_tab.get(&pane_id) else {
-            return false;
-        };
-
-        // Don't flag a tab you're already looking at.
-        let is_active = self
-            .tabs
-            .iter()
-            .find(|t| t.position == tab)
-            .map(|t| t.active)
-            .unwrap_or(false);
-        if is_active {
-            return false;
-        }
-
-        self.attention.insert(tab, attn);
-        true
     }
 
     fn render(&mut self, _rows: usize, cols: usize) {
@@ -201,12 +153,40 @@ impl ZellijPlugin for State {
 }
 
 impl State {
-    /// Hand a `cockpit::activity::…` message to the tracker.
-    fn activity_pipe(&mut self, rest: &str) -> bool {
-        match activity::Message::parse(rest) {
-            Some(message) => self.activity.apply(message),
-            None => false,
+    /// Read every terminal pane: its tab, its attention, and what runs in it.
+    fn pane_update(&mut self, manifest: PaneManifest) -> bool {
+        let mut pane_to_tab = BTreeMap::new();
+        let mut attention = Vec::new();
+        let mut runs = Vec::new();
+        for (tab, panes) in manifest.panes {
+            for pane in panes.iter().filter(|p| !p.is_plugin) {
+                pane_to_tab.insert(pane.id, tab);
+                let attn = &pane.attention;
+                attention.push((
+                    tab,
+                    Attn::from_zellij(
+                        attn.effective_status().as_str(),
+                        attn.source.map(|s| s.as_str()),
+                    ),
+                ));
+                let command = &pane.command_state;
+                runs.push((
+                    pane.id,
+                    PaneRun::new(
+                        command.phase.as_str() == "running",
+                        command.running.as_ref().map(|r| r.started_ms),
+                        attn.remembered.is_some(),
+                        pane.program_status.iter().map(|r| r.updated_ms),
+                    ),
+                ));
+            }
         }
+        let attention = tab_attention(attention);
+        let changed = pane_to_tab != self.pane_to_tab || attention != self.attention;
+        self.pane_to_tab = pane_to_tab;
+        self.attention = attention;
+        // A pane that closed mid-command drops out here too.
+        self.activity.sync(runs) || changed
     }
 
     fn fetch(&self) {
