@@ -1,0 +1,30 @@
+# Changelog
+
+## [1.1.0](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.0.0...v1.1.0) (2026-12-02)
+
+
+### Features
+
+* a theme with readable pane titles on dark backgrounds ([#21](https://github.com/AymericFerreira/zellij-cockpit/issues/21)) ([ef3cd8e](https://github.com/AymericFerreira/zellij-cockpit/commit/ef3cd8e1b2f37c28d618235290867fe77a03a0d1))
+* **bar:** click a tab to go to it ([#20](https://github.com/AymericFerreira/zellij-cockpit/issues/20)) ([3d8f78a](https://github.com/AymericFerreira/zellij-cockpit/commit/3d8f78a1f88aa6fa0f20e461e5d4d668bfb39628))
+* **bar:** show the focused pane's title in the bar ([#17](https://github.com/AymericFerreira/zellij-cockpit/issues/17)) ([66cd350](https://github.com/AymericFerreira/zellij-cockpit/commit/66cd35088e1871eb47a8ab0824c592a433d95fb2))
+* cockpit-restart, restart a session and resume its Claude Code tabs ([#15](https://github.com/AymericFerreira/zellij-cockpit/issues/15)) ([9249b26](https://github.com/AymericFerreira/zellij-cockpit/commit/9249b2630221e49b2023a32559bfe3365e4cff70))
+* **pr:** run a notify hook when a PR changes ([#30](https://github.com/AymericFerreira/zellij-cockpit/issues/30)) ([56c4297](https://github.com/AymericFerreira/zellij-cockpit/commit/56c4297e4a7c23e221867e86f97f6ada75bd0ed6))
+* **pr:** show when a PR is ready to merge ([#14](https://github.com/AymericFerreira/zellij-cockpit/issues/14)) ([a08d986](https://github.com/AymericFerreira/zellij-cockpit/commit/a08d9864cd99a08f5501e2a2b9ebc7dca941e2f1))
+* **tree:** --json prints the tree once as JSON for scripts ([#32](https://github.com/AymericFerreira/zellij-cockpit/issues/32)) ([718ddb8](https://github.com/AymericFerreira/zellij-cockpit/commit/718ddb84014ad2791e5a281452d38b4d22d68acd))
+* **tree:** / filters the tree ([#26](https://github.com/AymericFerreira/zellij-cockpit/issues/26)) ([9734837](https://github.com/AymericFerreira/zellij-cockpit/commit/9734837ef2159b5e61e3d161b792b566d21abe03))
+* **tree:** answer a pane's question from the tree ([#12](https://github.com/AymericFerreira/zellij-cockpit/issues/12)) ([2f884a5](https://github.com/AymericFerreira/zellij-cockpit/commit/2f884a5d9a84566b43ad4383273272c558fb9632))
+* **tree:** clickable links, and y copies a PR link ([#16](https://github.com/AymericFerreira/zellij-cockpit/issues/16)) ([0304ca8](https://github.com/AymericFerreira/zellij-cockpit/commit/0304ca80eb8204c7ee4bea7603d5a1b1ec1fdd2e))
+* **tree:** fold the panes idle for more than a day ([#13](https://github.com/AymericFerreira/zellij-cockpit/issues/13)) ([8bfa374](https://github.com/AymericFerreira/zellij-cockpit/commit/8bfa374d0a76688524636cfea8099fe7a157d36b))
+* **tree:** n starts and R resumes a Claude Code conversation ([#28](https://github.com/AymericFerreira/zellij-cockpit/issues/28)) ([0a370b4](https://github.com/AymericFerreira/zellij-cockpit/commit/0a370b4c3e978028f9b47fb922bb15f6285dfd25))
+* **tree:** o opens the PR on the Mac you are attached from ([#24](https://github.com/AymericFerreira/zellij-cockpit/issues/24)) ([02e968b](https://github.com/AymericFerreira/zellij-cockpit/commit/02e968b55ecae86ff6fdf979f0fe8d9d474c68a5))
+* **tree:** R lists the conversations of the repo's worktrees too ([#34](https://github.com/AymericFerreira/zellij-cockpit/issues/34)) ([49017fa](https://github.com/AymericFerreira/zellij-cockpit/commit/49017facabe1330df1f9740a6abbd6be5fa4d3f5))
+* **tree:** x closes a pane after you confirm ([#27](https://github.com/AymericFerreira/zellij-cockpit/issues/27)) ([fe675f3](https://github.com/AymericFerreira/zellij-cockpit/commit/fe675f316e58bd964ceacfefc5d244b1df14fa6a))
+
+
+### Bug Fixes
+
+* **bar:** label the rate-limit window by its real length ([#18](https://github.com/AymericFerreira/zellij-cockpit/issues/18)) ([a0ffb7d](https://github.com/AymericFerreira/zellij-cockpit/commit/a0ffb7d4db67d1d907810eac5eb2d11a9ddcda08))
+* **pr:** keep up to 40 characters of the pane name, not 24 ([#29](https://github.com/AymericFerreira/zellij-cockpit/issues/29)) ([bdb6d63](https://github.com/AymericFerreira/zellij-cockpit/commit/bdb6d63e41e60b419e5094e5dffd45b155ca154b))
+* **test:** call tree::rows the way [#13](https://github.com/AymericFerreira/zellij-cockpit/issues/13) changed it ([#19](https://github.com/AymericFerreira/zellij-cockpit/issues/19)) ([886f74d](https://github.com/AymericFerreira/zellij-cockpit/commit/886f74d42058f5e6154d9f240a98a5cb505b03bc))
+* **tree:** answer choices 10 and up from the tree ([#25](https://github.com/AymericFerreira/zellij-cockpit/issues/25)) ([157b8cd](https://github.com/AymericFerreira/zellij-cockpit/commit/157b8cd57dd276d76dadc3e2a8e7aea7dab2eeaa))
