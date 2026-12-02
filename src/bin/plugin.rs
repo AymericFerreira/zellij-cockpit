@@ -18,7 +18,9 @@ use colored::Colorize;
 use zellij_tile::prelude::*;
 
 use zellij_cockpit::activity::{PaneRun, Tracker};
-use zellij_cockpit::bar::{Attn, TabView, fit_title, render_tabs, tab_attention, visible_len};
+use zellij_cockpit::bar::{
+    Attn, TabView, fit_title, human_duration, render_tabs, tab_attention, visible_len, window_label,
+};
 use zellij_cockpit::config::DisplayConfig;
 use zellij_cockpit::types::{Metrics, ProviderUsage};
 
@@ -376,7 +378,10 @@ fn provider_segments(label: &str, u: &ProviderUsage, display: &DisplayConfig) ->
         if display.show_provider_labels && !has_usage_segment {
             window_parts.push(format!("{}", label.bright_black()));
         }
-        window_parts.push(format!("{}", "5h".bright_black()));
+        window_parts.push(format!(
+            "{}",
+            window_label(u.block_window_min).bright_black()
+        ));
 
         if u.block_is_quota {
             window_parts.push(format!(
@@ -411,18 +416,6 @@ fn provider_segments(label: &str, u: &ProviderUsage, display: &DisplayConfig) ->
     }
 
     segs
-}
-
-/// Format minutes as "Xh Ym" / "Ym" for the time-until-reset display.
-fn human_duration(minutes: f64) -> String {
-    let total = minutes.max(0.0).round() as u64;
-    let h = total / 60;
-    let m = total % 60;
-    if h > 0 {
-        format!("{h}h{m:02}m")
-    } else {
-        format!("{m}m")
-    }
 }
 
 /// Byte counts for the swap segment: "0", "512M", "4.2G".

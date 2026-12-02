@@ -125,6 +125,7 @@ pub fn summarize(
         usage.block_elapsed_frac =
             (elapsed.num_seconds() as f64 / window.num_seconds() as f64).clamp(0.0, 1.0);
         usage.block_remaining_min = ((window - elapsed).num_seconds().max(0) as f64) / 60.0;
+        usage.block_window_min = window.num_minutes() as f64;
     }
 
     usage
