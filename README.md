@@ -162,12 +162,18 @@ It refreshes every 2 seconds. Keys:
 | `Enter` | jump to the pane: zellij switches to its tab, and to its session if needed |
 | `o` | open the selected PR in a browser, and copy its link: on your Mac when you are attached from it over SSH, on this computer otherwise |
 | `y` | copy the selected PR's link |
+| `x` | close the selected pane, after you press `y` to confirm; on a PR row, its pane. This stops the agent in it. The footer says when its tab or session closes too. Any other key keeps the pane |
 | `p` | show or hide the preview |
 | `→` | answer the question the selected pane waits on; `←` goes back |
 | `z` | show or hide the panes idle for more than a day |
 | `/` | filter the panes, see below |
 | `r` | refresh now |
 | `q` or `Esc` | quit; with a filter, `Esc` clears it first |
+
+`x` closes only the pane you saw.
+Right before it closes, the tree reads the session again.
+If the pane is gone, or has another title, tab, or neighbours, it does not close it.
+It never closes the pane the tree itself runs in.
 
 The copy goes to the clipboard of the computer you type on, also over SSH.
 It uses the OSC 52 escape sequence, which zellij sends on to your terminal.

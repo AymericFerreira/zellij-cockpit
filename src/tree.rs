@@ -71,6 +71,20 @@ pub struct Pane {
     pub unseen: bool,
     pub tasks: Vec<Task>,
     pub prs: Vec<Pr>,
+    /// What else goes when this pane closes.
+    pub closes: Closes,
+}
+
+/// What else goes when a pane closes. zellij closes a tab once no tiled pane
+/// you can select is left in it, and ends the session with its last tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closes {
+    /// Only the pane.
+    Pane,
+    /// Its tab too, with this many floating panes in it.
+    Tab { floating: usize },
+    /// Its whole session: it is the last pane of the last tab.
+    Session,
 }
 
 /// Agent panes of one session, from `list-panes --json`. Other panes (plain
@@ -132,9 +146,44 @@ pub fn panes(session: &str, json: &Value, tags: &[PaneTag], now_ms: u64) -> Vec<
                 unseen: attention["seen"].as_bool() == Some(false),
                 tasks,
                 prs: tag.map(|t| t.prs.clone()).unwrap_or_default(),
+                closes: closes(list, p),
             })
         })
         .collect()
+}
+
+/// What else goes when the pane `p` of `list` closes. See `Closes`.
+fn closes(list: &[Value], p: &Value) -> Closes {
+    // Without a tab id, nothing tells the tabs apart: assume the tab stays.
+    let Some(tab) = p["tab_id"].as_u64() else {
+        return Closes::Pane;
+    };
+    let is_p = |q: &Value| q["id"] == p["id"] && q["is_plugin"] == p["is_plugin"];
+    let others: Vec<&Value> = list
+        .iter()
+        .filter(|q| q["tab_id"].as_u64() == Some(tab) && !is_p(q))
+        .collect();
+    // What keeps a tab open, as zellij counts it. A suppressed pane is hidden
+    // and not tiled, like the background `zellij:bars` plugin.
+    let keeps_tab = |q: &Value| {
+        q["is_selectable"].as_bool() != Some(false)
+            && q["is_floating"].as_bool() != Some(true)
+            && q["is_suppressed"].as_bool() != Some(true)
+    };
+    if !keeps_tab(p) || others.iter().any(|q| keeps_tab(q)) {
+        return Closes::Pane;
+    }
+    let tabs: std::collections::BTreeSet<u64> =
+        list.iter().filter_map(|q| q["tab_id"].as_u64()).collect();
+    if tabs.len() == 1 {
+        return Closes::Session;
+    }
+    Closes::Tab {
+        floating: others
+            .iter()
+            .filter(|q| q["is_floating"].as_bool() == Some(true))
+            .count(),
+    }
 }
 
 /// The coding agent in a pane, or None for any other pane. A pane counts when

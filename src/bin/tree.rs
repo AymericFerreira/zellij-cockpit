@@ -3,10 +3,10 @@
 //!
 //! In a terminal it runs as a TUI that refreshes on its own: move with the
 //! arrows or j/k, Enter jumps to the pane, → answers its question, o opens
-//! a PR, y copies its link, z shows the panes idle for more than a day, /
-//! filters the panes by what you type, q quits. PR links and the URLs in
-//! the preview are clickable. With `--once`, or when its output is not a
-//! terminal, it prints the tree once.
+//! a PR, y copies its link, x closes the pane once you say yes, z shows the
+//! panes idle for more than a day, / filters the panes by what you type,
+//! q quits. PR links and the URLs in the preview are clickable. With
+//! `--once`, or when its output is not a terminal, it prints the tree once.
 //! With `--popup`, a jump also quits, so a floating pane opened by a
 //! shortcut closes once it has done its job.
 //!
@@ -30,12 +30,13 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use serde_json::Value;
 
+use zellij_cockpit::close::{self, Closing};
 use zellij_cockpit::link;
 use zellij_cockpit::opener::{self, Opener};
 use zellij_cockpit::pr::{self, PaneTag};
 use zellij_cockpit::preview;
 use zellij_cockpit::process;
-use zellij_cockpit::tree::{self, Pane, Row, Target, Tone, Tree};
+use zellij_cockpit::tree::{self, Closes, Pane, Row, Target, Tone, Tree};
 
 const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -157,6 +158,11 @@ fn sessions() -> Result<Vec<String>, String> {
 }
 
 fn session_panes(session: &str, tags: &[PaneTag], now: u64) -> Result<Vec<Pane>, String> {
+    Ok(tree::panes(session, &list_panes(session)?, tags, now))
+}
+
+/// Every pane of a session, as `list-panes --json` gives it.
+fn list_panes(session: &str) -> Result<Value, String> {
     let out = process::run(
         "zellij",
         &[
@@ -170,9 +176,7 @@ fn session_panes(session: &str, tags: &[PaneTag], now: u64) -> Result<Vec<Pane>,
         ZELLIJ_TIMEOUT,
     )
     .map_err(|e| format!("cannot read session {session}: {e}"))?;
-    let json: Value =
-        serde_json::from_str(&out).map_err(|e| format!("cannot read session {session}: {e}"))?;
-    Ok(tree::panes(session, &json, tags, now))
+    serde_json::from_str(&out).map_err(|e| format!("cannot read session {session}: {e}"))
 }
 
 fn tags() -> Vec<PaneTag> {
@@ -269,6 +273,10 @@ struct App {
     /// `→` came before this pane was read: answer once it is, if it is
     /// still the selected one.
     answer_wanted: Option<PaneKey>,
+    /// `x` asks in the footer whether to close this pane.
+    closing: Option<Closing>,
+    /// The pane being closed. Only one at a time.
+    closing_now: Option<PaneKey>,
     /// Show only the panes that match this text. Empty: show them all.
     filter: String,
     /// The filter is being typed: every key goes to it.
@@ -298,11 +306,13 @@ struct Answer {
 /// A pane in a zellij session.
 type PaneKey = (String, u32);
 
-/// What a jump or an open reports back to the screen.
+/// What a jump or an open reports back to the screen. A close gives the
+/// pane too, when it is gone.
 enum Done {
     Jump { worked: bool, message: String },
     Open(String),
     Answer(String),
+    Close(Option<PaneKey>, String),
 }
 
 impl App {
@@ -405,6 +415,12 @@ impl App {
                 self.answering = None;
                 self.message = Some("the pane moved or closed, answer it again".to_owned());
             }
+            if let Some(c) = &self.closing
+                && selected_key != Some((c.session.clone(), c.pane))
+            {
+                self.closing = None;
+                self.message = Some("the pane moved or closed, press x again".to_owned());
+            }
             if selected != self.previewing {
                 self.previewing = selected.clone();
                 let _ = want.send(selected);
@@ -428,6 +444,21 @@ impl App {
                         self.previewing = None;
                         self.message = Some(message);
                     }
+                    Done::Close(closed, message) => {
+                        self.closing_now = None;
+                        self.message = Some(message);
+                        // Stay where you were: on the next pane, not on
+                        // the first row the next refresh would pick. When
+                        // a refresh came first, `show` did it already.
+                        let selected = self.target().map(|t| (t.session.clone(), t.pane));
+                        if closed.is_some()
+                            && closed == selected
+                            && let Some(at) = self.list.selected()
+                        {
+                            self.select(close::neighbour(&self.rows, at));
+                        }
+                        let _ = wake.send(());
+                    }
                 }
             }
             terminal.draw(|frame| self.draw(frame))?;
@@ -443,6 +474,15 @@ impl App {
                     continue;
                 }
                 self.message = None;
+                // Only `y` closes. Any other key keeps the pane.
+                if let Some(closing) = self.closing.take() {
+                    if key.code == KeyCode::Char('y') {
+                        self.close(closing, &done);
+                    } else {
+                        self.message = Some(format!("kept {}", closing.name()));
+                    }
+                    break;
+                }
                 if self.answering.is_some() {
                     self.answer_key(key.code, &done);
                     break;
@@ -476,6 +516,7 @@ impl App {
                     KeyCode::Enter => self.jump(&done),
                     KeyCode::Char('o') => self.open_pr(&done),
                     KeyCode::Char('y') => self.copy_link(),
+                    KeyCode::Char('x') => self.ask_close(),
                     KeyCode::Char('p') => self.preview_on = !self.preview_on,
                     KeyCode::Char('z') => {
                         self.show_folded = !self.show_folded;
@@ -515,7 +556,17 @@ impl App {
             tree::filter(&snapshot.tree, &self.filter).panes().count(),
             snapshot.tree.panes().count(),
         );
-        let previous = self.target().cloned();
+        let mut previous = self.target().cloned();
+        // The pane being closed is gone: go on to the next pane, as when
+        // the close reports back first.
+        if let (Some(p), Some(at)) = (&previous, self.list.selected())
+            && self.closing_now == Some((p.session.clone(), p.pane))
+            && !rows.iter().any(|r| r.target.as_ref() == Some(p))
+        {
+            previous = close::neighbour(&self.rows, at)
+                .and_then(|i| self.rows.get(i))
+                .and_then(|r| r.target.clone());
+        }
         let at = tree::reselect(&rows, previous.as_ref());
         self.rows = rows;
         self.loaded = true;
@@ -671,6 +722,42 @@ impl App {
         });
     }
 
+    /// `x`: ask in the footer whether to close the selected pane. On a PR
+    /// row, that is the pane the PR belongs to.
+    fn ask_close(&mut self) {
+        if self.closing_now.is_some() {
+            self.message = Some("still closing the last pane".to_owned());
+            return;
+        }
+        let Some(target) = self.target() else {
+            return;
+        };
+        if own_pane(&target.session, target.pane) {
+            self.message = Some("this is the pane the tree runs in, q quits the tree".to_owned());
+            return;
+        }
+        let pane = self.snapshot.as_ref().and_then(|s| {
+            s.tree
+                .panes()
+                .find(|(_, p)| p.session == target.session && p.id == target.pane)
+        });
+        if let Some((_, pane)) = pane {
+            self.closing = Some(Closing::of(pane));
+        }
+    }
+
+    /// Close the pane you said yes to, on a thread.
+    fn close(&mut self, closing: Closing, done: &mpsc::Sender<Done>) {
+        self.closing_now = Some((closing.session.clone(), closing.pane));
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(match close_pane(&closing) {
+                Ok(message) => Done::Close(Some((closing.session.clone(), closing.pane)), message),
+                Err(message) => Done::Close(None, message),
+            });
+        });
+    }
+
     /// The selected PR's URL, or why there is none.
     fn pr_url(&self) -> Result<String, String> {
         let url = self
@@ -729,8 +816,19 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
+        // The close question takes as many rows as it needs, so its warning
+        // and its y/n are never cut, even in a narrow popup.
+        let many = self.snapshot.as_ref().is_some_and(|s| s.many_sessions);
+        let question = self.closing.as_ref().map(|c| {
+            preview::wrap(&[c.question(many)], frame.area().width as usize)
+                .into_iter()
+                .map(|row| row.text)
+                .collect::<Vec<_>>()
+        });
+        let footer_rows = question.as_ref().map_or(1, |q| q.len().clamp(1, 4) as u16);
         let [body, footer] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+            Layout::vertical([Constraint::Min(1), Constraint::Length(footer_rows)])
+                .areas(frame.area());
         if !self.loaded {
             frame.render_widget(Paragraph::new("reading the zellij sessions…"), body);
         } else {
@@ -783,6 +881,15 @@ impl App {
             frame.render_stateful_widget(list, body, &mut self.list);
             self.link_rows(frame.buffer_mut(), body);
         }
+        if let Some(question) = question {
+            let red = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
+            let lines: Vec<Line> = question
+                .into_iter()
+                .map(|row| Line::from(Span::styled(row, red)))
+                .collect();
+            frame.render_widget(Paragraph::new(lines), footer);
+            return;
+        }
         let mut spans = Vec::new();
         if let Some(m) = &self.message {
             spans.push(Span::styled(
@@ -803,8 +910,8 @@ impl App {
             &["enter keep · esc clear"]
         } else {
             &[
-                "↑↓ move · enter jump · → answer · o open PR · y copy link · p preview · z folded · / filter · r refresh · q quit",
-                "↑↓ move · enter jump · → answer · o open · y copy · z fold · / filter · q quit",
+                "↑↓ move · enter jump · → answer · o open PR · y copy link · x close · p preview · z folded · / filter · r refresh · q quit",
+                "↑↓ move · enter jump · → answer · o open · y copy · x close · / filter · q quit",
                 "↑↓ move · enter jump · / filter · q quit",
             ]
         };
@@ -1145,6 +1252,61 @@ fn press_choice(pane: &PaneKey, seen: &preview::Dialog, number: usize) -> Result
         _ => Err(format!(
             "chose {number}, but the question is still on screen"
         )),
+    }
+}
+
+/// Whether `pane` of `session` is the pane the tree runs in.
+fn own_pane(session: &str, pane: u32) -> bool {
+    let here = std::env::var("ZELLIJ_SESSION_NAME").ok();
+    let pane_id = std::env::var("ZELLIJ_PANE_ID").ok();
+    close::own_pane(session, pane, here.as_deref(), pane_id.as_deref())
+}
+
+/// Close the pane, only if it is still the one you said yes to: read the
+/// session again right before, since zellij cannot check and close in one
+/// step. Then wait for the pane to go. Returns what happened, as a message.
+fn close_pane(closing: &Closing) -> Result<String, String> {
+    let session = closing.session.as_str();
+    if own_pane(session, closing.pane) {
+        return Err("this is the pane the tree runs in, q quits the tree".to_owned());
+    }
+    let list = list_panes(session).map_err(|e| format!("not closed: {e}"))?;
+    closing.check(&tree::panes(session, &list, &tags(), now_ms()))?;
+    let id = format!("terminal_{}", closing.pane);
+    // Always name the session: the tree may run in another one.
+    let args = [
+        "--session",
+        session,
+        "action",
+        "close-pane",
+        "--pane-id",
+        &id,
+    ];
+    process::run("zellij", &args, ZELLIJ_TIMEOUT)
+        .map_err(|e| format!("cannot close {}: {e}", closing.name()))?;
+    // zellij says nothing when it does not find the pane: look for it.
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let read = list_panes(session);
+        match &read {
+            Ok(list) if !close::has_pane(list, closing.pane) => return Ok(closing.closed()),
+            // The session ended with its last pane.
+            Err(_) if closing.closes == Closes::Session => return Ok(closing.closed()),
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(match read {
+                Ok(_) => format!(
+                    "asked zellij to close {}, but it is still there",
+                    closing.name()
+                ),
+                Err(e) => format!(
+                    "asked zellij to close {}, but cannot read the session to check: {e}",
+                    closing.name()
+                ),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(300));
     }
 }
 
