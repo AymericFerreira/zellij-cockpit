@@ -501,6 +501,34 @@ zellij shows it only to plugins with the stronger `ReadPaneContents` permission,
 
 If a pane closes mid-command, its tab drops the marker on the next pane update.
 
+## Install from a release
+
+Each [GitHub release](https://github.com/AymericFerreira/zellij-cockpit/releases) from v1.1.0 on has these files:
+
+- `zellij-cockpit.wasm`: the plugin. It runs wherever zellij runs.
+- `zellij-cockpit-x86_64-unknown-linux-gnu.tar.gz`: the plugin, the four helper binaries for Linux x86_64, and the cockpit theme.
+- `SHA256SUMS`: the checksums of the two files above.
+
+On Linux x86_64, this installs the latest release:
+
+```bash
+cd "$(mktemp -d)"
+base=https://github.com/AymericFerreira/zellij-cockpit/releases/latest/download
+curl -fsSLO "$base/zellij-cockpit-x86_64-unknown-linux-gnu.tar.gz"
+curl -fsSLO "$base/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf zellij-cockpit-x86_64-unknown-linux-gnu.tar.gz -C ~/.config/zellij
+```
+
+The tarball holds a `plugins` and a `themes` folder.
+So `tar` puts the files where `just install` puts them: `~/.config/zellij/plugins/` and `~/.config/zellij/themes/`.
+`tar` replaces a running `cockpit-pr` without a "Text file busy" error.
+Then do steps 1 to 3 of [Build & install](#build--install).
+The layout and hooks files they use are in [`assets/`](assets).
+
+The helpers need glibc 2.34 or newer, for example Ubuntu 22.04 or Debian 12.
+On macOS, or on an older Linux, build from source as shown below.
+
 ## Build & install
 
 Requires Rust 1.88+ (edition 2024), the `wasm32-wasip1` target
@@ -635,6 +663,22 @@ The parts worth knowing about:
   Tests check each event, the changes that send nothing, the first check of a PR, and the exact JSON.
 - **`src/restart.rs`** builds the record of `cockpit-restart` from fixtures: tab and pane order,
   plugin panes, panes without Claude, background sessions, and the zellij commands that reopen them.
+
+## Releases
+
+Versions come from the commit titles on `main`, which follow [Conventional Commits](https://www.conventionalcommits.org).
+A `fix:` commit makes a patch release, and a `feat:` commit makes a minor release.
+A `!` after the type, as in `feat!:`, or a `BREAKING CHANGE:` footer makes a major release.
+Other types, such as `docs:` or `chore:`, make no release and do not show in the changelog.
+
+[release-please](https://github.com/googleapis/release-please) keeps one open pull request with the next release.
+That PR sets the new version in `Cargo.toml` and `Cargo.lock`, and adds the new entries to `CHANGELOG.md`.
+It updates itself after each merge to `main`.
+To make a release, merge that PR.
+The [release workflow](.github/workflows/release.yml) then tags `vX.Y.Z`, creates the GitHub release, and uploads the files listed in [Install from a release](#install-from-a-release).
+
+release-please writes `CHANGELOG.md`, so do not edit it by hand.
+To see the release files before a release, run `just dist`: it builds them into `dist/`.
 
 ## Configuration
 
