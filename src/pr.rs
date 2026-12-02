@@ -196,8 +196,12 @@ pub const STATUS_QUERY: &str = "query($owner: String!, $name: String!, $number: 
     pullRequest(number: $number) {
       state isDraft mergeable reviewDecision
       author { login }
-      commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
+      commits(last: 1) { nodes { commit {
+        committedDate author { user { login } } committer { user { login } }
+        statusCheckRollup { state }
+      } } }
       latestReviews(last: 20) { nodes { state } }
+      reviews(last: 100) { nodes { submittedAt author { login } } }
       reviewThreads(first: 100) { nodes { isResolved } }
       comments(last: 100) { nodes { createdAt author { login __typename } } }
     }
@@ -270,23 +274,35 @@ pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
 /// Top-level comments still waiting for the PR author.
 ///
 /// GitHub cannot resolve a top-level comment, so counting all of them would
-/// only grow. A comment counts until the author answers it: by pushing a commit
-/// or by posting a comment after it. Comments by the author and by bots never
+/// only grow. A comment counts until the author answers it, after it: with a
+/// commit they wrote or committed, a top-level comment, or a review (a reply in
+/// a review thread is a review too). Comments by the author and by bots never
 /// count: bots post a summary on every PR.
+///
+/// The commit time is its committer date: GitHub no longer reports when a
+/// commit was pushed. A commit made before a comment but pushed after it does
+/// not answer it, so the comment keeps counting. That errs on the safe side.
 fn waiting_comments(pr: &serde_json::Value) -> usize {
     let author = pr["author"]["login"].as_str().unwrap_or("");
     let is_author = |c: &serde_json::Value| c["author"]["login"].as_str() == Some(author);
-    let last_commit = time(&pr["commits"]["nodes"][0]["commit"]["committedDate"]);
-    let last_reply = nodes(&pr["comments"])
+    let commit = &pr["commits"]["nodes"][0]["commit"];
+    let by_author = ["author", "committer"]
+        .iter()
+        .any(|who| commit[who]["user"]["login"].as_str() == Some(author));
+    let last_commit = time(&commit["committedDate"]).filter(|_| by_author);
+    let last_comment = nodes(&pr["comments"])
         .filter(|c| is_author(c))
-        .filter_map(|c| time(&c["createdAt"]))
-        .max();
-    let answered = last_commit.max(last_reply);
+        .filter_map(|c| time(&c["createdAt"]));
+    let last_review = nodes(&pr["reviews"])
+        .filter(|r| is_author(r))
+        .filter_map(|r| time(&r["submittedAt"]));
+    let answered = last_comment.chain(last_review).chain(last_commit).max();
     nodes(&pr["comments"])
         .filter(|c| c["author"]["__typename"].as_str() != Some("Bot") && !is_author(c))
-        // A comment with no readable date counts: better a stale 💬 than a missed one.
+        // When unsure, the comment counts: better a stale 💬 than a missed one.
+        // So does a comment from the same second as the answer.
         .filter(|c| match (time(&c["createdAt"]), answered) {
-            (Some(at), Some(answered)) => at > answered,
+            (Some(at), Some(answered)) => at >= answered,
             _ => true,
         })
         .count()
@@ -569,55 +585,77 @@ mod tests {
 
     #[test]
     fn counts_only_comments_the_author_has_not_answered() {
-        let badges = |commit: &str, comments: &str| {
+        let badges = |commit: &str, comments: &[String], reviews: &[String]| {
             status(&format!(
                 r#"{{"state":"OPEN","author":{{"login":"me"}},
-                    "commits":{{"nodes":[{{"commit":{{"committedDate":{commit}}}}}]}},
-                    "comments":{{"nodes":[{comments}]}}}}"#
+                    "commits":{{"nodes":[{{"commit":{commit}}}]}},
+                    "comments":{{"nodes":[{}]}},
+                    "reviews":{{"nodes":[{}]}}}}"#,
+                comments.join(","),
+                reviews.join(",")
             ))
             .badges
         };
-        let alice = |at: &str| {
-            format!(r#"{{"createdAt":"{at}","author":{{"login":"alice","__typename":"User"}}}}"#)
+        // A commit at `at`, written and committed by `by`.
+        let commit = |at: &str, by: &str| {
+            format!(
+                r#"{{"committedDate":"{at}","author":{{"user":{{"login":"{by}"}}}},
+                    "committer":{{"user":{{"login":"{by}"}}}}}}"#
+            )
         };
-        let me = |at: &str| {
-            format!(r#"{{"createdAt":"{at}","author":{{"login":"me","__typename":"User"}}}}"#)
+        let comment = |at: &str, login: &str, kind: &str| {
+            format!(
+                r#"{{"createdAt":"{at}","author":{{"login":"{login}","__typename":"{kind}"}}}}"#
+            )
         };
-        let bot = |at: &str| {
-            format!(r#"{{"createdAt":"{at}","author":{{"login":"ci","__typename":"Bot"}}}}"#)
+        let alice = |at: &str| comment(at, "alice", "User");
+        let me = |at: &str| comment(at, "me", "User");
+        let review = |at: &str, login: &str| {
+            format!(r#"{{"submittedAt":"{at}","author":{{"login":"{login}"}}}}"#)
         };
+        let early = commit("2026-12-01T09:00:00Z", "me");
 
         // Two comments after the last commit: both wait.
-        let two = format!(
-            "{},{}",
-            alice("2026-12-01T10:00:00Z"),
-            alice("2026-12-01T11:00:00Z")
-        );
-        assert_eq!(badges(r#""2026-12-01T09:00:00Z""#, &two), "💬2");
-        // A commit after the first one answers it.
-        assert_eq!(badges(r#""2026-12-01T10:30:00Z""#, &two), "💬1");
-        // A reply by the author after both answers both.
-        let replied = format!("{two},{}", me("2026-12-01T12:00:00Z"));
-        assert_eq!(badges(r#""2026-12-01T09:00:00Z""#, &replied), "");
-        // A comment after the reply waits again. Bots never count.
-        let again = format!(
-            "{replied},{},{}",
-            alice("2026-12-01T13:00:00Z"),
-            bot("2026-12-01T13:00:00Z")
-        );
-        assert_eq!(badges(r#""2026-12-01T09:00:00Z""#, &again), "💬1");
-        // committedDate keeps the committer's offset: 11:30-05:00 is 16:30Z,
-        // after both comments, even though the string sorts before them.
-        assert_eq!(badges(r#""2026-12-01T11:30:00-05:00""#, &two), "");
-        // No date to compare with: the comment counts.
-        assert_eq!(badges("null", &two), "💬2");
+        let two = [alice("2026-12-01T10:00:00Z"), alice("2026-12-01T11:00:00Z")];
+        assert_eq!(badges(&early, &two, &[]), "💬2");
+        // A commit by the author after the first one answers it.
         assert_eq!(
-            badges(
-                r#""2026-12-01T12:00:00Z""#,
-                r#"{"author":{"login":"alice","__typename":"User"}}"#
-            ),
+            badges(&commit("2026-12-01T10:30:00Z", "me"), &two, &[]),
             "💬1"
         );
+        // A commit by someone else answers nothing.
+        assert_eq!(
+            badges(&commit("2026-12-01T12:00:00Z", "bob"), &two, &[]),
+            "💬2"
+        );
+        // So does a commit with no GitHub user behind it.
+        let unknown = r#"{"committedDate":"2026-12-01T12:00:00Z"}"#;
+        assert_eq!(badges(unknown, &two, &[]), "💬2");
+        // A reply by the author after both answers both.
+        let mut replied = two.to_vec();
+        replied.push(me("2026-12-01T12:00:00Z"));
+        assert_eq!(badges(&early, &replied, &[]), "");
+        // So does a review by the author, such as a reply in a review thread,
+        // but not a review by someone else.
+        let late = |login| [review("2026-12-01T12:00:00Z", login)];
+        assert_eq!(badges(&early, &two, &late("me")), "");
+        assert_eq!(badges(&early, &two, &late("alice")), "💬2");
+        // A comment after the reply waits again. Bots never count.
+        let mut again = replied.clone();
+        again.push(alice("2026-12-01T13:00:00Z"));
+        again.push(comment("2026-12-01T13:00:00Z", "ci", "Bot"));
+        assert_eq!(badges(&early, &again, &[]), "💬1");
+        // A comment from the same second as the answer still counts.
+        let same = [alice("2026-12-01T12:00:00Z")];
+        assert_eq!(badges(&early, &same, &late("me")), "💬1");
+        // committedDate keeps the committer's offset: 11:30-05:00 is 16:30Z,
+        // after a comment at 12:00Z, even though "11:30" sorts before "12:00".
+        let offset = commit("2026-12-01T11:30:00-05:00", "me");
+        assert_eq!(badges(&offset, &[alice("2026-12-01T12:00:00Z")], &[]), "");
+        // No date to compare with: the comment counts.
+        assert_eq!(badges("null", &two, &[]), "💬2");
+        let undated = [r#"{"author":{"login":"alice","__typename":"User"}}"#.to_owned()];
+        assert_eq!(badges(&early, &undated, &[]), "💬1");
     }
 
     #[test]
