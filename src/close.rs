@@ -3,7 +3,7 @@
 //! Closing a pane kills the agent in it, so the tree asks first, and checks
 //! again right before it closes. The zellij calls live in `src/bin/tree.rs`.
 
-use crate::tree::{Closes, Pane};
+use crate::tree::{Closes, Pane, Row};
 
 /// A pane `x` is about to close, as it was when you pressed `x`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +124,30 @@ pub fn own_pane(
     here_pane: Option<&str>,
 ) -> bool {
     here_session == Some(session) && here_pane.and_then(|p| p.trim().parse().ok()) == Some(pane)
+}
+
+/// The row to select once the pane of row `at` closed: the nearest pane
+/// below it, or above it at the bottom. It is the pane's own row, never one
+/// of its PR rows. The closed pane's PR rows are skipped: they go with it.
+pub fn neighbour(rows: &[Row], at: usize) -> Option<usize> {
+    let pane = |i: usize| {
+        rows.get(i)
+            .and_then(|r| r.target.as_ref())
+            .map(|t| (&t.session, t.pane))
+    };
+    let gone = pane(at);
+    let other = |i: &usize| pane(*i).is_some_and(|p| Some(p) != gone);
+    if let Some(below) = (at + 1..rows.len()).find(other) {
+        return Some(below);
+    }
+    let above = (0..at.min(rows.len())).rev().find(other)?;
+    // Up to the first row of that pane.
+    let first = (0..above)
+        .rev()
+        .take_while(|&i| pane(i).is_none() || pane(i) == pane(above))
+        .filter(|&i| pane(i) == pane(above))
+        .last();
+    Some(first.unwrap_or(above))
 }
 
 /// Whether `list`, from `list-panes --json`, still has the terminal pane `id`.
@@ -280,6 +304,39 @@ mod tests {
         assert!(!own_pane("s", 3, Some("s"), Some("4")));
         assert!(!own_pane("s", 3, None, None));
         assert!(!own_pane("s", 3, Some("s"), Some("x")));
+    }
+
+    #[test]
+    fn after_a_close_the_selection_stays_close_by() {
+        let row = |session: &str, pane: u32, url: Option<&str>| Row {
+            spans: Vec::new(),
+            target: Some(crate::tree::Target {
+                session: session.to_owned(),
+                pane,
+                url: url.map(str::to_owned),
+            }),
+        };
+        let blank = Row {
+            spans: Vec::new(),
+            target: None,
+        };
+        let rows = vec![
+            blank.clone(),
+            row("s", 1, None),
+            blank.clone(),
+            row("s", 2, None),
+            row("s", 2, Some("https://pr")),
+            blank.clone(),
+            row("t", 2, None),
+            blank,
+        ];
+        // The next pane down, past the closed pane's own PR row.
+        assert_eq!(neighbour(&rows, 3), Some(6));
+        assert_eq!(neighbour(&rows, 4), Some(6));
+        assert_eq!(neighbour(&rows, 1), Some(3));
+        // At the bottom, the pane above, on its own row.
+        assert_eq!(neighbour(&rows, 6), Some(3));
+        assert_eq!(neighbour(&rows[..2], 1), None);
     }
 
     #[test]

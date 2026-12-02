@@ -299,12 +299,13 @@ struct Answer {
 /// A pane in a zellij session.
 type PaneKey = (String, u32);
 
-/// What a jump or an open reports back to the screen.
+/// What a jump or an open reports back to the screen. A close gives the
+/// pane too, when it is gone.
 enum Done {
     Jump { worked: bool, message: String },
     Open(String),
     Answer(String),
-    Close(String),
+    Close(Option<PaneKey>, String),
 }
 
 impl App {
@@ -436,9 +437,18 @@ impl App {
                         self.previewing = None;
                         self.message = Some(message);
                     }
-                    Done::Close(message) => {
+                    Done::Close(closed, message) => {
                         self.closing_now = false;
                         self.message = Some(message);
+                        // Stay where you were: on the next pane, not on
+                        // the first row the next refresh would pick.
+                        let selected = self.target().map(|t| (t.session.clone(), t.pane));
+                        if closed.is_some()
+                            && closed == selected
+                            && let Some(at) = self.list.selected()
+                        {
+                            self.select(close::neighbour(&self.rows, at));
+                        }
                         let _ = wake.send(());
                     }
                 }
@@ -673,9 +683,10 @@ impl App {
         self.closing_now = true;
         let done = done.clone();
         std::thread::spawn(move || {
-            let _ = done.send(Done::Close(match close_pane(&closing) {
-                Ok(message) | Err(message) => message,
-            }));
+            let _ = done.send(match close_pane(&closing) {
+                Ok(message) => Done::Close(Some((closing.session.clone(), closing.pane)), message),
+                Err(message) => Done::Close(None, message),
+            });
         });
     }
 
@@ -737,8 +748,19 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
+        // The close question takes as many rows as it needs, so its warning
+        // and its y/n are never cut, even in a narrow popup.
+        let many = self.snapshot.as_ref().is_some_and(|s| s.many_sessions);
+        let question = self.closing.as_ref().map(|c| {
+            preview::wrap(&[c.question(many)], frame.area().width as usize)
+                .into_iter()
+                .map(|row| row.text)
+                .collect::<Vec<_>>()
+        });
+        let footer_rows = question.as_ref().map_or(1, |q| q.len().clamp(1, 4) as u16);
         let [body, footer] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+            Layout::vertical([Constraint::Min(1), Constraint::Length(footer_rows)])
+                .areas(frame.area());
         if !self.loaded {
             frame.render_widget(Paragraph::new("reading the zellij sessions…"), body);
         } else {
@@ -791,14 +813,13 @@ impl App {
             frame.render_stateful_widget(list, body, &mut self.list);
             self.link_rows(frame.buffer_mut(), body);
         }
-        if let Some(closing) = &self.closing {
-            // The question alone, so its y/n never gets cut.
-            let many = self.snapshot.as_ref().is_some_and(|s| s.many_sessions);
-            let question = Span::styled(
-                closing.question(many),
-                Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-            );
-            frame.render_widget(Paragraph::new(Line::from(question)), footer);
+        if let Some(question) = question {
+            let red = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
+            let lines: Vec<Line> = question
+                .into_iter()
+                .map(|row| Line::from(Span::styled(row, red)))
+                .collect();
+            frame.render_widget(Paragraph::new(lines), footer);
             return;
         }
         let mut spans = Vec::new();
