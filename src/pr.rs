@@ -27,6 +27,45 @@ pub struct Pr {
     /// so a new tag does not fire a burst of notifications.
     #[serde(default)]
     pub checked: bool,
+    /// The last known value of each GitHub field that can be UNKNOWN for a while.
+    #[serde(default, skip_serializing_if = "Known::is_empty")]
+    pub known: Known,
+    /// When `gh` was asked for the answer behind `badges`, in Unix milliseconds.
+    /// An answer asked for before this one is older, so `apply` drops it.
+    #[serde(default)]
+    pub asked_at: u64,
+}
+
+/// The last known value of the GitHub fields that can be unknown for a while.
+///
+/// GitHub computes the merge state in the background. While it works, which
+/// happens after each push to the PR or to its base branch, `mergeable` and
+/// `mergeStateStatus` say `UNKNOWN`. Without these values, `✓ready` or
+/// `⚠conflict` would drop for one refresh and come back on the next, and the
+/// notify hook would hear `ready` or `conflict` again.
+///
+/// `summarize` uses the value saved here while GitHub says `UNKNOWN`.
+/// It never saves `UNKNOWN` itself.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
+pub struct Known {
+    /// `mergeable`: `MERGEABLE` or `CONFLICTING`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mergeable: Option<String>,
+    /// `mergeStateStatus`, such as `CLEAN` or `BLOCKED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_state: Option<String>,
+    /// The `oid` of the last commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// The CI state (`statusCheckRollup.state`) of that commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<String>,
+}
+
+impl Known {
+    pub fn is_empty(&self) -> bool {
+        *self == Known::default()
+    }
 }
 
 /// One tagged pane. Saved as JSON in `tags_dir()`, see `tag_path`.
@@ -66,6 +105,25 @@ impl Pr {
         self.checked || !self.badges.is_empty()
     }
 
+    /// `known`, with the gaps filled from the badges. A tag saved before
+    /// `known` existed has only its badges: `✓ready` means GitHub last said
+    /// `MERGEABLE` and `CLEAN`, and `⚠conflict` means `CONFLICTING`.
+    fn known_values(&self) -> Known {
+        let mut known = self.known.clone();
+        let has = |badge| has_badge(&self.badges, badge);
+        if known.mergeable.is_none() {
+            if has("⚠conflict") {
+                known.mergeable = Some("CONFLICTING".into());
+            } else if has("✓ready") {
+                known.mergeable = Some("MERGEABLE".into());
+            }
+        }
+        if known.merge_state.is_none() && has("✓ready") {
+            known.merge_state = Some("CLEAN".into());
+        }
+        known
+    }
+
     /// `github.com` for `https://github.com/o/r/pull/1`.
     pub fn host(&self) -> &str {
         self.url
@@ -89,67 +147,102 @@ impl PaneTag {
         true
     }
 
-    /// Take the new state of each PR, keyed by URL. A merged or closed PR
-    /// leaves the tag. A PR with no entry (`gh` failed) keeps its old badges.
-    /// Returns what changed, for the log and the notify hook.
-    ///
-    /// When no PR is left, the pane gets its old name back: see `update_pane`
-    /// in `src/bin/pr.rs`.
-    pub fn apply(&mut self, statuses: &HashMap<String, PrStatus>) -> Vec<Change> {
-        let mut changes = Vec::new();
-        self.prs.retain_mut(|p| {
-            let Some(status) = statuses.get(&p.url) else {
-                return true;
-            };
-            let end = match (status.finished, status.merged) {
-                (false, _) => None,
-                (true, true) => Some(End::Merged),
-                (true, false) => Some(End::Closed),
-            };
-            if end.is_some() || status.badges != p.badges {
-                changes.push(Change {
-                    pr: p.clone(),
-                    badges: status.badges.clone(),
-                    end,
-                });
-            }
-            p.badges = status.badges.clone();
-            p.checked = true;
-            end.is_none()
-        });
-        changes
-    }
-
-    /// One `Notice` per event in `changes`, for the notify hook.
+    /// Where this pane is, for the notify hook.
     /// `tab` is the name of the pane's tab, when zellij told us.
-    pub fn notices(&self, tab: Option<&str>, changes: &[Change]) -> Vec<Notice> {
+    pub fn place(&self, tab: Option<&str>) -> Place {
         let title = self.base.trim();
-        let mut notices = Vec::new();
-        for change in changes {
-            let pr = &change.pr;
-            let repo = pr.repo();
-            let place = match repo {
-                Some((_, name)) => format!("PR #{} in {name}", pr.number),
-                None => format!("PR #{}", pr.number),
-            };
-            for event in change.events() {
-                notices.push(Notice {
-                    event: event.name(),
-                    message: format!("{place}: {}", event.says(&change.badges)),
-                    number: pr.number,
-                    url: pr.url.clone(),
-                    repo: repo.map(|(owner, name)| format!("{owner}/{name}")),
-                    badges_before: pr.badges.clone(),
-                    badges_now: change.badges.clone(),
-                    session: self.session.clone(),
-                    tab: tab.map(str::to_owned),
-                    pane_id: self.pane,
-                    pane_title: (!title.is_empty()).then(|| title.to_owned()),
-                });
+        Place {
+            session: self.session.clone(),
+            tab: tab.map(str::to_owned),
+            pane_id: self.pane,
+            pane_title: (!title.is_empty()).then(|| title.to_owned()),
+        }
+    }
+}
+
+/// One `gh` answer about a PR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answer {
+    /// When `gh` was asked, in Unix milliseconds.
+    pub asked_at: u64,
+    /// The `pullRequest` object of `STATUS_QUERY`.
+    pub pr: serde_json::Value,
+}
+
+/// Take the `gh` answers, keyed by PR URL, into `tags`.
+///
+/// Several panes can hold the same PR. Pass every tag that holds a PR in
+/// `answers`, not only the ones that are due: they all get the same state, and
+/// each PR change comes back once, however many panes hold the PR. So the
+/// notify hook hears each event once.
+///
+/// The state before is the copy with the newest answer. An answer asked for
+/// before that one is dropped: two refreshes can ask about the same PR at
+/// the same time, and the slow one must not bring the old state back.
+///
+/// A merged or closed PR leaves every tag. A PR with no answer (`gh` failed)
+/// keeps its old badges. Returns what changed, one entry per PR, sorted by
+/// URL, for the log and the notify hook.
+///
+/// When no PR is left on a tag, the pane gets its old name back: see
+/// `update_pane` in `src/bin/pr.rs`.
+pub fn apply(tags: &mut [PaneTag], answers: &HashMap<String, Answer>) -> Vec<Change> {
+    let mut urls: Vec<&String> = answers.keys().collect();
+    urls.sort();
+    let mut changes = Vec::new();
+    for url in urls {
+        let answer = &answers[url];
+        let Some(before) = tags
+            .iter()
+            .flat_map(|t| &t.prs)
+            .filter(|p| &p.url == url)
+            .max_by_key(|p| (p.seen(), p.asked_at))
+            .cloned()
+        else {
+            continue;
+        };
+        if answer.asked_at <= before.asked_at {
+            continue;
+        }
+        let Some(status) = summarize(&answer.pr, &before.known_values()) else {
+            continue;
+        };
+        let end = match (status.finished, status.merged) {
+            (false, _) => None,
+            (true, true) => Some(End::Merged),
+            (true, false) => Some(End::Closed),
+        };
+        for tag in tags.iter_mut() {
+            if end.is_some() {
+                tag.prs.retain(|p| &p.url != url);
+                continue;
+            }
+            for p in tag.prs.iter_mut().filter(|p| &p.url == url) {
+                p.badges = status.badges.clone();
+                p.checked = true;
+                p.known = status.known.clone();
+                p.asked_at = answer.asked_at;
             }
         }
-        notices
+        if end.is_some() || status.badges != before.badges {
+            changes.push(Change {
+                pr: before,
+                badges: status.badges,
+                end,
+            });
+        }
     }
+    changes
+}
+
+/// A pane that holds a PR.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub session: String,
+    pub tab: Option<String>,
+    pub pane_id: u32,
+    /// The pane's own title, without the PR tag.
+    pub pane_title: Option<String>,
 }
 
 /// How a PR left the tag.
@@ -178,6 +271,41 @@ impl Change {
             Some(End::Closed) => format!("{} is closed", self.pr.url),
             None => format!("{}: {:?} -> {:?}", self.pr.url, self.pr.badges, self.badges),
         }
+    }
+
+    /// One `Notice` per event, for the notify hook. `places` are the panes
+    /// that hold the PR. The notice names the first one, by session then
+    /// pane id, and lists them all. No place, no notice.
+    pub fn notices(&self, places: &[Place]) -> Vec<Notice> {
+        let mut places = places.to_vec();
+        places.sort_by(|a, b| (&a.session, a.pane_id).cmp(&(&b.session, b.pane_id)));
+        places.dedup();
+        let Some(first) = places.first() else {
+            return Vec::new();
+        };
+        let pr = &self.pr;
+        let repo = pr.repo();
+        let name = match repo {
+            Some((_, name)) => format!("PR #{} in {name}", pr.number),
+            None => format!("PR #{}", pr.number),
+        };
+        self.events()
+            .into_iter()
+            .map(|event| Notice {
+                event: event.name(),
+                message: format!("{name}: {}", event.says(&self.badges)),
+                number: pr.number,
+                url: pr.url.clone(),
+                repo: repo.map(|(owner, name)| format!("{owner}/{name}")),
+                badges_before: pr.badges.clone(),
+                badges_now: self.badges.clone(),
+                session: first.session.clone(),
+                tab: first.tab.clone(),
+                pane_id: first.pane_id,
+                pane_title: first.pane_title.clone(),
+                panes: places.clone(),
+            })
+            .collect()
     }
 
     /// The events worth telling the user about. None on the first answer
@@ -283,11 +411,15 @@ pub struct Notice {
     pub repo: Option<String>,
     pub badges_before: String,
     pub badges_now: String,
+    /// `session`, `tab`, `pane_id` and `pane_title` name the first pane in
+    /// `panes`.
     pub session: String,
     pub tab: Option<String>,
     pub pane_id: u32,
     /// The pane's own title, without the PR tag.
     pub pane_title: Option<String>,
+    /// Every pane that holds the PR, sorted by session, then pane id.
+    pub panes: Vec<Place>,
 }
 
 /// True if `badges` holds `badge` as a whole word.
@@ -448,7 +580,7 @@ pub const STATUS_QUERY: &str = "query($owner: String!, $name: String!, $number: 
       state isDraft mergeable mergeStateStatus reviewDecision
       author { login }
       commits(last: 1) { nodes { commit {
-        committedDate author { user { login } } committer { user { login } }
+        oid committedDate author { user { login } } committer { user { login } }
         statusCheckRollup { state }
       } } }
       latestReviews(last: 20) { nodes { state } }
@@ -466,9 +598,12 @@ pub struct PrStatus {
     /// Merged, not just closed. Only set when `finished` is.
     pub merged: bool,
     pub badges: String,
+    /// What the badges were built from, to save for the next answer.
+    pub known: Known,
 }
 
-/// Turn the `pullRequest` object of `STATUS_QUERY` into badges:
+/// Turn the `pullRequest` object of `STATUS_QUERY` into badges, with `before`
+/// as the last known values (see `Known`):
 ///
 /// - CI: `CI…` running, `CI✓` passed, `CI✗` failed.
 /// - Review: `✓ready` approved and nothing blocks the merge, `✓approved`
@@ -477,18 +612,19 @@ pub struct PrStatus {
 /// - `💬N`: unresolved review threads, plus top-level comments still waiting for
 ///   the author. See `waiting_comments`.
 /// - `⚠conflict` and `draft`.
-pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
+pub fn summarize(pr: &serde_json::Value, before: &Known) -> Option<PrStatus> {
     let state = pr["state"].as_str()?;
     if matches!(state, "MERGED" | "CLOSED") {
         return Some(PrStatus {
             finished: true,
             merged: state == "MERGED",
-            badges: String::new(),
+            ..Default::default()
         });
     }
+    let known = known_now(pr, before);
     let mut badges: Vec<String> = Vec::new();
 
-    let ci = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str();
+    let ci = known.ci.as_deref();
     match ci {
         Some("SUCCESS") => badges.push("CI✓".into()),
         Some("FAILURE" | "ERROR") => badges.push("CI✗".into()),
@@ -498,7 +634,7 @@ pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
 
     match review(pr) {
         Some(Review::ChangesRequested) => badges.push("✗changes".into()),
-        Some(Review::Approved) if ready_to_merge(pr, ci) => badges.push("✓ready".into()),
+        Some(Review::Approved) if ready_to_merge(pr, &known) => badges.push("✓ready".into()),
         Some(Review::Approved) => badges.push("✓approved".into()),
         None => {}
     }
@@ -511,7 +647,7 @@ pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
         badges.push(format!("💬{}", open_threads + comments));
     }
 
-    if pr["mergeable"].as_str() == Some("CONFLICTING") {
+    if known.mergeable.as_deref() == Some("CONFLICTING") {
         badges.push("⚠conflict".into());
     }
     if pr["isDraft"].as_bool() == Some(true) {
@@ -519,8 +655,44 @@ pub fn summarize(pr: &serde_json::Value) -> Option<PrStatus> {
     }
     Some(PrStatus {
         badges: badges.join(" "),
+        known,
         ..Default::default()
     })
+}
+
+/// The values of `Known` in this answer. Where GitHub does not know yet,
+/// the value from `before` stays.
+///
+/// - `mergeable` and `mergeStateStatus` say `UNKNOWN` while GitHub computes
+///   them. A missing field counts as unknown too.
+/// - `statusCheckRollup` is null when the commit has no check at all. That is
+///   true for a new commit, before its checks start. But a commit that already
+///   had a CI state cannot lose it, so for the same commit, a null keeps the
+///   old state.
+///
+/// The other fields we read (`state`, `isDraft`, `reviewDecision`, reviews,
+/// threads and comments) have no unknown value.
+fn known_now(pr: &serde_json::Value, before: &Known) -> Known {
+    let fresh = |field: &str, old: &Option<String>| {
+        pr[field]
+            .as_str()
+            .filter(|v| *v != "UNKNOWN")
+            .map(str::to_owned)
+            .or_else(|| old.clone())
+    };
+    let commit = &pr["commits"]["nodes"][0]["commit"];
+    let oid = commit["oid"].as_str().map(str::to_owned);
+    let same_commit = oid.is_some() && oid == before.commit;
+    let ci = commit["statusCheckRollup"]["state"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| before.ci.clone().filter(|_| same_commit));
+    Known {
+        mergeable: fresh("mergeable", &before.mergeable),
+        merge_state: fresh("mergeStateStatus", &before.merge_state),
+        commit: oid,
+        ci,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -561,15 +733,16 @@ fn review(pr: &serde_json::Value) -> Option<Review> {
 /// GitHub says so with `mergeStateStatus`: `CLEAN`, or `HAS_HOOKS` when the
 /// server runs its own hooks on merge. Every other value blocks: `BLOCKED`
 /// (a required review or check is missing), `BEHIND` (the branch must be
-/// updated first), `UNSTABLE` (a check failed), `DIRTY` (conflict), and
-/// `UNKNOWN` (GitHub has not computed it yet).
+/// updated first), `UNSTABLE` (a check failed) and `DIRTY` (conflict).
+/// While GitHub says `UNKNOWN`, the last known value decides: see `Known`.
+/// With no known value at all, the PR is not ready.
 ///
 /// CI must also be green or absent, so `✓ready` never shows next to `CI✗` or
 /// `CI…`. A draft is never ready: GitHub reports drafts as `CLEAN` too.
-fn ready_to_merge(pr: &serde_json::Value, ci: Option<&str>) -> bool {
-    matches!(pr["mergeStateStatus"].as_str(), Some("CLEAN" | "HAS_HOOKS"))
-        && pr["mergeable"].as_str() == Some("MERGEABLE")
-        && matches!(ci, None | Some("SUCCESS"))
+fn ready_to_merge(pr: &serde_json::Value, known: &Known) -> bool {
+    matches!(known.merge_state.as_deref(), Some("CLEAN" | "HAS_HOOKS"))
+        && known.mergeable.as_deref() == Some("MERGEABLE")
+        && matches!(known.ci.as_deref(), None | Some("SUCCESS"))
         && pr["isDraft"].as_bool() != Some(true)
 }
 
@@ -879,7 +1052,7 @@ mod tests {
     }
 
     fn status(json: &str) -> PrStatus {
-        summarize(&serde_json::from_str(json).unwrap()).unwrap()
+        summarize(&serde_json::from_str(json).unwrap(), &Known::default()).unwrap()
     }
 
     #[test]
@@ -895,13 +1068,8 @@ mod tests {
                     {"author":{"login":"me","__typename":"User"}},
                     {"author":{"login":"alice","__typename":"User"}}]}}"#,
         );
-        assert_eq!(
-            s,
-            PrStatus {
-                badges: "CI✓ 💬2".into(),
-                ..Default::default()
-            }
-        );
+        assert_eq!(s.badges, "CI✓ 💬2");
+        assert!(!s.finished);
     }
 
     #[test]
@@ -1029,7 +1197,7 @@ mod tests {
     }
 
     fn badges_of(v: serde_json::Value) -> String {
-        summarize(&v).unwrap().badges
+        summarize(&v, &Known::default()).unwrap().badges
     }
 
     #[test]
@@ -1121,68 +1289,128 @@ mod tests {
             v["mergeable"] = serde_json::json!("UNKNOWN");
             v["reviewThreads"]["nodes"] = serde_json::json!([{"isResolved": false}]);
             assert_eq!(
-                summarize(&v),
+                summarize(&v, &Known::default()),
                 Some(PrStatus {
                     finished: true,
                     merged: state == "MERGED",
-                    badges: String::new()
+                    ..Default::default()
                 }),
                 "{state}"
             );
         }
     }
 
-    fn statuses(list: &[(&Pr, PrStatus)]) -> HashMap<String, PrStatus> {
+    /// A `gh` answer for an open PR that gives exactly `badges`. Each badge
+    /// sets the fields GitHub would send for it.
+    fn open_answer(badges: &str) -> serde_json::Value {
+        let has = |b: &str| has_badge(badges, b);
+        let ci = if has("CI✓") {
+            serde_json::json!({"state": "SUCCESS"})
+        } else if has("CI✗") {
+            serde_json::json!({"state": "FAILURE"})
+        } else if has("CI…") {
+            serde_json::json!({"state": "PENDING"})
+        } else {
+            serde_json::Value::Null
+        };
+        let (decision, merge_state) = if has("✓ready") {
+            ("APPROVED", "CLEAN")
+        } else if has("✓approved") {
+            ("APPROVED", "BLOCKED")
+        } else if has("✗changes") {
+            ("CHANGES_REQUESTED", "BLOCKED")
+        } else {
+            ("REVIEW_REQUIRED", "BLOCKED")
+        };
+        let conflict = has("⚠conflict");
+        let threads: Vec<_> = (0..comment_count(badges))
+            .map(|_| serde_json::json!({"isResolved": false}))
+            .collect();
+        let v = serde_json::json!({
+            "state": "OPEN",
+            "isDraft": has("draft"),
+            "mergeable": if conflict { "CONFLICTING" } else { "MERGEABLE" },
+            "mergeStateStatus": if conflict { "DIRTY" } else { merge_state },
+            "reviewDecision": decision,
+            "author": {"login": "me"},
+            "commits": {"nodes": [{"commit": {"oid": "c1", "statusCheckRollup": ci}}]},
+            "reviewThreads": {"nodes": threads},
+        });
+        assert_eq!(summarize(&v, &Known::default()).unwrap().badges, badges);
+        v
+    }
+
+    /// The answer asked for at `asked_at` (Unix ms) says the PR shows `badges`.
+    fn open_at(asked_at: u64, badges: &str) -> Answer {
+        Answer {
+            asked_at,
+            pr: open_answer(badges),
+        }
+    }
+
+    /// The answer asked for at `asked_at` says the PR is merged or closed.
+    fn ended_at(asked_at: u64, state: &str) -> Answer {
+        Answer {
+            asked_at,
+            pr: serde_json::json!({"state": state}),
+        }
+    }
+
+    fn answers(list: &[(&Pr, Answer)]) -> HashMap<String, Answer> {
         list.iter()
-            .map(|(p, s)| (p.url.clone(), s.clone()))
+            .map(|(p, a)| (p.url.clone(), a.clone()))
             .collect()
     }
 
-    fn open(badges: &str) -> PrStatus {
-        PrStatus {
-            badges: badges.into(),
+    /// A tag on pane `pane` of session `s` that holds `prs`.
+    fn tag_with(pane: u32, prs: impl IntoIterator<Item = Pr>) -> PaneTag {
+        PaneTag {
+            session: "s".into(),
+            pane,
+            base: format!("pane {pane}"),
+            prs: prs.into_iter().collect(),
             ..Default::default()
         }
     }
 
-    fn done() -> PrStatus {
-        PrStatus {
-            finished: true,
-            ..Default::default()
-        }
-    }
-
-    fn merged() -> PrStatus {
-        PrStatus {
-            finished: true,
-            merged: true,
-            ..Default::default()
-        }
+    /// The events of `changes`, as seen from `tags`.
+    fn sent(tags: &[PaneTag], changes: &[Change]) -> Vec<&'static str> {
+        let places: Vec<Place> = tags.iter().map(|t| t.place(None)).collect();
+        changes
+            .iter()
+            .flat_map(|c| c.notices(&places))
+            .map(|n| n.event)
+            .collect()
     }
 
     #[test]
     fn a_finished_pr_leaves_the_tag() {
         let (a, b) = (pr(438), pr(441));
-        let mut tag = PaneTag {
-            session: "s".into(),
-            pane: 3,
-            base: "Fix camera".into(),
-            ..Default::default()
-        };
-        tag.add(a.clone());
-        tag.add(b.clone());
+        let mut tags = [tag_with(3, [])];
+        tags[0].base = "Fix camera".into();
+        tags[0].add(a.clone());
+        tags[0].add(b.clone());
 
         // Both open: new badges, and the name shows them.
-        let log = tag.apply(&statuses(&[(&a, open("CI✓ ✓ready")), (&b, open("CI…"))]));
+        let log = apply(
+            &mut tags,
+            &answers(&[(&a, open_at(1, "CI✓ ✓ready")), (&b, open_at(1, "CI…"))]),
+        );
         assert_eq!(log.len(), 2);
-        assert_eq!(tag.name(), "#438 CI✓ ✓ready | #441 CI… · Fix camera");
+        assert_eq!(tags[0].name(), "#438 CI✓ ✓ready | #441 CI… · Fix camera");
 
         // `gh` failed for both: no entry, nothing changes.
-        assert!(tag.apply(&HashMap::new()).is_empty());
-        assert_eq!(tag.prs.len(), 2);
+        assert!(apply(&mut tags, &HashMap::new()).is_empty());
+        assert_eq!(tags[0].prs.len(), 2);
 
         // #438 is merged: only #441 is left in the name.
-        let log = tag.apply(&statuses(&[(&a, merged()), (&b, open("CI✓ ✗changes"))]));
+        let log = apply(
+            &mut tags,
+            &answers(&[
+                (&a, ended_at(2, "MERGED")),
+                (&b, open_at(2, "CI✓ ✗changes")),
+            ]),
+        );
         assert_eq!(
             log.iter().map(Change::log_line).collect::<Vec<_>>(),
             vec![
@@ -1190,16 +1418,368 @@ mod tests {
                 "https://github.com/o/r/pull/441: \"CI…\" -> \"CI✓ ✗changes\"".to_owned(),
             ]
         );
-        assert_eq!(tag.name(), "#441 CI✓ ✗changes · Fix camera");
+        assert_eq!(tags[0].name(), "#441 CI✓ ✗changes · Fix camera");
 
         // #441 is closed without a merge: no PR left, so the pane gets its
         // old name back.
-        let log = tag.apply(&statuses(&[(&b, done())]));
+        let log = apply(&mut tags, &answers(&[(&b, ended_at(3, "CLOSED"))]));
         assert_eq!(
             log[0].log_line(),
             "https://github.com/o/r/pull/441 is closed"
         );
-        assert!(tag.prs.is_empty());
+        assert!(tags[0].prs.is_empty());
+    }
+
+    #[test]
+    fn the_first_answer_sends_no_event() {
+        let a = pr(438);
+        let mut tags = [tag_with(3, [a.clone()])];
+
+        // First answer: no event, even for a failed CI.
+        let log = apply(&mut tags, &answers(&[(&a, open_at(1, "CI✗ 💬2"))]));
+        assert_eq!(log.len(), 1);
+        assert!(sent(&tags, &log).is_empty());
+
+        // The next change does send one.
+        let log = apply(&mut tags, &answers(&[(&a, open_at(2, "CI✓ 💬2"))]));
+        assert_eq!(sent(&tags, &log), vec!["ci_passed"]);
+    }
+
+    #[test]
+    fn a_first_answer_with_no_badge_still_counts_as_checked() {
+        let a = pr(438);
+        let mut tags = [tag_with(3, [a.clone()])];
+        // No CI, no review: nothing to show, and nothing changes in the name.
+        assert!(apply(&mut tags, &answers(&[(&a, open_at(1, ""))])).is_empty());
+        assert!(tags[0].prs[0].checked);
+        // The merge still sends its event.
+        let log = apply(&mut tags, &answers(&[(&a, ended_at(2, "MERGED"))]));
+        assert_eq!(sent(&tags, &log), vec!["merged"]);
+    }
+
+    #[test]
+    fn a_tag_saved_before_checked_existed_counts_badges_as_seen() {
+        let mut tags: [PaneTag; 1] = [serde_json::from_str(
+            r##"{"session":"s","pane":3,"base":"","applied":"#438 CI…",
+                "prs":[{"url":"https://github.com/o/r/pull/438","number":438,"badges":"CI…"}]}"##,
+        )
+        .unwrap()];
+        assert!(!tags[0].prs[0].checked);
+        let log = apply(&mut tags, &answers(&[(&pr(438), open_at(1, "CI✗"))]));
+        assert_eq!(sent(&tags, &log), vec!["ci_failed"]);
+    }
+
+    #[test]
+    fn merged_and_closed_send_their_own_event() {
+        let a = pr(438);
+        for (state, event, says) in [
+            ("MERGED", "merged", "merged"),
+            ("CLOSED", "closed", "closed without merge"),
+        ] {
+            let mut tags = [tag_with(3, [a.clone()])];
+            tags[0].prs[0].checked = true;
+            tags[0].prs[0].badges = "CI✓ ✓ready".into();
+            let log = apply(&mut tags, &answers(&[(&a, ended_at(1, state))]));
+            let notices = log[0].notices(&[tags[0].place(None)]);
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].event, event);
+            assert_eq!(notices[0].message, format!("PR #438 in r: {says}"));
+            assert_eq!(notices[0].badges_before, "CI✓ ✓ready");
+            assert_eq!(notices[0].badges_now, "");
+        }
+    }
+
+    /// PR 441, checked, with these badges.
+    fn checked(badges: &str) -> Pr {
+        let mut p = pr(441);
+        p.badges = badges.into();
+        p.checked = true;
+        p
+    }
+
+    #[test]
+    fn a_pr_in_two_panes_sends_each_event_once() {
+        let p = checked("CI… ✓approved");
+        let mut tags = [tag_with(1, [p.clone()]), tag_with(2, [p.clone()])];
+        let log = apply(&mut tags, &answers(&[(&p, open_at(1, "CI✓ ✓ready"))]));
+        assert_eq!(sent(&tags, &log), vec!["ci_passed", "ready"]);
+        // Both panes show the new state.
+        for tag in &tags {
+            assert_eq!(tag.prs[0].badges, "CI✓ ✓ready");
+        }
+        // The same answer again changes nothing, in either pane.
+        assert!(apply(&mut tags, &answers(&[(&p, open_at(2, "CI✓ ✓ready"))])).is_empty());
+        // A merge leaves both tags, and says so once.
+        let log = apply(&mut tags, &answers(&[(&p, ended_at(3, "MERGED"))]));
+        assert_eq!(sent(&tags, &log), vec!["merged"]);
+        assert!(tags.iter().all(|t| t.prs.is_empty()));
+    }
+
+    #[test]
+    fn a_pane_behind_the_others_does_not_send_the_event_again() {
+        // Pane 2 still has an old copy of the PR, for example because its
+        // tag was saved by an older version. The newest copy decides.
+        let mut new = checked("CI✓ ✓ready");
+        new.asked_at = 5;
+        let mut old = checked("CI… ✓approved");
+        old.asked_at = 2;
+        let mut tags = [tag_with(1, [new.clone()]), tag_with(2, [old])];
+        let log = apply(&mut tags, &answers(&[(&new, open_at(6, "CI✓ ✓ready"))]));
+        assert!(log.is_empty());
+        assert_eq!(tags[1].prs[0].badges, "CI✓ ✓ready");
+    }
+
+    #[test]
+    fn a_new_pane_with_a_known_pr_neither_mutes_nor_doubles_an_event() {
+        // Pane 1 has watched the PR for a while. Pane 2 just got tagged.
+        let known = checked("CI✓ ✓approved");
+        let fresh = pr(441);
+        let mut tags = [tag_with(1, [known.clone()]), tag_with(2, [fresh])];
+        let log = apply(&mut tags, &answers(&[(&known, open_at(1, "CI✓ ✓ready"))]));
+        assert_eq!(sent(&tags, &log), vec!["ready"]);
+        assert!(tags[1].prs[0].checked);
+        assert_eq!(tags[1].prs[0].badges, "CI✓ ✓ready");
+    }
+
+    #[test]
+    fn an_older_answer_is_dropped() {
+        // Two refreshes asked about the PR. The one that asked last answered
+        // first. The slow one then comes in with the older state.
+        let p = checked("CI… ✓approved");
+        let mut tags = [tag_with(1, [p.clone()])];
+        let log = apply(&mut tags, &answers(&[(&p, open_at(20, "CI✓ ✓ready"))]));
+        assert_eq!(sent(&tags, &log), vec!["ci_passed", "ready"]);
+        let log = apply(&mut tags, &answers(&[(&p, open_at(10, "CI✗ ✓approved"))]));
+        assert!(log.is_empty());
+        assert_eq!(tags[0].prs[0].badges, "CI✓ ✓ready");
+        // So the next answer, the same as the newest, sends nothing again.
+        assert!(apply(&mut tags, &answers(&[(&p, open_at(30, "CI✓ ✓ready"))])).is_empty());
+    }
+
+    /// `open_answer(badges)` with `mergeable` and `mergeStateStatus` replaced.
+    fn computing(badges: &str, mergeable: Option<&str>, merge_state: Option<&str>) -> Answer {
+        let mut v = open_answer(badges);
+        for (field, value) in [("mergeable", mergeable), ("mergeStateStatus", merge_state)] {
+            match value {
+                Some(value) => v[field] = serde_json::json!(value),
+                None => {
+                    v.as_object_mut().unwrap().remove(field);
+                }
+            }
+        }
+        Answer { asked_at: 0, pr: v }
+    }
+
+    #[test]
+    fn an_unknown_merge_state_keeps_the_last_known_one() {
+        for (badges, mergeable, merge_state) in [
+            ("CI✓ ✓ready", Some("UNKNOWN"), Some("UNKNOWN")),
+            ("CI✓ ✓ready", Some("MERGEABLE"), Some("UNKNOWN")),
+            ("CI✓ ✓ready", Some("UNKNOWN"), Some("CLEAN")),
+            ("CI✓ ✓ready", None, None),
+            ("CI✓ ✓approved ⚠conflict", Some("UNKNOWN"), Some("UNKNOWN")),
+            ("CI✓ ✓approved ⚠conflict", Some("UNKNOWN"), Some("DIRTY")),
+        ] {
+            let p = checked("CI✓ ✓approved");
+            let mut tags = [tag_with(1, [p.clone()])];
+            let log = apply(&mut tags, &answers(&[(&p, open_at(1, badges))]));
+            assert_eq!(log.len(), 1, "{badges}");
+            // GitHub computes the merge state again: the badges stay.
+            let mut unknown = computing(badges, mergeable, merge_state);
+            unknown.asked_at = 2;
+            let log = apply(&mut tags, &answers(&[(&p, unknown)]));
+            assert!(log.is_empty(), "{badges} {mergeable:?} {merge_state:?}");
+            assert_eq!(tags[0].prs[0].badges, badges);
+            // And when it knows again, the same state sends nothing.
+            let log = apply(&mut tags, &answers(&[(&p, open_at(3, badges))]));
+            assert!(sent(&tags, &log).is_empty(), "{badges}");
+        }
+    }
+
+    #[test]
+    fn unknown_is_never_saved_as_known() {
+        let p = checked("CI✓ ✓ready");
+        let mut tags = [tag_with(1, [p.clone()])];
+        apply(&mut tags, &answers(&[(&p, open_at(1, "CI✓ ✓ready"))]));
+        let mut unknown = computing("CI✓ ✓ready", Some("UNKNOWN"), Some("UNKNOWN"));
+        for at in 2..5 {
+            unknown.asked_at = at;
+            apply(&mut tags, &answers(&[(&p, unknown.clone())]));
+        }
+        let known = &tags[0].prs[0].known;
+        assert_eq!(known.mergeable.as_deref(), Some("MERGEABLE"));
+        assert_eq!(known.merge_state.as_deref(), Some("CLEAN"));
+    }
+
+    #[test]
+    fn with_nothing_known_an_unknown_merge_state_is_not_ready() {
+        let v = computing("CI✓ ✓ready", Some("UNKNOWN"), Some("UNKNOWN")).pr;
+        assert_eq!(
+            summarize(&v, &Known::default()).unwrap().badges,
+            "CI✓ ✓approved"
+        );
+    }
+
+    #[test]
+    fn an_event_fires_again_once_the_state_really_went_away() {
+        let p = checked("CI✓ ✓approved");
+        let mut tags = [tag_with(1, [p.clone()])];
+        let mut events = Vec::new();
+        for (at, badges) in [
+            (1, "CI✓ ✓ready"),
+            // A push: CI runs again, so the PR is no longer ready.
+            (2, "CI… ✓approved"),
+            (3, "CI✓ ✓ready"),
+            // The base branch moved and now conflicts.
+            (4, "CI✓ ✓approved ⚠conflict"),
+            (5, "CI✓ ✓ready"),
+            (6, "CI✓ ✓approved ⚠conflict"),
+        ] {
+            let log = apply(&mut tags, &answers(&[(&p, open_at(at, badges))]));
+            events.extend(sent(&tags, &log));
+        }
+        assert_eq!(
+            events,
+            vec![
+                "ready",
+                "ci_passed",
+                "ready",
+                "conflict",
+                "ready",
+                "conflict"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tag_saved_before_known_existed_holds_its_badges() {
+        // An old tag: badges, but no `known` and no `asked_at`.
+        for badges in ["CI✓ ✓ready", "CI✓ ✓approved ⚠conflict"] {
+            let p = checked(badges);
+            assert!(p.known.is_empty());
+            let mut tags = [tag_with(1, [p.clone()])];
+            let mut unknown = computing(badges, Some("UNKNOWN"), Some("UNKNOWN"));
+            unknown.asked_at = 1;
+            assert!(apply(&mut tags, &answers(&[(&p, unknown)])).is_empty());
+            assert_eq!(tags[0].prs[0].badges, badges);
+        }
+    }
+
+    #[test]
+    fn a_missing_ci_on_the_same_commit_keeps_the_last_one() {
+        let p = checked("CI✗");
+        let mut tags = [tag_with(1, [p.clone()])];
+        apply(&mut tags, &answers(&[(&p, open_at(1, "CI✗"))]));
+        // The same commit, but no CI state this time.
+        let mut gap = open_at(2, "");
+        assert_eq!(gap.pr["commits"]["nodes"][0]["commit"]["oid"], "c1");
+        assert!(apply(&mut tags, &answers(&[(&p, gap.clone())])).is_empty());
+        assert_eq!(tags[0].prs[0].badges, "CI✗");
+        // A new commit with no check yet really has no CI.
+        gap.asked_at = 3;
+        gap.pr["commits"]["nodes"][0]["commit"]["oid"] = serde_json::json!("c2");
+        let log = apply(&mut tags, &answers(&[(&p, gap)]));
+        assert_eq!(log[0].badges, "");
+        // Its CI fails too: that is new, so it is sent.
+        let mut failed = open_at(4, "CI✗");
+        failed.pr["commits"]["nodes"][0]["commit"]["oid"] = serde_json::json!("c2");
+        let log = apply(&mut tags, &answers(&[(&p, failed)]));
+        assert_eq!(sent(&tags, &log), vec!["ci_failed"]);
+    }
+
+    #[test]
+    fn known_values_round_trip_and_old_tags_load() {
+        let mut p = checked("CI✓ ✓ready");
+        p.asked_at = 7;
+        p.known = Known {
+            mergeable: Some("MERGEABLE".into()),
+            merge_state: Some("CLEAN".into()),
+            commit: Some("c1".into()),
+            ci: Some("SUCCESS".into()),
+        };
+        let back: Pr = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        // Nothing known: no `known` key at all.
+        let plain = serde_json::to_value(checked("")).unwrap();
+        assert!(plain.get("known").is_none());
+    }
+
+    fn zenith_pr(badges: &str) -> Pr {
+        let mut p = Pr::new("https://github.com/you/Zenith/pull/441".into(), 441);
+        p.badges = badges.into();
+        p.checked = true;
+        p
+    }
+
+    #[test]
+    fn the_notice_json_has_every_field() {
+        let change = Change {
+            pr: zenith_pr("CI… 💬1"),
+            badges: "CI✗ 💬3".into(),
+            end: None,
+        };
+        let tag = |session: &str, pane, base: &str| PaneTag {
+            session: session.into(),
+            pane,
+            base: base.into(),
+            ..Default::default()
+        };
+        // Given out of order: the notice sorts them by session, then pane id.
+        let places = [
+            tag("work", 9, "Review camera").place(None),
+            tag("work", 7, "  Fix camera timeout ").place(Some("Zenith")),
+        ];
+        let json: Vec<serde_json::Value> = change
+            .notices(&places)
+            .iter()
+            .map(|n| serde_json::to_value(n).unwrap())
+            .collect();
+        let expected = |event: &str, message: &str| {
+            serde_json::json!({
+                "event": event,
+                "message": message,
+                "number": 441,
+                "url": "https://github.com/you/Zenith/pull/441",
+                "repo": "you/Zenith",
+                "badges_before": "CI… 💬1",
+                "badges_now": "CI✗ 💬3",
+                "session": "work",
+                "tab": "Zenith",
+                "pane_id": 7,
+                "pane_title": "Fix camera timeout",
+                "panes": [
+                    {"session": "work", "tab": "Zenith", "pane_id": 7, "pane_title": "Fix camera timeout"},
+                    {"session": "work", "tab": null, "pane_id": 9, "pane_title": "Review camera"},
+                ],
+            })
+        };
+        assert_eq!(
+            json,
+            vec![
+                expected("ci_failed", "PR #441 in Zenith: CI failed"),
+                expected("new_comments", "PR #441 in Zenith: new comments, 3 waiting"),
+            ]
+        );
+        // No pane: nobody to tell.
+        assert!(change.notices(&[]).is_empty());
+    }
+
+    #[test]
+    fn an_unknown_tab_and_an_empty_title_are_null() {
+        let tag = PaneTag {
+            session: "work".into(),
+            pane: 7,
+            ..Default::default()
+        };
+        let change = Change {
+            pr: zenith_pr(""),
+            badges: "💬1".into(),
+            end: None,
+        };
+        let json = serde_json::to_value(&change.notices(&[tag.place(None)])[0]).unwrap();
+        assert_eq!(json["tab"], serde_json::Value::Null);
+        assert_eq!(json["pane_title"], serde_json::Value::Null);
+        assert_eq!(json["message"], "PR #441 in Zenith: new comment, 1 waiting");
     }
 
     /// The events of one change from `before` to `now` on a PR already checked.
@@ -1249,142 +1829,6 @@ mod tests {
     }
 
     #[test]
-    fn the_first_answer_sends_no_event() {
-        let a = pr(438);
-        let mut tag = PaneTag {
-            session: "s".into(),
-            pane: 3,
-            ..Default::default()
-        };
-        tag.add(a.clone());
-
-        // First answer: no event, even for a failed CI.
-        let log = tag.apply(&statuses(&[(&a, open("CI✗ 💬2"))]));
-        assert_eq!(log.len(), 1);
-        assert!(tag.notices(None, &log).is_empty());
-
-        // The next change does send one.
-        let log = tag.apply(&statuses(&[(&a, open("CI✓ 💬2"))]));
-        let notices = tag.notices(None, &log);
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].event, "ci_passed");
-    }
-
-    #[test]
-    fn a_first_answer_with_no_badge_still_counts_as_checked() {
-        let a = pr(438);
-        let mut tag = PaneTag::default();
-        tag.add(a.clone());
-        // No CI, no review: nothing to show, and nothing changes in the name.
-        assert!(tag.apply(&statuses(&[(&a, open(""))])).is_empty());
-        assert!(tag.prs[0].checked);
-        // The merge still sends its event.
-        let log = tag.apply(&statuses(&[(&a, merged())]));
-        assert_eq!(tag.notices(None, &log)[0].event, "merged");
-    }
-
-    #[test]
-    fn a_tag_saved_before_checked_existed_counts_badges_as_seen() {
-        let mut tag: PaneTag = serde_json::from_str(
-            r##"{"session":"s","pane":3,"base":"","applied":"#438 CI…",
-                "prs":[{"url":"https://github.com/o/r/pull/438","number":438,"badges":"CI…"}]}"##,
-        )
-        .unwrap();
-        assert!(!tag.prs[0].checked);
-        let log = tag.apply(&statuses(&[(&pr(438), open("CI✗"))]));
-        assert_eq!(tag.notices(None, &log)[0].event, "ci_failed");
-    }
-
-    #[test]
-    fn merged_and_closed_send_their_own_event() {
-        let a = pr(438);
-        for (status, event, says) in [
-            (merged(), "merged", "merged"),
-            (done(), "closed", "closed without merge"),
-        ] {
-            let mut tag = PaneTag::default();
-            tag.add(a.clone());
-            tag.prs[0].checked = true;
-            tag.prs[0].badges = "CI✓ ✓ready".into();
-            let log = tag.apply(&statuses(&[(&a, status)]));
-            let notices = tag.notices(None, &log);
-            assert_eq!(notices.len(), 1);
-            assert_eq!(notices[0].event, event);
-            assert_eq!(notices[0].message, format!("PR #438 in r: {says}"));
-            assert_eq!(notices[0].badges_before, "CI✓ ✓ready");
-            assert_eq!(notices[0].badges_now, "");
-        }
-    }
-
-    fn zenith_pr(badges: &str) -> Pr {
-        let mut p = Pr::new("https://github.com/you/Zenith/pull/441".into(), 441);
-        p.badges = badges.into();
-        p.checked = true;
-        p
-    }
-
-    #[test]
-    fn the_notice_json_has_every_field() {
-        let tag = PaneTag {
-            session: "work".into(),
-            pane: 7,
-            base: "  Fix camera timeout ".into(),
-            prs: vec![zenith_pr("CI… 💬1")],
-            ..Default::default()
-        };
-        let change = Change {
-            pr: zenith_pr("CI… 💬1"),
-            badges: "CI✗ 💬3".into(),
-            end: None,
-        };
-        let json: Vec<serde_json::Value> = tag
-            .notices(Some("Zenith"), &[change])
-            .iter()
-            .map(|n| serde_json::to_value(n).unwrap())
-            .collect();
-        let expected = |event: &str, message: &str| {
-            serde_json::json!({
-                "event": event,
-                "message": message,
-                "number": 441,
-                "url": "https://github.com/you/Zenith/pull/441",
-                "repo": "you/Zenith",
-                "badges_before": "CI… 💬1",
-                "badges_now": "CI✗ 💬3",
-                "session": "work",
-                "tab": "Zenith",
-                "pane_id": 7,
-                "pane_title": "Fix camera timeout",
-            })
-        };
-        assert_eq!(
-            json,
-            vec![
-                expected("ci_failed", "PR #441 in Zenith: CI failed"),
-                expected("new_comments", "PR #441 in Zenith: new comments, 3 waiting"),
-            ]
-        );
-    }
-
-    #[test]
-    fn an_unknown_tab_and_an_empty_title_are_null() {
-        let tag = PaneTag {
-            session: "work".into(),
-            pane: 7,
-            ..Default::default()
-        };
-        let change = Change {
-            pr: zenith_pr(""),
-            badges: "💬1".into(),
-            end: None,
-        };
-        let json = serde_json::to_value(&tag.notices(None, &[change])[0]).unwrap();
-        assert_eq!(json["tab"], serde_json::Value::Null);
-        assert_eq!(json["pane_title"], serde_json::Value::Null);
-        assert_eq!(json["message"], "PR #441 in Zenith: new comment, 1 waiting");
-    }
-
-    #[test]
     fn finds_the_notify_hook() {
         let os = |s: &str| Some(std::ffi::OsString::from(s));
         assert_eq!(
@@ -1404,7 +1848,7 @@ mod tests {
         assert!(status(r#"{"state":"MERGED"}"#).finished);
         assert!(status(r#"{"state":"CLOSED"}"#).finished);
         assert!(!status(r#"{"state":"OPEN"}"#).finished);
-        assert_eq!(summarize(&serde_json::json!(null)), None);
+        assert_eq!(summarize(&serde_json::json!(null), &Known::default()), None);
     }
 
     /// Is the lock at `path` free, at most 2 seconds after it was dropped?
