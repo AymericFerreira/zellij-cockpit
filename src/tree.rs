@@ -259,7 +259,7 @@ pub struct Span {
 fn span(text: impl Into<String>, tone: Tone) -> Span {
     let text: String = text.into();
     Span {
-        text: text.chars().filter(|c| !c.is_control()).collect(),
+        text: crate::preview::printable(&text),
         tone,
     }
 }

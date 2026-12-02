@@ -3843,6 +3843,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
+ "unicode-width 0.2.3",
  "ureq",
  "walkdir",
  "zellij-tile",
