@@ -4,6 +4,7 @@
 //! zellij's `TabInfo` onto [`TabView`] and hands the result here.
 
 use std::collections::BTreeMap;
+use unicode_width::UnicodeWidthChar;
 
 use colored::Colorize;
 
@@ -138,7 +139,8 @@ pub fn human_duration(minutes: f64) -> String {
     }
 }
 
-/// Count visible columns, skipping ANSI escape sequences (`\x1b[ … letter`).
+/// Count screen columns, skipping ANSI escape sequences (`\x1b[ … letter`).
+/// An emoji such as 💬 takes two columns.
 pub fn visible_len(s: &str) -> usize {
     let mut count = 0usize;
     let mut chars = s.chars();
@@ -150,10 +152,47 @@ pub fn visible_len(s: &str) -> usize {
                 }
             }
         } else {
-            count += 1;
+            count += c.width().unwrap_or(0);
         }
     }
     count
+}
+
+/// Below this many columns, the pane title is left out: a few letters of it
+/// would only look like noise.
+pub const MIN_TITLE_COLS: usize = 10;
+
+/// `title` cut to fit `width` columns, with "…" when cut. None when there is
+/// no room for it. Pane titles come from the programs in the panes, so
+/// characters that could change the terminal or reorder text are dropped.
+pub fn fit_title(title: &str, width: usize) -> Option<String> {
+    let title: String = title
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    let title = title.trim();
+    if title.is_empty() || width < MIN_TITLE_COLS {
+        return None;
+    }
+    if visible_len(title) <= width {
+        return Some(title.to_owned());
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in title.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    let mut out = out.trim_end().to_owned();
+    out.push('…');
+    Some(out)
 }
 
 #[cfg(test)]
@@ -393,6 +432,34 @@ mod tests {
         assert_eq!(human_duration(47.0 * 60.0), "47h00m");
         // Codex's free plan: a 30-day window with 28 days left.
         assert_eq!(human_duration(40_782.8), "28d7h");
+    }
+
+    #[test]
+    fn a_title_fits_its_room() {
+        assert_eq!(fit_title("Design doc", 20).as_deref(), Some("Design doc"));
+        assert_eq!(
+            fit_title("Design doc PR info section", 12).as_deref(),
+            Some("Design doc…")
+        );
+        // Too little room, or nothing to show.
+        assert_eq!(fit_title("Design doc", MIN_TITLE_COLS - 1), None);
+        assert_eq!(fit_title("   ", 40), None);
+    }
+
+    #[test]
+    fn a_title_counts_wide_characters_and_drops_controls() {
+        let fit = fit_title("#12 CI✓ 💬1 · Answer from the tree", 14).unwrap();
+        assert!(visible_len(&fit) <= 14, "{fit}");
+        assert_eq!(fit, "#12 CI✓ 💬1 ·…");
+        assert_eq!(
+            fit_title("evil\x1b[2J\u{202E} title", 40).as_deref(),
+            Some("evil[2J title")
+        );
+    }
+
+    #[test]
+    fn visible_len_counts_an_emoji_as_two_columns() {
+        assert_eq!(visible_len("💬2"), 3);
     }
 
     #[test]

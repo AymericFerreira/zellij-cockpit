@@ -7,7 +7,7 @@ build-all:
 
 [group("build")]
 build-helper:
-    cargo build --release --bin cockpit-helper --bin cockpit-pr --bin cockpit-tree --features native
+    cargo build --release --bin cockpit-helper --bin cockpit-pr --bin cockpit-tree --bin cockpit-restart --features native
 
 [group("build")]
 build-plugin:
@@ -23,21 +23,21 @@ install: build-all
     mkdir -p "{{plugins_dir}}"
     @# Copy, then rename over the old file: a running cockpit-pr watcher makes a
     @# plain cp fail with "Text file busy", and the rename keeps it running.
-    for f in target/wasm32-wasip1/release/zellij-cockpit.wasm target/release/cockpit-helper target/release/cockpit-pr target/release/cockpit-tree; do \
+    for f in target/wasm32-wasip1/release/zellij-cockpit.wasm target/release/cockpit-helper target/release/cockpit-pr target/release/cockpit-tree target/release/cockpit-restart; do \
         cp "$f" "{{plugins_dir}}/.$(basename "$f").new" && mv -f "{{plugins_dir}}/.$(basename "$f").new" "{{plugins_dir}}/$(basename "$f")" || exit 1; \
     done
     @# zellij 0.46 tracks commands itself. Removing the old shell script turns a
     @# leftover `[ -f ... ] && . .../cockpit-shell.sh` line in a shell rc into a no-op.
     rm -f "{{plugins_dir}}/cockpit-shell.sh"
     @echo ""
-    @echo "Installed plugin, helper, cockpit-pr and cockpit-tree to {{plugins_dir}}"
+    @echo "Installed plugin, helper, cockpit-pr, cockpit-tree and cockpit-restart to {{plugins_dir}}"
     @echo "Next:"
     @echo "  1. Add the default_tab_template from assets/layout.kdl to your zellij config/layout."
     @echo "  2. For the PR tags, merge assets/cockpit-hooks.json into ~/.claude/settings.json (keep your existing hooks)."
 
 [group("install")]
 uninstall:
-    rm -f "{{plugins_dir}}/zellij-cockpit.wasm" "{{plugins_dir}}/cockpit-helper" "{{plugins_dir}}/cockpit-shell.sh" "{{plugins_dir}}/cockpit-pr" "{{plugins_dir}}/cockpit-tree"
+    rm -f "{{plugins_dir}}/zellij-cockpit.wasm" "{{plugins_dir}}/cockpit-helper" "{{plugins_dir}}/cockpit-shell.sh" "{{plugins_dir}}/cockpit-pr" "{{plugins_dir}}/cockpit-tree" "{{plugins_dir}}/cockpit-restart"
 
 # Rebuild + install, then hot-reload the bar in the running zellij session (no restart).
 #

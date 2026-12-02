@@ -19,7 +19,7 @@ use zellij_tile::prelude::*;
 
 use zellij_cockpit::activity::{PaneRun, Tracker};
 use zellij_cockpit::bar::{
-    Attn, TabView, human_duration, render_tabs, tab_attention, visible_len, window_label,
+    Attn, TabView, fit_title, human_duration, render_tabs, tab_attention, visible_len, window_label,
 };
 use zellij_cockpit::config::DisplayConfig;
 use zellij_cockpit::types::{Metrics, ProviderUsage};
@@ -32,6 +32,9 @@ struct State {
     attention: BTreeMap<usize, Attn>,
     /// terminal pane id -> tab position (from PaneManifest).
     pane_to_tab: BTreeMap<u32, usize>,
+    /// tab position -> title of its focused pane. zellij shows no title row
+    /// above a tab's only pane, so the bar shows it.
+    focused_title: BTreeMap<usize, String>,
     /// Which panes are running a foreground shell command.
     activity: Tracker,
     interval: f64,
@@ -135,18 +138,22 @@ impl ZellijPlugin for State {
         let left_w = visible_len(&left);
         let sep = format!(" {} ", "|".bright_black());
 
-        // Fit the right-hand metrics, dropping segments right-to-left when tight.
+        // Fit the right-hand metrics, dropping segments right-to-left when
+        // tight. The focused pane's title takes what room is left between.
         let mut segments = self.metric_segments();
         loop {
-            if segments.is_empty() {
-                print!("{left}");
-                return;
-            }
             let right = segments.join(&sep);
             let right_w = visible_len(&right);
-            if left_w + 1 + right_w <= cols {
-                let pad = cols.saturating_sub(left_w + right_w);
-                print!("{left}{}{right}", " ".repeat(pad));
+            if segments.is_empty() || left_w + 1 + right_w <= cols {
+                let gap = cols.saturating_sub(left_w + right_w);
+                // Two spaces after the tabs, and at least two before the metrics.
+                let middle = self
+                    .pane_title()
+                    .and_then(|t| fit_title(t, gap.saturating_sub(4)))
+                    .map(|t| format!("  {t}"))
+                    .unwrap_or_default();
+                let pad = gap.saturating_sub(visible_len(&middle));
+                print!("{left}{middle}{}{right}", " ".repeat(pad));
                 return;
             }
             segments.pop();
@@ -158,11 +165,18 @@ impl State {
     /// Read every terminal pane: its tab, its attention, and what runs in it.
     fn pane_update(&mut self, manifest: PaneManifest) -> bool {
         let mut pane_to_tab = BTreeMap::new();
+        let mut focused_title = BTreeMap::new();
         let mut attention = Vec::new();
         let mut runs = Vec::new();
         for (tab, panes) in manifest.panes {
             for pane in panes.iter().filter(|p| !p.is_plugin) {
                 pane_to_tab.insert(pane.id, tab);
+                if pane.is_focused && !pane.is_suppressed {
+                    // A focused floating pane is on top: its title wins.
+                    if pane.is_floating || !focused_title.contains_key(&tab) {
+                        focused_title.insert(tab, pane.title.clone());
+                    }
+                }
                 let attn = &pane.attention;
                 attention.push((
                     tab,
@@ -184,8 +198,11 @@ impl State {
             }
         }
         let attention = tab_attention(attention);
-        let changed = pane_to_tab != self.pane_to_tab || attention != self.attention;
+        let changed = pane_to_tab != self.pane_to_tab
+            || attention != self.attention
+            || focused_title != self.focused_title;
         self.pane_to_tab = pane_to_tab;
+        self.focused_title = focused_title;
         self.attention = attention;
         // A pane that closed mid-command drops out here too.
         self.activity.sync(runs) || changed
@@ -200,6 +217,15 @@ impl State {
         // depending on how zellij itself was launched. $HOME is inherited from
         // the zellij server's env, so it still expands inside the shell.
         run_command(&["/bin/sh", "-c", &self.helper_cmd], BTreeMap::new());
+    }
+
+    /// The title of the focused pane in the active tab.
+    fn pane_title(&self) -> Option<&str> {
+        if !self.display.show_pane_title {
+            return None;
+        }
+        let active = self.tabs.iter().find(|t| t.active)?;
+        self.focused_title.get(&active.position).map(String::as_str)
     }
 
     fn render_tabs(&self) -> String {

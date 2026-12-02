@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{Datelike, NaiveDate, TimeZone, Weekday};
 use serde_json::Value;
 
 use crate::pr::{PaneTag, Pr};
@@ -23,6 +24,9 @@ pub enum Status {
     Failed,
     Done,
     Working,
+    /// A state this version does not know, from a newer zellij. It might
+    /// need you, so it never folds.
+    Unknown,
     Idle,
 }
 
@@ -33,7 +37,9 @@ impl Status {
             "Failed" => Status::Failed,
             "Done" => Status::Done,
             "Working" => Status::Working,
-            _ => Status::Idle,
+            // No state at all: zellij has nothing to say about the pane.
+            "Idle" | "" => Status::Idle,
+            _ => Status::Unknown,
         }
     }
 }
@@ -104,6 +110,15 @@ pub fn panes(session: &str, json: &Value, tags: &[PaneTag], now_ms: u64) -> Vec<
                 Some(t) => t.base.clone(),
                 None => p["title"].as_str().unwrap_or("").to_owned(),
             };
+            let status = Status::parse(attention["status"].as_str().unwrap_or(""));
+            let since_ms = match attention["changed_ms"].as_u64() {
+                Some(changed) if changed > 0 => changed,
+                // After a session restart, zellij has no time for a pane that
+                // has not changed since. An idle agent's own report still
+                // says when it went idle.
+                _ if status == Status::Idle => idle_since(p).unwrap_or(0),
+                _ => 0,
+            };
             Some(Pane {
                 session: session.to_owned(),
                 id,
@@ -111,9 +126,9 @@ pub fn panes(session: &str, json: &Value, tags: &[PaneTag], now_ms: u64) -> Vec<
                 title: one_line(&title),
                 cwd: p["pane_cwd"].as_str().unwrap_or("").to_owned(),
                 app,
-                status: Status::parse(attention["status"].as_str().unwrap_or("")),
+                status,
                 text: one_line(attention["text"].as_str().unwrap_or("")),
-                since_ms: attention["changed_ms"].as_u64().unwrap_or(0),
+                since_ms,
                 unseen: attention["seen"].as_bool() == Some(false),
                 tasks,
                 prs: tag.map(|t| t.prs.clone()).unwrap_or_default(),
@@ -136,6 +151,17 @@ fn app(p: &Value) -> Option<String> {
     let program = p["pane_command"].as_str()?.split_whitespace().next()?;
     let name = program.rsplit('/').next()?;
     matches!(name, "claude" | "codex").then(|| name.to_owned())
+}
+
+/// When the pane's agent reported that it went idle, from its own entry in
+/// `program_status`: the one without an id.
+fn idle_since(p: &Value) -> Option<u64> {
+    p["program_status"]
+        .as_array()?
+        .iter()
+        .find(|s| !s["id"].is_string())
+        .filter(|s| s["state"].as_str() == Some("Idle"))?["updated_ms"]
+        .as_u64()
 }
 
 fn one_line(s: &str) -> String {
@@ -219,6 +245,122 @@ pub fn group(panes: Vec<Pane>, mut repo_of: impl FnMut(&str) -> Option<String>) 
     repos
 }
 
+/// An idle pane folds once it has been idle for more than this, weekend
+/// time not counted.
+pub const FOLD_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The tree: the repos on top, and the panes folded away at the bottom.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Tree {
+    pub repos: Vec<Repo>,
+    /// Panes idle for more than a day, grouped by repo too.
+    pub folded: Vec<Repo>,
+}
+
+impl Tree {
+    /// Every pane, folded or not.
+    pub fn panes(&self) -> impl Iterator<Item = (&Repo, &Pane)> {
+        self.repos
+            .iter()
+            .chain(&self.folded)
+            .flat_map(|r| r.panes.iter().map(move |p| (r, p)))
+    }
+}
+
+/// Move the panes that `folds` away from their repos. A repo left with no
+/// pane goes away. The repos keep their order: only idle panes leave, so no
+/// repo changes its status.
+pub fn fold<Tz: TimeZone>(repos: Vec<Repo>, now_ms: u64, tz: &Tz) -> Tree {
+    let mut tree = Tree::default();
+    for mut repo in repos {
+        let (folded, kept): (Vec<Pane>, Vec<Pane>) = std::mem::take(&mut repo.panes)
+            .into_iter()
+            .partition(|p| folds(p, now_ms, tz));
+        if !folded.is_empty() {
+            tree.folded.push(Repo {
+                panes: folded,
+                ..repo.clone()
+            });
+        }
+        if !kept.is_empty() {
+            tree.repos.push(Repo {
+                panes: kept,
+                ..repo
+            });
+        }
+    }
+    tree.folded.sort_by_key(|r| r.name.to_lowercase());
+    tree
+}
+
+/// A pane folds when it is idle, and has been for more than a day of
+/// weekdays. Any other state stays in view, however old. So does a pane
+/// with a running subagent or background task.
+pub fn folds<Tz: TimeZone>(pane: &Pane, now_ms: u64, tz: &Tz) -> bool {
+    pane.status == Status::Idle
+        && pane.tasks.is_empty()
+        && pane.since_ms > 0
+        && weekday_ms(tz, pane.since_ms, now_ms) > FOLD_AFTER_MS
+}
+
+/// The time between `from_ms` and `to_ms` that falls on a Monday to Friday
+/// in `tz`. Saturday and Sunday do not count. It counts real elapsed time:
+/// a weekday with a DST change counts 23 or 25 hours.
+pub fn weekday_ms<Tz: TimeZone>(tz: &Tz, from_ms: u64, to_ms: u64) -> u64 {
+    let mut at = from_ms;
+    let mut total = 0;
+    while at < to_ms {
+        let Some(day) = tz
+            .timestamp_millis_opt(at as i64)
+            .single()
+            .map(|t| t.date_naive())
+        else {
+            break;
+        };
+        // The next local midnight. Never step by a fixed 24 hours: a DST day
+        // is shorter or longer. Always move forward, whatever the zone says.
+        let next = day
+            .succ_opt()
+            .and_then(|d| day_start(tz, d))
+            .filter(|&n| n > at)
+            .map_or(to_ms, |n| n.min(to_ms));
+        if !matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
+            total += next - at;
+        }
+        at = next;
+    }
+    total
+}
+
+/// When `day` starts in `tz`, in ms since the epoch.
+fn day_start<Tz: TimeZone>(tz: &Tz, day: NaiveDate) -> Option<u64> {
+    let midnight = day.and_hms_opt(0, 0, 0)?;
+    if let Some(start) = tz.from_local_datetime(&midnight).earliest() {
+        return u64::try_from(start.timestamp_millis()).ok();
+    }
+    // The clocks jump over midnight, or over the whole day. Then the day
+    // starts at the first instant whose local time is past midnight. A UTC
+    // offset is less than a day, so that instant lies within two days of
+    // midnight read as UTC. Search for it, to the ms.
+    const TWO_DAYS: i64 = 2 * 24 * 60 * 60 * 1000;
+    let wall = midnight.and_utc().timestamp_millis();
+    let past = |ms: i64| {
+        tz.timestamp_millis_opt(ms)
+            .single()
+            .is_some_and(|t| t.naive_local() >= midnight)
+    };
+    let (mut low, mut high) = (wall - TWO_DAYS, wall + TWO_DAYS);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if past(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    u64::try_from(low).ok()
+}
+
 /// "12s", "4m", "3h", "2d".
 pub fn ago(now_ms: u64, then_ms: u64) -> String {
     let s = now_ms.saturating_sub(then_ms) / 1000;
@@ -287,11 +429,12 @@ impl Row {
     }
 }
 
-/// The whole tree as rows. `many_sessions` adds the session name to each
-/// pane, which only matters when there is more than one.
-pub fn rows(repos: &[Repo], many_sessions: bool, now_ms: u64) -> Vec<Row> {
+/// The whole tree as rows. `show_folded` lists the folded panes under their
+/// row. `many_sessions` adds the session name to each pane, which only
+/// matters when there is more than one.
+pub fn rows(tree: &Tree, show_folded: bool, many_sessions: bool, now_ms: u64) -> Vec<Row> {
     let mut out = Vec::new();
-    let panes: Vec<&Pane> = repos.iter().flat_map(|r| &r.panes).collect();
+    let panes: Vec<&Pane> = tree.panes().map(|(_, p)| p).collect();
     let needs = panes
         .iter()
         .filter(|p| p.status == Status::NeedsYou)
@@ -320,81 +463,117 @@ pub fn rows(repos: &[Repo], many_sessions: bool, now_ms: u64) -> Vec<Row> {
         });
     }
 
-    for (r, repo) in repos.iter().enumerate() {
-        let (branch, stem) = guides(r + 1 == repos.len());
+    let fold_row = !tree.folded.is_empty();
+    for (r, repo) in tree.repos.iter().enumerate() {
+        let last = r + 1 == tree.repos.len() && !fold_row;
+        repo_rows(&mut out, repo, "", last, many_sessions, now_ms);
+    }
+    if fold_row {
+        let count: usize = tree.folded.iter().map(|r| r.panes.len()).sum();
+        let arrow = if show_folded { "▾" } else { "▸" };
         out.push(Row {
             spans: vec![
-                span(format!("{branch} "), Tone::Plain),
-                span(&repo.name, Tone::Bold),
-                span("  ", Tone::Plain),
-                span(&repo.path, Tone::Dim),
+                span("└─ ", Tone::Plain),
+                span(
+                    format!("{arrow} {count} idle for more than a day"),
+                    Tone::Dim,
+                ),
             ],
             target: None,
         });
-        for (i, pane) in repo.panes.iter().enumerate() {
-            let (branch, inner) = guides(i + 1 == repo.panes.len());
-            let place = if many_sessions {
-                format!("{}/{}", pane.session, pane.tab)
-            } else {
-                pane.tab.clone()
-            };
-            let (icon, icon_tone) = icon(pane.status);
-            let target = |url: Option<String>| {
-                Some(Target {
-                    session: pane.session.clone(),
-                    pane: pane.id,
-                    url,
-                })
-            };
-            out.push(Row {
-                spans: vec![
-                    span(format!("{stem}{branch} "), Tone::Plain),
-                    span(icon, icon_tone),
-                    span(" ", Tone::Plain),
-                    span(place, Tone::Cyan),
-                    span("  ", Tone::Plain),
-                    span(&pane.title, Tone::Plain),
-                ],
-                target: target(None),
-            });
-            let indent = format!("{stem}{inner}   ");
-            let mut state = vec![span(&indent, Tone::Plain)];
-            state.extend(state_spans(pane, now_ms));
-            out.push(Row {
-                spans: state,
-                target: None,
-            });
-            for task in &pane.tasks {
-                out.push(Row {
-                    spans: vec![
-                        span(&indent, Tone::Plain),
-                        span("↳ ", Tone::Dim),
-                        span(shorten(&task.title, TASK_TITLE_CHARS), Tone::Plain),
-                        span("  ", Tone::Plain),
-                        span(ago(now_ms, task.updated_ms), Tone::Dim),
-                    ],
-                    target: None,
-                });
-            }
-            for pr in &pane.prs {
-                let mut spans = vec![
-                    span(&indent, Tone::Plain),
-                    span("PR ", Tone::Magenta),
-                    span(format!("#{}", pr.number), Tone::MagentaBold),
-                ];
-                if !pr.badges.is_empty() {
-                    spans.push(span(format!(" {}", pr.badges), Tone::Plain));
-                }
-                spans.push(span("  ", Tone::Plain));
-                spans.push(span(&pr.url, Tone::Dim));
-                out.push(Row {
-                    spans,
-                    target: target(Some(pr.url.clone())),
-                });
+        if show_folded {
+            for (r, repo) in tree.folded.iter().enumerate() {
+                let last = r + 1 == tree.folded.len();
+                repo_rows(&mut out, repo, "   ", last, many_sessions, now_ms);
             }
         }
     }
     out
+}
+
+/// The rows of one repo and its panes. `lead` goes in front of each row: it
+/// is the stem of what the repo hangs from.
+fn repo_rows(
+    out: &mut Vec<Row>,
+    repo: &Repo,
+    lead: &str,
+    last: bool,
+    many_sessions: bool,
+    now_ms: u64,
+) {
+    let (branch, stem) = guides(last);
+    let stem = format!("{lead}{stem}");
+    out.push(Row {
+        spans: vec![
+            span(format!("{lead}{branch} "), Tone::Plain),
+            span(&repo.name, Tone::Bold),
+            span("  ", Tone::Plain),
+            span(&repo.path, Tone::Dim),
+        ],
+        target: None,
+    });
+    for (i, pane) in repo.panes.iter().enumerate() {
+        let (branch, inner) = guides(i + 1 == repo.panes.len());
+        let place = if many_sessions {
+            format!("{}/{}", pane.session, pane.tab)
+        } else {
+            pane.tab.clone()
+        };
+        let (icon, icon_tone) = icon(pane.status);
+        let target = |url: Option<String>| {
+            Some(Target {
+                session: pane.session.clone(),
+                pane: pane.id,
+                url,
+            })
+        };
+        out.push(Row {
+            spans: vec![
+                span(format!("{stem}{branch} "), Tone::Plain),
+                span(icon, icon_tone),
+                span(" ", Tone::Plain),
+                span(place, Tone::Cyan),
+                span("  ", Tone::Plain),
+                span(&pane.title, Tone::Plain),
+            ],
+            target: target(None),
+        });
+        let indent = format!("{stem}{inner}   ");
+        let mut state = vec![span(&indent, Tone::Plain)];
+        state.extend(state_spans(pane, now_ms));
+        out.push(Row {
+            spans: state,
+            target: None,
+        });
+        for task in &pane.tasks {
+            out.push(Row {
+                spans: vec![
+                    span(&indent, Tone::Plain),
+                    span("↳ ", Tone::Dim),
+                    span(shorten(&task.title, TASK_TITLE_CHARS), Tone::Plain),
+                    span("  ", Tone::Plain),
+                    span(ago(now_ms, task.updated_ms), Tone::Dim),
+                ],
+                target: None,
+            });
+        }
+        for pr in &pane.prs {
+            let mut spans = vec![
+                span(&indent, Tone::Plain),
+                span("PR ", Tone::Magenta),
+                span(format!("#{}", pr.number), Tone::MagentaBold),
+            ];
+            if !pr.badges.is_empty() {
+                spans.push(span(format!(" {}", pr.badges), Tone::Plain));
+            }
+            spans.push(span("  ", Tone::Plain));
+            spans.push(span(&pr.url, Tone::Dim));
+            out.push(Row {
+                spans,
+                target: target(Some(pr.url.clone())),
+            });
+        }
+    }
 }
 
 /// Task titles can be whole shell commands. Past this, they are cut.
@@ -423,6 +602,7 @@ fn icon(status: Status) -> (&'static str, Tone) {
         Status::Failed => ("✗", Tone::Red),
         Status::Done => ("✓", Tone::Green),
         Status::Working => ("◐", Tone::Yellow),
+        Status::Unknown => ("?", Tone::Dim),
         Status::Idle => ("·", Tone::Dim),
     }
 }
@@ -435,12 +615,16 @@ fn state_spans(pane: &Pane, now_ms: u64) -> Vec<Span> {
         Status::Done if pane.unseen => ("done, not seen yet", Tone::Green),
         Status::Done => ("done", Tone::Green),
         Status::Working => ("working", Tone::Yellow),
+        Status::Unknown => ("unknown state", Tone::Dim),
         Status::Idle => ("idle", Tone::Dim),
     };
     let mut spans = vec![span(word, tone)];
-    let text = pane
-        .text
-        .strip_prefix("needs approval: ")
+    // zellij puts a label in front of the agent's message. Drop the labels
+    // that only repeat the state. "has a question" and "needs login" say
+    // more, so they stay.
+    let text = ["needs approval: ", "needs you: ", "done: ", "failed: "]
+        .iter()
+        .find_map(|label| pane.text.strip_prefix(label))
         .unwrap_or(&pane.text);
     // zellij's text is often just the state again: "working", "done".
     if !text.is_empty() && !["working", "done", "failed", "idle"].contains(&text) {
@@ -465,6 +649,32 @@ pub fn step(rows: &[Row], from: Option<usize>, forward: bool) -> Option<usize> {
         (Some(at), true) => (at + 1..rows.len()).find(selectable).or(Some(at)),
         (Some(at), false) => (0..at).rev().find(selectable).or(Some(at)),
     }
+}
+
+/// The first row to show in a window `height` rows tall, from the one shown
+/// now. The selected row stays in view, with the lines under it up to the
+/// next selectable row: its state line, its tasks. Under the last
+/// selectable row, that is every row left, so the fold row shows too.
+pub fn offset(rows: &[Row], selected: Option<usize>, offset: usize, height: usize) -> usize {
+    // No empty space at the bottom while rows hide above.
+    let mut offset = offset.min(rows.len().saturating_sub(height));
+    let Some(at) = selected.filter(|&at| at < rows.len()) else {
+        return offset;
+    };
+    let end = (at + 1..rows.len())
+        .find(|&i| rows[i].target.is_some())
+        .unwrap_or(rows.len());
+    if end > offset + height {
+        offset = end - height;
+    }
+    // On the first selectable row, show the top of the tree above it too.
+    let first = if rows[..at].iter().any(|r| r.target.is_some()) {
+        at
+    } else {
+        0
+    };
+    // The selected row itself wins over the lines around it.
+    offset.min(first).max((at + 1).saturating_sub(height))
 }
 
 /// After the rows change, keep the same target selected if it is still
@@ -529,6 +739,22 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_agent_without_a_zellij_time_uses_its_own() {
+        let mut idle = pane_json(1, "/w/a", "Idle", "");
+        idle["attention"]["changed_ms"] = json!(0);
+        idle["program_status"][0]["updated_ms"] = json!(NOW - 5_000);
+        // The same, but its agent does not say it is idle.
+        let mut working = idle.clone();
+        working["id"] = json!(2);
+        working["program_status"][0]["state"] = json!("Working");
+        let mut needs = pane_json(3, "/w/a", "NeedsYou", "");
+        needs["attention"]["changed_ms"] = json!(0);
+        let got = panes("s", &json!([idle, working, needs]), &[], NOW);
+        let since: Vec<u64> = got.iter().map(|p| p.since_ms).collect();
+        assert_eq!(since, vec![NOW - 5_000, 0, 0]);
+    }
+
+    #[test]
     fn drops_stale_and_finished_tasks() {
         let mut p = pane_json(3, "/w/a", "Working", "");
         p["program_status"] = json!([
@@ -576,6 +802,49 @@ mod tests {
     }
 
     #[test]
+    fn a_merged_pr_leaves_the_tree() {
+        use crate::pr::PrStatus;
+        use std::collections::HashMap;
+        let mut p = pane_json(3, "/w/a", "Idle", "");
+        p["title"] = json!("#438 | #441 · Fix camera");
+        let mut tag = PaneTag {
+            session: "s".into(),
+            pane: 3,
+            base: "Fix camera".into(),
+            applied: "#438 | #441 · Fix camera".into(),
+            ..Default::default()
+        };
+        tag.add(Pr::new("https://github.com/o/r/pull/438".into(), 438));
+        tag.add(Pr::new("https://github.com/o/r/pull/441".into(), 441));
+        let pr_rows = |tag: &PaneTag| -> Vec<String> {
+            let repos = group(
+                panes("s", &json!([p.clone()]), std::slice::from_ref(tag), NOW),
+                |c| Some(c.to_owned()),
+            );
+            rows(&unfolded(repos), false, false, NOW)
+                .iter()
+                .map(Row::text)
+                .filter(|t| t.contains("PR #"))
+                .collect()
+        };
+        assert_eq!(pr_rows(&tag).len(), 2);
+        // #438 is merged. The refresh drops it, but has not renamed the pane yet.
+        let finished = PrStatus {
+            finished: true,
+            badges: String::new(),
+        };
+        let merged = HashMap::from([(tag.prs[0].url.clone(), finished.clone())]);
+        tag.apply(&merged);
+        let left = pr_rows(&tag);
+        assert_eq!(left.len(), 1);
+        assert!(left[0].contains("PR #441"));
+        // #441 is closed: no PR row is left.
+        let closed = HashMap::from([(tag.prs[0].url.clone(), finished)]);
+        tag.apply(&closed);
+        assert!(pr_rows(&tag).is_empty());
+    }
+
+    #[test]
     fn groups_by_repo_most_urgent_first() {
         let list = json!([
             pane_json(1, "/w/zenith", "Idle", ""),
@@ -615,6 +884,13 @@ mod tests {
         assert_eq!(ago(NOW, NOW + 5), "0s");
     }
 
+    fn unfolded(repos: Vec<Repo>) -> Tree {
+        Tree {
+            repos,
+            folded: Vec::new(),
+        }
+    }
+
     fn sample() -> Vec<Repo> {
         let list = json!([
             pane_json(1, "/w/zenith", "Idle", ""),
@@ -641,7 +917,10 @@ mod tests {
 
     #[test]
     fn rows_read_like_the_tree() {
-        let text: Vec<String> = rows(&sample(), false, NOW).iter().map(Row::text).collect();
+        let text: Vec<String> = rows(&unfolded(sample()), false, false, NOW)
+            .iter()
+            .map(Row::text)
+            .collect();
         assert_eq!(
             text,
             vec![
@@ -661,7 +940,7 @@ mod tests {
 
     #[test]
     fn only_panes_and_prs_can_be_selected() {
-        let rows = rows(&sample(), true, NOW);
+        let rows = rows(&unfolded(sample()), false, true, NOW);
         let pick = |at: Option<usize>| at.map(|i| rows[i].text());
         // Starts on the pane that needs you.
         let first = reselect(&rows, None);
@@ -682,14 +961,14 @@ mod tests {
 
     #[test]
     fn the_selection_follows_its_pane() {
-        let before = rows(&sample(), false, NOW);
+        let before = rows(&unfolded(sample()), false, false, NOW);
         let picked = before[step(&before, reselect(&before, None), true).unwrap()]
             .target
             .clone();
         // The pane that needed you is answered and moves down the list.
         let mut repos = sample();
         repos[0].panes.reverse();
-        let after = rows(&repos, false, NOW);
+        let after = rows(&unfolded(repos.clone()), false, false, NOW);
         let at = reselect(&after, picked.as_ref()).unwrap();
         assert_eq!(after[at].target, picked);
         // A target that is gone falls back to the first selectable row.
@@ -698,7 +977,10 @@ mod tests {
             pane: 99,
             url: None,
         };
-        assert_eq!(reselect(&rows(&[], false, NOW), Some(&gone)), None);
+        assert_eq!(
+            reselect(&rows(&Tree::default(), false, false, NOW), Some(&gone)),
+            None
+        );
     }
 
     #[test]
@@ -709,9 +991,38 @@ mod tests {
             title: "x".repeat(100),
             updated_ms: NOW,
         });
-        let text: Vec<String> = rows(&repos, false, NOW).iter().map(Row::text).collect();
+        let text: Vec<String> = rows(&unfolded(repos.clone()), false, false, NOW)
+            .iter()
+            .map(Row::text)
+            .collect();
         assert_eq!(text[3], "         working · 2m  claude");
         assert_eq!(text[4], format!("         ↳ {}…  0s", "x".repeat(71)));
+    }
+
+    #[test]
+    fn a_label_that_repeats_the_state_is_dropped() {
+        let state = |status: &str, text: &str| {
+            let list = json!([pane_json(1, "/w/a", status, text)]);
+            let repos = group(panes("s", &list, &[], NOW), |c| Some(c.to_owned()));
+            rows(&unfolded(repos), false, false, NOW)[3].text()
+        };
+        let line = |s: &str| format!("         {s} · 2m  claude");
+        assert_eq!(
+            state("NeedsYou", "needs you: Allow npm run check?"),
+            line("needs you: Allow npm run check?")
+        );
+        assert_eq!(
+            state("NeedsYou", "has a question: Which database?"),
+            line("needs you: has a question: Which database?")
+        );
+        assert_eq!(
+            state("Failed", "failed: Build broke"),
+            line("failed: Build broke")
+        );
+        assert_eq!(
+            state("Done", "done: Shipped"),
+            line("done, not seen yet: Shipped")
+        );
     }
 
     #[test]
@@ -719,7 +1030,7 @@ mod tests {
         let mut p = pane_json(1, "/w/a", "NeedsYou", "needs approval: \u{1b}[2Jgone");
         p["title"] = json!("evil\u{1b}]0;new title\u{7}");
         let repos = group(panes("s", &json!([p]), &[], NOW), |c| Some(c.to_owned()));
-        for row in rows(&repos, false, NOW) {
+        for row in rows(&unfolded(repos.clone()), false, false, NOW) {
             assert!(
                 !row.text().chars().any(char::is_control),
                 "{:?}",
@@ -748,5 +1059,419 @@ mod tests {
         assert_eq!(sub.as_deref(), Some("/w/app/lib"));
         assert_eq!(repo_root("", false, no_toplevel), None);
         assert_eq!(repo_root("/w/x/gitdir", false, || None), None);
+    }
+
+    /// A zone with one DST switch at `at_ms`, from `before` to `after`
+    /// seconds east of UTC. The tests do not depend on the machine's zone.
+    #[derive(Debug, Clone, Copy)]
+    struct OneSwitch {
+        at_ms: i64,
+        before: i32,
+        after: i32,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct SwitchOffset {
+        zone: OneSwitch,
+        fixed: chrono::FixedOffset,
+    }
+
+    impl chrono::Offset for SwitchOffset {
+        fn fix(&self) -> chrono::FixedOffset {
+            self.fixed
+        }
+    }
+
+    impl OneSwitch {
+        fn offset(&self, secs: i32) -> SwitchOffset {
+            SwitchOffset {
+                zone: *self,
+                fixed: chrono::FixedOffset::east_opt(secs).unwrap(),
+            }
+        }
+    }
+
+    impl TimeZone for OneSwitch {
+        type Offset = SwitchOffset;
+
+        fn from_offset(offset: &SwitchOffset) -> Self {
+            offset.zone
+        }
+
+        fn offset_from_local_date(&self, local: &NaiveDate) -> chrono::LocalResult<SwitchOffset> {
+            self.offset_from_local_datetime(&local.and_hms_opt(0, 0, 0).unwrap())
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> chrono::LocalResult<SwitchOffset> {
+            let wall = local.and_utc().timestamp_millis();
+            let utc = |secs: i32| wall - i64::from(secs) * 1000;
+            let early = (utc(self.before) < self.at_ms).then(|| self.offset(self.before));
+            let late = (utc(self.after) >= self.at_ms).then(|| self.offset(self.after));
+            match (early, late) {
+                (Some(a), Some(b)) => chrono::LocalResult::Ambiguous(a, b),
+                (Some(a), None) | (None, Some(a)) => chrono::LocalResult::Single(a),
+                (None, None) => chrono::LocalResult::None,
+            }
+        }
+
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> SwitchOffset {
+            self.offset_from_utc_datetime(&utc.and_hms_opt(0, 0, 0).unwrap())
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> SwitchOffset {
+            let ms = utc.and_utc().timestamp_millis();
+            self.offset(if ms < self.at_ms {
+                self.before
+            } else {
+                self.after
+            })
+        }
+    }
+
+    const HOUR: u64 = 60 * 60 * 1000;
+    const EST: i32 = -5 * 3600;
+    const EDT: i32 = -4 * 3600;
+
+    fn est() -> chrono::FixedOffset {
+        chrono::FixedOffset::east_opt(EST).unwrap()
+    }
+
+    /// A local wall time in `tz`, in ms since the epoch.
+    fn at<Tz: TimeZone>(tz: &Tz, (y, m, d): (i32, u32, u32), h: u32, min: u32) -> u64 {
+        let local = tz.with_ymd_and_hms(y, m, d, h, min, 0).earliest().unwrap();
+        local.timestamp_millis() as u64
+    }
+
+    // Late 2026: Friday the 27th of November, Monday the 30th.
+    const FRI: (i32, u32, u32) = (2026, 11, 27);
+    const SAT: (i32, u32, u32) = (2026, 11, 28);
+    const SUN: (i32, u32, u32) = (2026, 11, 29);
+    const MON: (i32, u32, u32) = (2026, 11, 30);
+    const TUE: (i32, u32, u32) = (2026, 12, 1);
+    const WED: (i32, u32, u32) = (2026, 12, 2);
+
+    #[test]
+    fn the_weekend_does_not_count() {
+        let tz = est();
+        // Friday 17:00 to Monday 10:00: 7 hours on Friday, 10 on Monday.
+        let ms = weekday_ms(&tz, at(&tz, FRI, 17, 0), at(&tz, MON, 10, 0));
+        assert_eq!(ms, 17 * HOUR);
+        // Monday 17:00 is a full day of weekday time.
+        let ms = weekday_ms(&tz, at(&tz, FRI, 17, 0), at(&tz, MON, 17, 0));
+        assert_eq!(ms, 24 * HOUR);
+    }
+
+    #[test]
+    fn a_start_on_the_weekend_counts_from_monday() {
+        let tz = est();
+        let sat = at(&tz, SAT, 9, 30);
+        assert_eq!(weekday_ms(&tz, sat, at(&tz, SUN, 23, 0)), 0);
+        assert_eq!(weekday_ms(&tz, sat, at(&tz, MON, 8, 0)), 8 * HOUR);
+        let sun = at(&tz, SUN, 23, 0);
+        assert_eq!(weekday_ms(&tz, sun, at(&tz, TUE, 0, 0)), 24 * HOUR);
+    }
+
+    #[test]
+    fn less_than_a_day_counts_as_is() {
+        let tz = est();
+        let tue = at(&tz, TUE, 9, 0);
+        assert_eq!(weekday_ms(&tz, tue, tue + 9 * HOUR + 5), 9 * HOUR + 5);
+        assert_eq!(weekday_ms(&tz, tue, tue), 0);
+        // A start after the end counts nothing.
+        assert_eq!(weekday_ms(&tz, tue + HOUR, tue), 0);
+    }
+
+    #[test]
+    fn a_pane_folds_after_more_than_a_day() {
+        let tz = est();
+        let list = json!([pane_json(1, "/w/a", "Idle", "")]);
+        let mut pane = panes("s", &list, &[], NOW).remove(0);
+        pane.since_ms = at(&tz, TUE, 10, 0);
+        let day_later = at(&tz, WED, 10, 0);
+        assert_eq!(weekday_ms(&tz, pane.since_ms, day_later), 24 * HOUR);
+        assert!(!folds(&pane, day_later, &tz));
+        assert!(folds(&pane, day_later + 1, &tz));
+        // Idle since Friday 17:00: not folded on Monday 10:00, folded on
+        // Monday 18:00.
+        pane.since_ms = at(&tz, FRI, 17, 0);
+        assert!(!folds(&pane, at(&tz, MON, 10, 0), &tz));
+        assert!(folds(&pane, at(&tz, MON, 18, 0), &tz));
+        // Any other state stays, however old.
+        for status in [
+            Status::NeedsYou,
+            Status::Failed,
+            Status::Done,
+            Status::Working,
+        ] {
+            pane.status = status;
+            assert!(!folds(&pane, at(&tz, MON, 18, 0) + 30 * 24 * HOUR, &tz));
+        }
+    }
+
+    #[test]
+    fn dst_on_a_weekend_changes_nothing() {
+        // Toronto in 2026: clocks go back on Sunday the 1st of November at
+        // 2:00, and forward on Sunday the 8th of March at 2:00.
+        let fall = OneSwitch {
+            at_ms: at(&chrono::Utc, (2026, 11, 1), 6, 0) as i64,
+            before: EDT,
+            after: EST,
+        };
+        let ms = weekday_ms(
+            &fall,
+            at(&fall, (2026, 10, 30), 17, 0),
+            at(&fall, (2026, 11, 2), 10, 0),
+        );
+        assert_eq!(ms, 17 * HOUR);
+        let spring = OneSwitch {
+            at_ms: at(&chrono::Utc, (2026, 3, 8), 7, 0) as i64,
+            before: EST,
+            after: EDT,
+        };
+        let ms = weekday_ms(
+            &spring,
+            at(&spring, (2026, 3, 6), 17, 0),
+            at(&spring, (2026, 3, 9), 10, 0),
+        );
+        assert_eq!(ms, 17 * HOUR);
+    }
+
+    #[test]
+    fn dst_on_a_weekday_counts_real_time() {
+        // Clocks go forward on Wednesday the 11th of March at 2:00: that
+        // Wednesday has 23 hours.
+        let spring = OneSwitch {
+            at_ms: at(&chrono::Utc, (2026, 3, 11), 7, 0) as i64,
+            before: EST,
+            after: EDT,
+        };
+        let (tue, wed, thu) = ((2026, 3, 10), (2026, 3, 11), (2026, 3, 12));
+        let day = weekday_ms(&spring, at(&spring, wed, 0, 0), at(&spring, thu, 0, 0));
+        assert_eq!(day, 23 * HOUR);
+        let noon = weekday_ms(&spring, at(&spring, tue, 12, 0), at(&spring, wed, 12, 0));
+        assert_eq!(noon, 23 * HOUR);
+        // Clocks go back on the Wednesday instead: it has 25 hours.
+        let fall = OneSwitch {
+            at_ms: at(&chrono::Utc, (2026, 3, 11), 6, 0) as i64,
+            before: EDT,
+            after: EST,
+        };
+        let day = weekday_ms(&fall, at(&fall, wed, 0, 0), at(&fall, thu, 0, 0));
+        assert_eq!(day, 25 * HOUR);
+    }
+
+    #[test]
+    fn a_dst_change_can_skip_midnight() {
+        // Midnight on Wednesday does not exist: the day starts at 1:00.
+        let skip = OneSwitch {
+            at_ms: at(&chrono::Utc, (2026, 3, 11), 5, 0) as i64,
+            before: EST,
+            after: EDT,
+        };
+        let tue = at(&skip, (2026, 3, 10), 0, 0);
+        let thu = at(&skip, (2026, 3, 12), 0, 0);
+        assert_eq!(weekday_ms(&skip, tue, thu), 47 * HOUR);
+        // The weekend after it still does not count.
+        let sat = at(&skip, (2026, 3, 14), 0, 0);
+        let mon = at(&skip, (2026, 3, 16), 0, 0);
+        assert_eq!(weekday_ms(&skip, sat, mon), 0);
+    }
+
+    #[test]
+    fn a_skipped_day_counts_nothing() {
+        // Samoa skipped Friday the 30th of December 2011: Thursday ended at
+        // 24:00 at UTC-10, and Saturday began at UTC+14.
+        let samoa = OneSwitch {
+            at_ms: at(&chrono::Utc, (2011, 12, 30), 10, 0) as i64,
+            before: -10 * 3600,
+            after: 14 * 3600,
+        };
+        let thu = at(&samoa, (2011, 12, 29), 0, 0);
+        let mon = at(&samoa, (2012, 1, 2), 0, 0);
+        assert_eq!(weekday_ms(&samoa, thu, mon), 24 * HOUR);
+    }
+
+    #[test]
+    fn a_day_starts_when_its_gap_ends() {
+        // The clocks jump from Monday 0:00 to 1:07: Monday has 22h53m.
+        let odd = OneSwitch {
+            at_ms: at(&chrono::Utc, (2026, 3, 9), 5, 0) as i64,
+            before: EST,
+            after: EST + 67 * 60,
+        };
+        let sat = at(&odd, (2026, 3, 7), 0, 0);
+        let tue = at(&odd, (2026, 3, 10), 0, 0);
+        assert_eq!(weekday_ms(&odd, sat, tue), 23 * HOUR - 7 * 60 * 1000);
+    }
+
+    #[test]
+    fn an_unknown_state_shows_and_never_folds() {
+        let tz = est();
+        let list = json!([pane_json(1, "/w/a", "Snoozing", "")]);
+        let mut pane = panes("s", &list, &[], NOW).remove(0);
+        assert_eq!(pane.status, Status::Unknown);
+        pane.since_ms = at(&tz, MON, 9, 0);
+        assert!(!folds(&pane, at(&tz, WED, 10, 0), &tz));
+        let repos = group(vec![pane], |c| Some(c.to_owned()));
+        let rows = rows(&unfolded(repos), false, false, NOW);
+        assert_eq!(rows[2].text(), "   └─ ? tab 1  title 1");
+    }
+
+    /// Old panes in three repos, as of Wednesday 10:00. Pane 4 went idle an
+    /// hour ago, the others on Monday.
+    fn old_panes() -> (Vec<Repo>, u64) {
+        let tz = est();
+        let now = at(&tz, WED, 10, 0);
+        let list = json!([
+            pane_json(1, "/w/zenith", "Idle", ""),
+            pane_json(
+                2,
+                "/w/zenith",
+                "NeedsYou",
+                "needs approval: permission prompt"
+            ),
+            pane_json(3, "/w/probe", "Idle", ""),
+            pane_json(4, "/w/zenith", "Idle", ""),
+            pane_json(5, "/w/done", "Done", ""),
+        ]);
+        let mut list = panes("s", &list, &[], now);
+        for pane in &mut list {
+            pane.since_ms = at(&tz, MON, 9, 0);
+        }
+        list[3].since_ms = now - HOUR;
+        (group(list, |c| Some(c.to_owned())), now)
+    }
+
+    fn shape(repos: &[Repo]) -> Vec<(String, Vec<u32>)> {
+        repos
+            .iter()
+            .map(|r| (r.name.clone(), r.panes.iter().map(|p| p.id).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn only_old_idle_panes_fold() {
+        let (repos, now) = old_panes();
+        let tree = fold(repos, now, &est());
+        assert_eq!(
+            shape(&tree.repos),
+            vec![("zenith".into(), vec![2, 4]), ("done".into(), vec![5])]
+        );
+        assert_eq!(
+            shape(&tree.folded),
+            vec![("probe".into(), vec![3]), ("zenith".into(), vec![1])]
+        );
+    }
+
+    #[test]
+    fn a_pane_with_live_tasks_or_no_time_does_not_fold() {
+        let (mut repos, now) = old_panes();
+        for pane in repos.iter_mut().flat_map(|r| &mut r.panes) {
+            if pane.id == 1 {
+                pane.tasks.push(Task {
+                    title: "subagent".into(),
+                    updated_ms: now,
+                });
+            }
+            if pane.id == 3 {
+                pane.since_ms = 0;
+            }
+        }
+        assert!(fold(repos, now, &est()).folded.is_empty());
+    }
+
+    #[test]
+    fn folded_panes_go_in_one_row_at_the_bottom() {
+        let (repos, now) = old_panes();
+        let tree = fold(repos, now, &est());
+        let text = |show| -> Vec<String> {
+            rows(&tree, show, false, now)
+                .iter()
+                .map(Row::text)
+                .collect()
+        };
+        let closed = text(false);
+        assert_eq!(
+            closed,
+            vec![
+                "work  5 agents · 1 needs you",
+                "├─ zenith  /w/zenith",
+                "│  ├─ ● tab 2  title 2",
+                "│  │     needs you: permission prompt · 2d  claude",
+                "│  └─ · tab 4  title 4",
+                "│        idle · 1h  claude",
+                "├─ done  /w/done",
+                "│  └─ ✓ tab 5  title 5",
+                "│        done, not seen yet · 2d  claude",
+                "└─ ▸ 2 idle for more than a day",
+            ]
+        );
+        let open = text(true);
+        assert_eq!(open[..9], closed[..9]);
+        assert_eq!(
+            open[9..],
+            [
+                "└─ ▾ 2 idle for more than a day",
+                "   ├─ probe  /w/probe",
+                "   │  └─ · tab 3  title 3",
+                "   │        idle · 2d  claude",
+                "   └─ zenith  /w/zenith",
+                "      └─ · tab 1  title 1",
+                "            idle · 2d  claude",
+            ]
+        );
+        // Folded panes can be selected once shown, and only then.
+        let targets = |show| -> Vec<u32> {
+            rows(&tree, show, false, now)
+                .iter()
+                .filter_map(|r| r.target.as_ref().map(|t| t.pane))
+                .collect()
+        };
+        assert_eq!(targets(false), vec![2, 4, 5]);
+        assert_eq!(targets(true), vec![2, 4, 5, 3, 1]);
+    }
+
+    #[test]
+    fn a_short_window_shows_the_lines_under_the_selection() {
+        let (repos, now) = old_panes();
+        let rows = rows(&fold(repos, now, &est()), false, false, now);
+        // Row 7 is the last pane: under it, its state line and the fold row.
+        assert_eq!(rows[7].text(), "│  └─ ✓ tab 5  title 5");
+        assert_eq!(offset(&rows, Some(7), 0, 6), 4);
+        // Already in view: the window does not move.
+        assert_eq!(offset(&rows, Some(7), 4, 6), 4);
+        assert_eq!(offset(&rows, Some(2), 0, 6), 0);
+        // Moving up past the top scrolls up to the selected row.
+        assert_eq!(offset(&rows, Some(4), 5, 6), 4);
+        // On the first pane, the head of the tree shows too.
+        assert_eq!(offset(&rows, Some(2), 4, 6), 0);
+        assert_eq!(offset(&rows, Some(2), 4, 2), 1);
+        // A pane taller than the window keeps its own row in view.
+        assert_eq!(offset(&rows, Some(7), 0, 1), 7);
+        // A window taller than the tree shows it all.
+        assert_eq!(offset(&rows, Some(7), 4, 40), 0);
+        assert_eq!(offset(&rows, None, 4, 6), 4);
+        assert_eq!(offset(&[], None, 4, 6), 0);
+    }
+
+    #[test]
+    fn everything_folded_shows_only_the_fold_row() {
+        let (mut repos, now) = old_panes();
+        for repo in &mut repos {
+            repo.panes.retain(|p| p.id == 1 || p.id == 3);
+        }
+        repos.retain(|r| !r.panes.is_empty());
+        let tree = fold(repos, now, &est());
+        assert!(tree.repos.is_empty());
+        let rows = rows(&tree, false, false, now);
+        let text: Vec<String> = rows.iter().map(Row::text).collect();
+        assert_eq!(
+            text,
+            vec!["work  2 agents", "└─ ▸ 2 idle for more than a day"]
+        );
+        assert_eq!(reselect(&rows, None), None);
     }
 }

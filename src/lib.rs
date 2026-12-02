@@ -40,3 +40,7 @@ pub mod tree;
 /// The pane preview of `cockpit-tree`.
 #[cfg(feature = "native")]
 pub mod preview;
+
+/// The record and the plan of `cockpit-restart`.
+#[cfg(feature = "native")]
+pub mod restart;

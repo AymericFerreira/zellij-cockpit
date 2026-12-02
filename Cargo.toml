@@ -1,6 +1,6 @@
 [package]
 name = "zellij-cockpit"
-version = "0.1.0"
+version = "1.0.0"
 authors = ["Aymeric Ferreira"]
 edition = "2024"
 rust-version = "1.88"
@@ -16,6 +16,8 @@ codegen-units = 1
 # Shared (both the native helper and the WASM plugin)
 serde = { version = "1.0", features = ["derive", "std"] }
 serde_json = { version = "1.0", features = ["std"] }
+# Screen columns of a character: emoji and CJK take two.
+unicode-width = "0.2"
 
 colored = "3.0.0"
 
@@ -31,10 +33,9 @@ libc = { version = "0.2", optional = true }
 ureq = { version = "3.3.0", default-features = false, features = ["rustls", "json"], optional = true }
 # cockpit-tree only: the session tree TUI
 ratatui = { version = "0.30", optional = true }
-unicode-width = { version = "0.2", optional = true }
 
 [features]
-native = ["sysinfo", "chrono", "walkdir", "ureq", "libc", "ratatui", "unicode-width"]
+native = ["sysinfo", "chrono", "walkdir", "ureq", "libc", "ratatui"]
 plugin = ["zellij-tile"]
 
 [[bin]]
@@ -55,4 +56,9 @@ required-features = ["native"]
 [[bin]]
 name = "cockpit-tree"
 path = "src/bin/tree.rs"
+required-features = ["native"]
+
+[[bin]]
+name = "cockpit-restart"
+path = "src/bin/restart.rs"
 required-features = ["native"]
