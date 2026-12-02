@@ -311,8 +311,9 @@ fn review(pr: &serde_json::Value) -> Option<Review> {
     match pr["reviewDecision"].as_str() {
         Some("CHANGES_REQUESTED") => Some(Review::ChangesRequested),
         Some("APPROVED") => Some(Review::Approved),
-        Some(_) => None,
-        None => {
+        Some("REVIEW_REQUIRED") => None,
+        // Null, or a value GitHub may add later.
+        _ => {
             let latest: Vec<&str> = nodes(&pr["latestReviews"])
                 .filter_map(|r| r["state"].as_str())
                 .collect();
@@ -877,6 +878,9 @@ mod tests {
         // No review needed and none given: clean, but nobody approved it.
         let unreviewed = answer("CLEAN", None, "SUCCESS", &["COMMENTED"]);
         assert_eq!(badges_of(unreviewed), "CI✓");
+        // A decision we do not know: the latest reviews decide.
+        let unknown = answer("CLEAN", Some("SOMETHING_NEW"), "SUCCESS", &["APPROVED"]);
+        assert_eq!(badges_of(unknown), "CI✓ ✓ready");
     }
 
     #[test]
