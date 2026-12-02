@@ -1,0 +1,15 @@
+# The clips of the feature video, in order.
+# Each line: a tape name from demo/tapes/, then the title shown before the clip.
+# To add a feature, add demo/tapes/<name>.tape and one line here.
+# To remove one, delete both.
+tree       The session tree: every agent pane, grouped by repo
+filter     / filters the tree as you type
+jump       Enter jumps to the pane
+answer     → answers a permission question from the tree
+close      x closes a pane, once you confirm
+new        n starts a new conversation in the repo
+resume     R resumes a past conversation
+pr-tags    PR tags and badges in pane names
+tab-click  Click a tab on the bar to go to it
+json       cockpit-tree --json, for scripts
+setup      cockpit-setup --dry-run shows each change first
