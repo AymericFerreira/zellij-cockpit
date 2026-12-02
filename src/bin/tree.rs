@@ -3,8 +3,8 @@
 //!
 //! In a terminal it runs as a TUI that refreshes on its own: move with the
 //! arrows or j/k, Enter jumps to the pane, → answers its question, o opens
-//! a PR, y copies its link, z shows the panes idle for more than a day, q
-//! quits. PR links and the URLs in the preview are clickable. With
+//! a PR, y copies its link, x closes the pane once you say yes, z shows the
+//! panes idle for more than a day, q quits. PR links and the URLs in the preview are clickable. With
 //! `--once`, or when its output is not a terminal, it prints the tree once.
 //! With `--popup`, a jump also quits, so a floating pane opened by a
 //! shortcut closes once it has done its job.
@@ -29,12 +29,13 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use serde_json::Value;
 
+use zellij_cockpit::close::{self, Closing};
 use zellij_cockpit::link;
 use zellij_cockpit::opener::{self, Opener};
 use zellij_cockpit::pr::{self, PaneTag};
 use zellij_cockpit::preview;
 use zellij_cockpit::process;
-use zellij_cockpit::tree::{self, Pane, Row, Target, Tone, Tree};
+use zellij_cockpit::tree::{self, Closes, Pane, Row, Target, Tone, Tree};
 
 const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -156,6 +157,11 @@ fn sessions() -> Result<Vec<String>, String> {
 }
 
 fn session_panes(session: &str, tags: &[PaneTag], now: u64) -> Result<Vec<Pane>, String> {
+    Ok(tree::panes(session, &list_panes(session)?, tags, now))
+}
+
+/// Every pane of a session, as `list-panes --json` gives it.
+fn list_panes(session: &str) -> Result<Value, String> {
     let out = process::run(
         "zellij",
         &[
@@ -169,9 +175,7 @@ fn session_panes(session: &str, tags: &[PaneTag], now: u64) -> Result<Vec<Pane>,
         ZELLIJ_TIMEOUT,
     )
     .map_err(|e| format!("cannot read session {session}: {e}"))?;
-    let json: Value =
-        serde_json::from_str(&out).map_err(|e| format!("cannot read session {session}: {e}"))?;
-    Ok(tree::panes(session, &json, tags, now))
+    serde_json::from_str(&out).map_err(|e| format!("cannot read session {session}: {e}"))
 }
 
 fn tags() -> Vec<PaneTag> {
@@ -268,6 +272,10 @@ struct App {
     /// `→` came before this pane was read: answer once it is, if it is
     /// still the selected one.
     answer_wanted: Option<PaneKey>,
+    /// `x` asks in the footer whether to close this pane.
+    closing: Option<Closing>,
+    /// A pane is being closed. Only one at a time.
+    closing_now: bool,
 }
 
 /// What the preview read from a pane.
@@ -296,6 +304,7 @@ enum Done {
     Jump { worked: bool, message: String },
     Open(String),
     Answer(String),
+    Close(String),
 }
 
 impl App {
@@ -398,6 +407,12 @@ impl App {
                 self.answering = None;
                 self.message = Some("the pane moved or closed, answer it again".to_owned());
             }
+            if let Some(c) = &self.closing
+                && selected_key != Some((c.session.clone(), c.pane))
+            {
+                self.closing = None;
+                self.message = Some("the pane moved or closed, press x again".to_owned());
+            }
             if selected != self.previewing {
                 self.previewing = selected.clone();
                 let _ = want.send(selected);
@@ -421,6 +436,11 @@ impl App {
                         self.previewing = None;
                         self.message = Some(message);
                     }
+                    Done::Close(message) => {
+                        self.closing_now = false;
+                        self.message = Some(message);
+                        let _ = wake.send(());
+                    }
                 }
             }
             terminal.draw(|frame| self.draw(frame))?;
@@ -436,6 +456,15 @@ impl App {
                     continue;
                 }
                 self.message = None;
+                // Only `y` closes. Any other key keeps the pane.
+                if let Some(closing) = self.closing.take() {
+                    if key.code == KeyCode::Char('y') {
+                        self.close(closing, &done);
+                    } else {
+                        self.message = Some(format!("kept {}", closing.name()));
+                    }
+                    break;
+                }
                 if self.answering.is_some() {
                     self.answer_key(key.code, &done);
                     break;
@@ -456,6 +485,7 @@ impl App {
                     KeyCode::Enter => self.jump(&done),
                     KeyCode::Char('o') => self.open_pr(&done),
                     KeyCode::Char('y') => self.copy_link(),
+                    KeyCode::Char('x') => self.ask_close(),
                     KeyCode::Char('p') => self.preview_on = !self.preview_on,
                     KeyCode::Char('z') => {
                         self.show_folded = !self.show_folded;
@@ -614,6 +644,41 @@ impl App {
         });
     }
 
+    /// `x`: ask in the footer whether to close the selected pane. On a PR
+    /// row, that is the pane the PR belongs to.
+    fn ask_close(&mut self) {
+        if self.closing_now {
+            self.message = Some("still closing the last pane".to_owned());
+            return;
+        }
+        let Some(target) = self.target() else {
+            return;
+        };
+        if own_pane(&target.session, target.pane) {
+            self.message = Some("this is the pane the tree runs in, q quits the tree".to_owned());
+            return;
+        }
+        let pane = self.snapshot.as_ref().and_then(|s| {
+            s.tree
+                .panes()
+                .find(|(_, p)| p.session == target.session && p.id == target.pane)
+        });
+        if let Some((_, pane)) = pane {
+            self.closing = Some(Closing::of(pane));
+        }
+    }
+
+    /// Close the pane you said yes to, on a thread.
+    fn close(&mut self, closing: Closing, done: &mpsc::Sender<Done>) {
+        self.closing_now = true;
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(Done::Close(match close_pane(&closing) {
+                Ok(message) | Err(message) => message,
+            }));
+        });
+    }
+
     /// The selected PR's URL, or why there is none.
     fn pr_url(&self) -> Result<String, String> {
         let url = self
@@ -726,6 +791,16 @@ impl App {
             frame.render_stateful_widget(list, body, &mut self.list);
             self.link_rows(frame.buffer_mut(), body);
         }
+        if let Some(closing) = &self.closing {
+            // The question alone, so its y/n never gets cut.
+            let many = self.snapshot.as_ref().is_some_and(|s| s.many_sessions);
+            let question = Span::styled(
+                closing.question(many),
+                Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            );
+            frame.render_widget(Paragraph::new(Line::from(question)), footer);
+            return;
+        }
         let mut spans = Vec::new();
         if let Some(m) = &self.message {
             spans.push(Span::styled(
@@ -738,11 +813,11 @@ impl App {
         }
         // The short help still fits a floating pane in an 80-column terminal.
         let room = (footer.width as usize).saturating_sub(Line::from(spans.clone()).width());
-        let full = "↑↓ move · enter jump · → answer · o open PR · y copy link · p preview · z folded · r refresh · q quit";
+        let full = "↑↓ move · enter jump · → answer · o open PR · y copy link · x close · p preview · z folded · r refresh · q quit";
         let help = if Line::from(full).width() <= room {
             full
         } else {
-            "↑↓ move · enter jump · → answer · o open · y copy · z fold · q quit"
+            "↑↓ move · enter jump · → answer · o open · y copy · x close · z fold · q quit"
         };
         spans.push(Span::styled(help, Style::new().add_modifier(Modifier::DIM)));
         let text = Line::from(spans);
@@ -1018,6 +1093,54 @@ fn press_choice(pane: &PaneKey, seen: &preview::Dialog, number: usize) -> Result
         _ => Err(format!(
             "chose {number}, but the question is still on screen"
         )),
+    }
+}
+
+/// Whether `pane` of `session` is the pane the tree runs in.
+fn own_pane(session: &str, pane: u32) -> bool {
+    let here = std::env::var("ZELLIJ_SESSION_NAME").ok();
+    let pane_id = std::env::var("ZELLIJ_PANE_ID").ok();
+    close::own_pane(session, pane, here.as_deref(), pane_id.as_deref())
+}
+
+/// Close the pane, only if it is still the one you said yes to: read the
+/// session again right before, since zellij cannot check and close in one
+/// step. Then wait for the pane to go. Returns what happened, as a message.
+fn close_pane(closing: &Closing) -> Result<String, String> {
+    let session = closing.session.as_str();
+    if own_pane(session, closing.pane) {
+        return Err("this is the pane the tree runs in, q quits the tree".to_owned());
+    }
+    let list = list_panes(session).map_err(|e| format!("not closed: {e}"))?;
+    closing.check(&tree::panes(session, &list, &tags(), now_ms()))?;
+    let id = format!("terminal_{}", closing.pane);
+    // Always name the session: the tree may run in another one.
+    let args = [
+        "--session",
+        session,
+        "action",
+        "close-pane",
+        "--pane-id",
+        &id,
+    ];
+    process::run("zellij", &args, ZELLIJ_TIMEOUT)
+        .map_err(|e| format!("cannot close {}: {e}", closing.name()))?;
+    // zellij says nothing when it does not find the pane: look for it.
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        match list_panes(session) {
+            Ok(list) if !close::has_pane(&list, closing.pane) => return Ok(closing.closed()),
+            // The session ended with its last pane.
+            Err(_) if closing.closes == Closes::Session => return Ok(closing.closed()),
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "asked zellij to close {}, but it is still there",
+                closing.name()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(300));
     }
 }
 
