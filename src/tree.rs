@@ -821,7 +821,7 @@ mod tests {
                 panes("s", &json!([p.clone()]), std::slice::from_ref(tag), NOW),
                 |c| Some(c.to_owned()),
             );
-            rows(&repos, false, NOW)
+            rows(&unfolded(repos), false, false, NOW)
                 .iter()
                 .map(Row::text)
                 .filter(|t| t.contains("PR #"))
