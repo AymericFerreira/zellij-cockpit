@@ -45,6 +45,8 @@ pub struct RateLimit {
     pub used_percent: f64,
     /// Unix timestamp when the window resets.
     pub resets_at: i64,
+    /// How long the window lasts, in minutes, when Codex says.
+    pub window_minutes: Option<f64>,
     /// When this snapshot was recorded (to keep the newest).
     pub at: DateTime<Local>,
 }
@@ -121,6 +123,7 @@ fn parse_file<R: BufRead>(
                 *latest_rl = Some(RateLimit {
                     used_percent,
                     resets_at,
+                    window_minutes: primary.get("window_minutes").and_then(Value::as_f64),
                     at: ts,
                 });
             }
@@ -201,7 +204,9 @@ mod tests {
         assert!(out[0].cost > 0.0);
         assert_eq!(out[0].dedup_key.as_deref(), Some("sess1:1500"));
         assert!(rl.is_some());
-        assert_eq!(rl.unwrap().resets_at, 1782862364);
+        let rl = rl.unwrap();
+        assert_eq!(rl.resets_at, 1782862364);
+        assert_eq!(rl.window_minutes, Some(300.0));
     }
 
     #[test]

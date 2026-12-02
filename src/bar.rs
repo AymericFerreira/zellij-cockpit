@@ -113,6 +113,31 @@ pub fn render_tabs(
     parts.join("")
 }
 
+/// The length of a rate-limit window, as the bar labels it: "5h", "7d",
+/// "30d". 0 means unknown: Claude's and Codex's usual window is 5 hours.
+pub fn window_label(minutes: f64) -> String {
+    let minutes = if minutes > 0.0 { minutes } else { 300.0 };
+    let hours = (minutes / 60.0).round() as u64;
+    if hours >= 48 {
+        format!("{}d", (minutes / 1440.0).round() as u64)
+    } else {
+        format!("{}h", hours.max(1))
+    }
+}
+
+/// Time until the window resets: "45m", "3h05m", or "28d7h" past two days.
+pub fn human_duration(minutes: f64) -> String {
+    let total = minutes.max(0.0).round() as u64;
+    let (d, h, m) = (total / 1440, total / 60 % 24, total % 60);
+    if total >= 48 * 60 {
+        format!("{d}d{h}h")
+    } else if total >= 60 {
+        format!("{}h{m:02}m", total / 60)
+    } else {
+        format!("{m}m")
+    }
+}
+
 /// Count visible columns, skipping ANSI escape sequences (`\x1b[ … letter`).
 pub fn visible_len(s: &str) -> usize {
     let mut count = 0usize;
@@ -351,6 +376,23 @@ mod tests {
             tabs,
             BTreeMap::from([(0, Attn::Waiting), (1, Attn::Failed), (3, Attn::Working)])
         );
+    }
+
+    #[test]
+    fn the_window_is_labeled_by_its_length() {
+        assert_eq!(window_label(300.0), "5h");
+        assert_eq!(window_label(0.0), "5h");
+        assert_eq!(window_label(10_080.0), "7d");
+        assert_eq!(window_label(43_200.0), "30d");
+    }
+
+    #[test]
+    fn long_waits_count_in_days() {
+        assert_eq!(human_duration(45.0), "45m");
+        assert_eq!(human_duration(185.0), "3h05m");
+        assert_eq!(human_duration(47.0 * 60.0), "47h00m");
+        // Codex's free plan: a 30-day window with 28 days left.
+        assert_eq!(human_duration(40_782.8), "28d7h");
     }
 
     #[test]

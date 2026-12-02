@@ -59,4 +59,8 @@ pub struct ProviderUsage {
     pub block_is_quota: bool,
     /// Minutes remaining until the active window resets.
     pub block_remaining_min: f64,
+    /// How long the window lasts, in minutes. Claude's is 5 hours. Codex's
+    /// depends on the plan: 5 hours, or 30 days on the free plan. 0 when not
+    /// known (an older helper): the bar then assumes 5 hours.
+    pub block_window_min: f64,
 }

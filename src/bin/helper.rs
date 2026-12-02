@@ -77,6 +77,14 @@ impl CachedUsage {
     fn is_from_the_future(&self, now: i64) -> bool {
         self.logs_at > now || self.live_at > now
     }
+
+    /// An open window with no length was cached by an older helper, before
+    /// windows had one. Scan the logs again rather than show it as 5 hours.
+    fn lacks_window_length(&self) -> bool {
+        [&self.claude, &self.codex]
+            .iter()
+            .any(|u| u.block_active && u.block_window_min <= 0.0)
+    }
 }
 
 /// Back off further with each consecutive failure, so an offline laptop settles
@@ -451,7 +459,7 @@ fn cached_usage(live: bool) -> CachedUsage {
         dirty = true;
     }
 
-    if now - cache.logs_at >= LOGS_TTL {
+    if now - cache.logs_at >= LOGS_TTL || cache.lacks_window_length() {
         cache.claude = claude::current_usage();
         cache.codex = codex::current_usage();
         cache.logs_at = now;
@@ -515,6 +523,21 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push(format!("zellij-cockpit-{name}-{}", std::process::id()));
         path
+    }
+
+    #[test]
+    fn a_cache_from_an_older_helper_is_scanned_again() {
+        // An older helper wrote no window length.
+        let old: CachedUsage = serde_json::from_str(
+            r#"{"codex": {"present": true, "block_active": true, "block_remaining_min": 40000.0}}"#,
+        )
+        .unwrap();
+        assert!(old.lacks_window_length());
+        // A closed window needs no length, and a new cache has one.
+        assert!(!CachedUsage::default().lacks_window_length());
+        let mut new = old;
+        new.codex.block_window_min = 43_200.0;
+        assert!(!new.lacks_window_length());
     }
 
     #[test]

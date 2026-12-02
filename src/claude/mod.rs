@@ -39,6 +39,8 @@ pub fn apply_live_window(usage: &mut crate::types::ProviderUsage, window: live::
     usage.block_is_quota = true;
     usage.block_elapsed_frac = window.used_frac;
     usage.block_remaining_min = window.remaining_min(now);
+    // The live window is Claude's 5-hour one.
+    usage.block_window_min = 300.0;
     // Real usage on the account, so the chip must show even when the local logs
     // are empty (fresh machine, or work done from another client).
     usage.present = true;
