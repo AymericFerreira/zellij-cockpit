@@ -177,8 +177,16 @@ It refreshes every 2 seconds. Keys:
 `R` lists the repo's past conversations, newest first, with their title and how long ago they last changed.
 The title is the name you gave with `/rename`, else the title Claude Code made, else your first message.
 Conversations that run right now, in a pane or not, are left out.
-Pick one with `↑` `↓` and `Enter`: a new tab runs `claude --resume <id>` in the repo folder.
-The list only holds conversations started in the repo folder itself, not in its worktrees.
+The list holds the conversations started in the repo folder, in a folder inside it, or in one of its git worktrees.
+A row started elsewhere than the repo folder shows where, in cyan: the worktree's folder name, or the path inside the repo.
+A worktree you deleted still has its conversations.
+They show with `(gone)` when the worktree was inside the repo folder, like the ones Claude Code makes in `.claude/worktrees/`.
+A deleted worktree outside the repo folder cannot be told apart from another repo, so its conversations are not listed.
+What a conversation does after it starts, like a `cd` into a worktree, does not count: only the folder it started in.
+The work of a subagent in its own worktree is part of the conversation that started it, so resume that one.
+Pick one with `↑` `↓` and `Enter`: a new tab runs `claude --resume <id>` in the folder the conversation started in.
+When that folder is gone, the tab runs in the repo folder.
+Claude Code still finds the conversation by its id, and says it now runs in another folder.
 Both start Claude Code through a login shell, `bash -lc`, so it gets your usual environment, like `cockpit-restart` does.
 The new tab opens in the session the tree runs in, so both keys need the tree inside zellij.
 With `--popup`, the tree closes once the tab is open.
