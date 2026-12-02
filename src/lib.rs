@@ -37,6 +37,10 @@ pub mod process;
 #[cfg(feature = "native")]
 pub mod tree;
 
+/// Closing a pane from `cockpit-tree`.
+#[cfg(feature = "native")]
+pub mod close;
+
 /// The pane preview of `cockpit-tree`.
 #[cfg(feature = "native")]
 pub mod preview;

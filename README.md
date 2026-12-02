@@ -80,7 +80,7 @@ See [Session tree](#session-tree).
   - `⚠conflict` for a merge conflict, `draft` for a draft PR
   - several PRs: `#438 CI✓ | #441 CI… · ...`
 
-  The PR part comes first. The pane's own text is cut to 24 characters, because zellij cuts
+  The PR part comes first. The pane's own text is cut to 40 characters, because zellij cuts
   long names in the middle. The tag goes away once the PR is merged or closed.
   Its PR row in `cockpit-tree` goes away with it.
   Pane names show in the pane frames, so keep pane frames on (`Ctrl+p` then `z` toggles them).
@@ -162,6 +162,7 @@ It refreshes every 2 seconds. Keys:
 | `Enter` | jump to the pane: zellij switches to its tab, and to its session if needed |
 | `o` | open the selected PR in a browser, and copy its link: on your Mac when you are attached from it over SSH, on this computer otherwise |
 | `y` | copy the selected PR's link |
+| `x` | close the selected pane, after you press `y` to confirm; on a PR row, its pane. This stops the agent in it. The footer says when its tab or session closes too. Any other key keeps the pane |
 | `p` | show or hide the preview |
 | `→` | answer the question the selected pane waits on; `←` goes back |
 | `n` | open a new tab with a new Claude Code conversation in the selected row's repo |
@@ -181,6 +182,11 @@ The list only holds conversations started in the repo folder itself, not in its 
 Both start Claude Code through a login shell, `bash -lc`, so it gets your usual environment, like `cockpit-restart` does.
 The new tab opens in the session the tree runs in, so both keys need the tree inside zellij.
 With `--popup`, the tree closes once the tab is open.
+
+`x` closes only the pane you saw.
+Right before it closes, the tree reads the session again.
+If the pane is gone, or has another title, tab, or neighbours, it does not close it.
+It never closes the pane the tree itself runs in.
 
 The copy goes to the clipboard of the computer you type on, also over SSH.
 It uses the OSC 52 escape sequence, which zellij sends on to your terminal.
