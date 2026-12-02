@@ -596,11 +596,6 @@ impl App {
         let Some(answer) = &self.answering else {
             return;
         };
-        if answer.choice >= 9 {
-            self.message =
-                Some("only choices 1 to 9 can be answered here, answer it in the pane".to_owned());
-            return;
-        }
         if self.pressing {
             self.message = Some("still answering".to_owned());
             return;
@@ -972,11 +967,12 @@ const SETTLE: Duration = Duration::from_secs(5);
 /// answer another one. zellij cannot read and press in one step, so this
 /// reads right before it presses. Returns what happened, as a message.
 fn press_choice(pane: &PaneKey, seen: &preview::Dialog, number: usize) -> Result<String, String> {
-    let choice = seen
-        .choices
-        .get(number.wrapping_sub(1))
-        .filter(|_| number <= 9)
-        .ok_or_else(|| "only choices 1 to 9 can be answered here".to_owned())?;
+    let (Some(choice), Some(keys)) = (
+        seen.choices.get(number.wrapping_sub(1)),
+        seen.keys_for(number),
+    ) else {
+        return Err(format!("there is no choice {number}"));
+    };
     let now = dump_pane(pane, false)
         .and_then(|screen| dialog_in(pane, &screen))
         .map_err(|e| format!("not answered, cannot read the pane: {e}"))?;
@@ -984,19 +980,18 @@ fn press_choice(pane: &PaneKey, seen: &preview::Dialog, number: usize) -> Result
         return Err("not answered: the question on screen changed, look again".to_owned());
     }
     let id = format!("terminal_{}", pane.1);
-    let key = number.to_string();
-    let args = [
+    let mut args = vec![
         "--session",
         pane.0.as_str(),
         "action",
         "send-keys",
         "--pane-id",
         id.as_str(),
-        key.as_str(),
     ];
+    args.extend(keys.iter().map(String::as_str));
     if let Err(e) = process::run("zellij", &args, ZELLIJ_TIMEOUT) {
         return Err(format!(
-            "cannot tell if {number} reached the pane, look at it: {e}"
+            "cannot tell if choice {number} reached the pane, look at it: {e}"
         ));
     }
     // Watch the pane until the question goes away. A slow pane or a failed
@@ -1018,10 +1013,10 @@ fn press_choice(pane: &PaneKey, seen: &preview::Dialog, number: usize) -> Result
     }
     match last {
         Err(e) => Err(format!(
-            "pressed {number}, but cannot read the pane to check: {e}"
+            "chose {number}, but cannot read the pane to check: {e}"
         )),
         _ => Err(format!(
-            "pressed {number}, but the question is still on screen"
+            "chose {number}, but the question is still on screen"
         )),
     }
 }
