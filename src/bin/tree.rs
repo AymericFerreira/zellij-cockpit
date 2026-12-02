@@ -4,6 +4,8 @@
 //! In a terminal it runs as a TUI that refreshes on its own: move with the
 //! arrows or j/k, Enter jumps to the pane, o opens a PR, q quits. With
 //! `--once`, or when its output is not a terminal, it prints the tree once.
+//! With `--popup`, a jump also quits, so a floating pane opened by a
+//! shortcut closes once it has done its job.
 
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
@@ -29,7 +31,9 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
 
 fn main() {
-    let once = std::env::args().skip(1).any(|a| a == "--once");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let once = args.iter().any(|a| a == "--once");
+    let popup = args.iter().any(|a| a == "--popup");
     if once || !std::io::stdout().is_terminal() {
         match Reader::default().read() {
             Ok(snapshot) => {
@@ -46,7 +50,11 @@ fn main() {
         return;
     }
     let terminal = ratatui::init();
-    let result = App::default().run(terminal);
+    let app = App {
+        popup,
+        ..App::default()
+    };
+    let result = app.run(terminal);
     ratatui::restore();
     if let Err(e) = result {
         eprintln!("cockpit-tree: {e}");
@@ -223,6 +231,17 @@ struct App {
     /// Shown in the footer until a read works again: why it failed.
     trouble: Option<String>,
     loaded: bool,
+    /// Quit after a jump: the tree runs in a floating pane opened by a shortcut.
+    popup: bool,
+    /// A jump is running. Only one runs at a time: a second one could land
+    /// after the first and leave you on the wrong pane.
+    jumping: bool,
+}
+
+/// What a jump or an open reports back to the screen.
+enum Done {
+    Jump { worked: bool, message: String },
+    Open(String),
 }
 
 impl App {
@@ -246,7 +265,7 @@ impl App {
         });
 
         // Jumping and opening a PR run on threads too, and report back here.
-        let (done, results) = mpsc::channel::<String>();
+        let (done, results) = mpsc::channel::<Done>();
 
         loop {
             while let Ok(read) = rx.try_recv() {
@@ -260,7 +279,17 @@ impl App {
                 }
             }
             while let Ok(result) = results.try_recv() {
-                self.message = Some(result);
+                match result {
+                    Done::Jump { worked, message } => {
+                        self.jumping = false;
+                        // The pane has focus now, so the popup has nothing left to do.
+                        if worked && self.popup {
+                            return Ok(());
+                        }
+                        self.message = Some(message);
+                    }
+                    Done::Open(message) => self.message = Some(message),
+                }
             }
             terminal.draw(|frame| self.draw(frame))?;
             let deadline = Instant::now() + Duration::from_millis(200);
@@ -326,30 +355,42 @@ impl App {
         }
     }
 
-    fn jump(&mut self, done: &mpsc::Sender<String>) {
+    fn jump(&mut self, done: &mpsc::Sender<Done>) {
+        if self.jumping {
+            self.message = Some("still jumping to the last pane".to_owned());
+            return;
+        }
         let Some(target) = self.target().cloned() else {
             return;
         };
+        self.jumping = true;
         let done = done.clone();
         std::thread::spawn(move || {
             let _ = done.send(match jump(&target) {
-                Ok(()) => format!("jumped to {} pane {}", target.session, target.pane),
-                Err(e) => format!("cannot jump: {e}"),
+                Ok(()) => Done::Jump {
+                    worked: true,
+                    message: format!("jumped to {} pane {}", target.session, target.pane),
+                },
+                Err(e) => Done::Jump {
+                    worked: false,
+                    message: format!("cannot jump: {e}"),
+                },
             });
         });
     }
 
-    fn open_pr(&mut self, done: &mpsc::Sender<String>) {
+    fn open_pr(&mut self, done: &mpsc::Sender<Done>) {
         let Some(url) = self.target().and_then(|t| t.url.clone()) else {
             self.message = Some("select a PR row to open it".to_owned());
             return;
         };
         let done = done.clone();
         std::thread::spawn(move || {
-            let _ = done.send(match open(&url) {
+            let message = match open(&url) {
                 Ok(()) => format!("opened {url}"),
                 Err(e) => format!("cannot open the PR: {e}"),
-            });
+            };
+            let _ = done.send(Done::Open(message));
         });
     }
 
