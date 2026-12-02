@@ -597,6 +597,8 @@ The parts worth knowing about:
   a wrong state draws nothing at all - so it is tested directly rather than through the bar.
 - **`src/bar.rs`** renders the tab strip. Tests strip the color codes from the output and
   assert the exact text, so " edit ▶  build " is checked the way you read it.
+- **`src/pr.rs`** turns badge changes into [notify hook](#pr-notifications) events, and builds the JSON the hook gets.
+  Tests check each event, the changes that send nothing, the first check of a PR, and the exact JSON.
 - **`src/restart.rs`** builds the record of `cockpit-restart` from fixtures: tab and pane order,
   plugin panes, panes without Claude, background sessions, and the zellij commands that reopen them.
 
