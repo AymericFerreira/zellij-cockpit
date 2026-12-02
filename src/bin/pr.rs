@@ -226,18 +226,9 @@ fn refresh() {
             let _ = fs::remove_file(&path);
             continue;
         }
-        for p in &mut tag.prs {
-            if let Some(status) = statuses.get(&p.url) {
-                if status.finished {
-                    log(&format!("{} is merged or closed", p.url));
-                } else if status.badges != p.badges {
-                    log(&format!("{}: {:?} -> {:?}", p.url, p.badges, status.badges));
-                    p.badges = status.badges.clone();
-                }
-            }
+        for change in tag.apply(&statuses) {
+            log(&change);
         }
-        tag.prs
-            .retain(|p| !statuses.get(&p.url).is_some_and(|s| s.finished));
         update_pane(&path, tag);
     }
 }
@@ -253,12 +244,15 @@ fn update_pane(path: &Path, mut tag: PaneTag) {
                 tag.session, tag.pane
             ));
             let _ = fs::remove_file(path);
+            return;
         }
-        return;
-    }
-    let name = tag.name();
-    if name != tag.applied && rename(&tag.session, tag.pane, &name) {
-        tag.applied = name;
+        // Keep the tag with no PR, so the next refresh tries the undo again.
+        // Until then, cockpit-tree shows no PR row for the pane.
+    } else {
+        let name = tag.name();
+        if name != tag.applied && rename(&tag.session, tag.pane, &name) {
+            tag.applied = name;
+        }
     }
     if let Err(e) = pr::save(path, &tag) {
         log(&format!(
