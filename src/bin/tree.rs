@@ -274,8 +274,8 @@ struct App {
     answer_wanted: Option<PaneKey>,
     /// `x` asks in the footer whether to close this pane.
     closing: Option<Closing>,
-    /// A pane is being closed. Only one at a time.
-    closing_now: bool,
+    /// The pane being closed. Only one at a time.
+    closing_now: Option<PaneKey>,
 }
 
 /// What the preview read from a pane.
@@ -438,10 +438,11 @@ impl App {
                         self.message = Some(message);
                     }
                     Done::Close(closed, message) => {
-                        self.closing_now = false;
+                        self.closing_now = None;
                         self.message = Some(message);
                         // Stay where you were: on the next pane, not on
-                        // the first row the next refresh would pick.
+                        // the first row the next refresh would pick. When
+                        // a refresh came first, `show` did it already.
                         let selected = self.target().map(|t| (t.session.clone(), t.pane));
                         if closed.is_some()
                             && closed == selected
@@ -519,7 +520,17 @@ impl App {
             return;
         };
         let rows = snapshot.rows(self.show_folded);
-        let previous = self.target().cloned();
+        let mut previous = self.target().cloned();
+        // The pane being closed is gone: go on to the next pane, as when
+        // the close reports back first.
+        if let (Some(p), Some(at)) = (&previous, self.list.selected())
+            && self.closing_now == Some((p.session.clone(), p.pane))
+            && !rows.iter().any(|r| r.target.as_ref() == Some(p))
+        {
+            previous = close::neighbour(&self.rows, at)
+                .and_then(|i| self.rows.get(i))
+                .and_then(|r| r.target.clone());
+        }
         let at = tree::reselect(&rows, previous.as_ref());
         self.rows = rows;
         self.loaded = true;
@@ -657,7 +668,7 @@ impl App {
     /// `x`: ask in the footer whether to close the selected pane. On a PR
     /// row, that is the pane the PR belongs to.
     fn ask_close(&mut self) {
-        if self.closing_now {
+        if self.closing_now.is_some() {
             self.message = Some("still closing the last pane".to_owned());
             return;
         }
@@ -680,7 +691,7 @@ impl App {
 
     /// Close the pane you said yes to, on a thread.
     fn close(&mut self, closing: Closing, done: &mpsc::Sender<Done>) {
-        self.closing_now = true;
+        self.closing_now = Some((closing.session.clone(), closing.pane));
         let done = done.clone();
         std::thread::spawn(move || {
             let _ = done.send(match close_pane(&closing) {
@@ -1149,17 +1160,24 @@ fn close_pane(closing: &Closing) -> Result<String, String> {
     // zellij says nothing when it does not find the pane: look for it.
     let deadline = Instant::now() + SETTLE;
     loop {
-        match list_panes(session) {
-            Ok(list) if !close::has_pane(&list, closing.pane) => return Ok(closing.closed()),
+        let read = list_panes(session);
+        match &read {
+            Ok(list) if !close::has_pane(list, closing.pane) => return Ok(closing.closed()),
             // The session ended with its last pane.
             Err(_) if closing.closes == Closes::Session => return Ok(closing.closed()),
             _ => {}
         }
         if Instant::now() >= deadline {
-            return Err(format!(
-                "asked zellij to close {}, but it is still there",
-                closing.name()
-            ));
+            return Err(match read {
+                Ok(_) => format!(
+                    "asked zellij to close {}, but it is still there",
+                    closing.name()
+                ),
+                Err(e) => format!(
+                    "asked zellij to close {}, but cannot read the session to check: {e}",
+                    closing.name()
+                ),
+            });
         }
         std::thread::sleep(Duration::from_millis(300));
     }
