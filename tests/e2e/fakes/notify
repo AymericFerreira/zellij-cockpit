@@ -1,0 +1,7 @@
+#!/bin/sh
+# A fake notify hook: it appends the event JSON it gets to $FAKE_NOTIFY_LOG,
+# one line per event. It never sends anything anywhere.
+# cockpit-pr runs one hook per event at the same time: one printf keeps
+# each line whole.
+event=$(cat)
+printf '%s\n' "$event" >> "${FAKE_NOTIFY_LOG:?FAKE_NOTIFY_LOG is not set}"

@@ -65,6 +65,40 @@ jobs:
       - name: Build the plugin on the oldest supported Rust
         run: cargo build --target wasm32-wasip1 --release --bin zellij-cockpit --features plugin
 
+  # The real binaries in a throwaway zellij session, driven through tmux.
+  # See tests/e2e/ and the Testing section of the README.
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      # Outside the default PATH folders, so only the test guard can run it.
+      # The release's own .sha256sum is for the binary inside the tarball.
+      - name: Install zellij 0.46.1
+        run: |
+          curl -fsSL -o /tmp/zellij.tar.gz \
+            https://github.com/zellij-org/zellij/releases/download/v0.46.1/zellij-x86_64-unknown-linux-musl.tar.gz
+          echo "1633211357c236053b51d1ae6415c23f7ff71aaae8e087315e499ceca1b17fa4  /tmp/zellij.tar.gz" | sha256sum -c -
+          sudo mkdir -p /opt/zellij
+          sudo tar -xzf /tmp/zellij.tar.gz -C /opt/zellij
+          echo "9310e14d31621ff23fc14bed2244e348f72bafe6c75f2871825d0f4708fb6ce7  /opt/zellij/zellij" | sha256sum -c -
+
+      - name: End-to-end tests
+        env:
+          ZELLIJ_BIN: /opt/zellij/zellij
+        run: just e2e
+
   # A PR does not show the checks of a workflow_dispatch run.
   # release.yml starts this workflow that way on the release PR, so post the
   # result as a commit status: a PR shows those.

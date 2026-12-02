@@ -815,6 +815,59 @@ The parts worth knowing about:
 - **`src/restart.rs`** builds the record of `cockpit-restart` from fixtures: tab and pane order,
   plugin panes, panes without Claude, background sessions, and the zellij commands that reopen them.
 
+### End-to-end tests
+
+```bash
+just e2e                          # every scenario, about 15 seconds
+just e2e close_pane               # one scenario
+just e2e --list                   # what each scenario checks
+just e2e answer_dialog --keep     # keep the folder of a failed scenario
+```
+
+They run the real `cockpit-tree` and `cockpit-pr` in a throwaway zellij session, with fake repos and fake agents.
+They need Linux, zellij 0.46, tmux, a C compiler and Python 3.11 or newer.
+Set `ZELLIJ_BIN` when the zellij on your PATH is not 0.46.
+CI runs them in the `e2e` job.
+
+Each scenario gets its own folder, `/tmp/zc-e2e-<id>`, and nothing outside it:
+
+- `env -i` with a fake HOME and XDG folders, so your config, your cache, your `~/.claude` and your notify hook are never read.
+- Its own `ZELLIJ_SOCKET_DIR`, so your zellij sessions are not even visible.
+- Its own tmux server, which runs the zellij client. The test sends keys and reads the screen through it.
+- A guard `zellij` first on PATH. It only passes calls for the test session, and read-only ones. It logs every call, and refuses the rest with a `BLOCKED` line. A scenario fails if the guard blocks a call it did not expect.
+- A fake `claude`, a small C program from `tests/e2e/fakes/claude.c`. It registers in `~/.claude/sessions` like Claude Code, reports its state to zellij, and can show a permission dialog.
+- A fake `gh` with scripted PR states, a notify hook that writes to a file, and fake `xdg-open`, `open` and `ssh`.
+
+Every process of the folder carries `ZC_E2E_ID=<id>` in its environment.
+Cleanup always runs, also on Ctrl+C: it kills the test session, the tmux server, then every process with that mark, then removes the folder.
+It never kills a process by name.
+A run killed with `kill -9` leaves its folder behind, and the next run cleans it.
+
+To add a scenario, write a function in `tests/e2e/scenarios.py` with `@scenario` and a one-line docstring.
+`office(w)` from `tests/e2e/fixture.py` gives the usual fake repos and agents.
+Wait for a condition with `w.wait`, `w.wait_screen` or `w.wait_match`, never with a fixed sleep.
+
+### Demo session
+
+```bash
+just demo          # start, attach, and stop when you detach (Ctrl+b then d)
+just demo-start    # start it in the background
+just demo-attach   # attach this terminal
+just demo-stop     # stop it and remove it
+just demo-check    # fail if a real user, host or path shows on any tab
+```
+
+The demo is the same isolated world, with the cockpit bar, for screen recordings.
+Every name in it is made up: repos, PRs, conversation titles and the GitHub owner.
+Each start gives the same state: the same tabs, panes, titles, PR badges and past conversations, with one pane waiting on a permission dialog, and the tree on its first row.
+It takes about 2 seconds, so a recording can start a fresh demo for each clip.
+The "idle for" times count from the start, so a clip that waits the same time shows the same numbers.
+The client starts at 160×45 and takes the size of the terminal that attaches.
+The bar shows made-up CPU, memory and Claude usage numbers, the same in each clip.
+The first `just demo-start` also builds the bar plugin, which takes about a minute: run it once before you record.
+
+A [vhs](https://github.com/charmbracelet/vhs) tape can run `just demo` itself, record, then press Ctrl+b and d to detach, which stops the demo.
+
 ## Releases
 
 Versions come from the commit titles on `main`, which follow [Conventional Commits](https://www.conventionalcommits.org).
