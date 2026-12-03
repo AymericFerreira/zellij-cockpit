@@ -5,6 +5,8 @@
 attention
 usage
 pr-tags
+pr-tags-many
+ready
 notify
 restart
 tree

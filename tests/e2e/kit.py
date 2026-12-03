@@ -540,33 +540,50 @@ class World:
         tmp.replace(self.gh_dir / f"pr-{number}.json")
 
     def popup_config(self) -> str:
-        """With `popup`: the cockpit theme, full frames, and the Alt t
-        binding that cockpit-setup adds, which opens the tree."""
+        """With `popup`: the cockpit theme, full frames, and the Alt t and
+        Alt r bindings that cockpit-setup adds."""
         if not self.popup:
             return ""
         # The notify hook writes here: a clip can `tail -f` it from the start.
         (self.home / "pr-events.log").touch()
+        # A notify hook as a user would write one, for a clip to show. The
+        # demo runs the fake one in $XDG_CONFIG_HOME: this one sends nothing.
+        hook = self.home / ".config" / "zellij-cockpit" / "notify"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text(
+            "#!/bin/sh\n"
+            "# Send each PR event to my phone, with ntfy.\n"
+            "jq -r .message | curl -s -d @- https://ntfy.sh/your-own-topic >/dev/null\n"
+        )
+        hook.chmod(0o755)
         themes = self.config / "zellij" / "themes"
         themes.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / "assets" / "themes" / "cockpit.kdl", themes / "cockpit.kdl")
         tree = kdl(str(self.bin / "cockpit-tree"))
+
+        def bind(key: str, flag: str) -> str:
+            return (
+                f"        bind {kdl(key)} {{\n"
+                f"            Run {tree} {kdl(flag)} {{\n"
+                '                name "cockpit-tree"\n'
+                "                floating true\n"
+                "                close_on_exit true\n"
+                '                x "5%"\n'
+                '                y "5%"\n'
+                '                width "90%"\n'
+                '                height "90%"\n'
+                "            }\n"
+                "        }\n"
+            )
+
         return (
             'theme "cockpit"\n'
             'pane_frame_style "full"\n'
             "keybinds {\n"
             '    shared_except "locked" {\n'
-            '        bind "Alt t" {\n'
-            f'            Run {tree} "--popup" {{\n'
-            '                name "cockpit-tree"\n'
-            "                floating true\n"
-            "                close_on_exit true\n"
-            '                x "5%"\n'
-            '                y "5%"\n'
-            '                width "90%"\n'
-            '                height "90%"\n'
-            "            }\n"
-            "        }\n"
-            "    }\n"
+            + bind("Alt t", "--popup")
+            + bind("Alt r", "--open-ready")
+            + "    }\n"
             "}\n"
         )
 
@@ -605,13 +622,13 @@ class World:
             "        }",
             "        children",
         ]
-        if not self.popup:
-            out += [
-                "        pane size=1 borderless=true {",
-                '            plugin location="zellij:status-bar"',
-                "        }",
-            ]
-        out.append("    }")
+        # zellij's status bar, as in assets/layout.kdl: the key hints.
+        out += [
+            "        pane size=1 borderless=true {",
+            '            plugin location="zellij:status-bar"',
+            "        }",
+            "    }",
+        ]
         if not self.popup:
             out += [
                 '    tab name="cockpit" focus=true {',

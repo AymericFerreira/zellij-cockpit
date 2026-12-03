@@ -247,6 +247,9 @@ def demo_cue() -> int:
     pr NUMBER key=value       what the fake gh says about the PR from now on:
                               ci=, review=, threads=, state=, draft=,
                               conflict=. Then cockpit-pr refreshes the tags
+    tag TITLE REPO NUMBER key=value
+                              the pane titled TITLE opens PR NUMBER of REPO,
+                              as after `gh pr create`. The keys are those of pr
     """
     env = demo_env()
     cues = DEMO_ROOT / "cues.json"
@@ -267,6 +270,9 @@ def demo_cue() -> int:
         return cue_usage(env, {k: v for k, _, v in pairs})
     if action == "pr":
         return cue_pr(int(args[0]), {k: v for k, _, v in pairs})
+    if action == "tag":
+        title, repo, number = args[0], args[1], int(args[2])
+        return cue_pr(number, {k: v for k, _, v in pairs}, tag=(title, repo))
     print(f"demo cue: unknown cue {cue!r}")
     return 1
 
@@ -305,9 +311,12 @@ def cue_agent(env: dict[str, str], session: str, keys: list[tuple[str, str]]) ->
     return 0
 
 
-def cue_pr(number: int, keys: dict[str, str]) -> int:
+def cue_pr(
+    number: int, keys: dict[str, str], tag: tuple[str, str] | None = None
+) -> int:
     """Change the PR on the fake GitHub, then refresh the tags now: the
-    watcher would take up to 20 seconds."""
+    watcher would take up to 20 seconds. With `tag` (a pane title and a
+    repo), that pane opens the PR first."""
     w = demo_saved()
     if w is None:
         print("demo cue: no demo runs")
@@ -322,6 +331,8 @@ def cue_pr(number: int, keys: dict[str, str]) -> int:
     if "threads" in keys:
         answer["threads"] = int(keys["threads"])
     w.pr_answer(number, **answer)
+    if tag:
+        fixture.tag(w, tag[0], tag[1], number)
     poke(w)
     out = w.run(["cockpit-pr", "refresh"], timeout=60)
     if out.returncode != 0:
