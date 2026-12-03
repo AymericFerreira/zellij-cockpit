@@ -112,7 +112,11 @@ pub fn tab_chips(
             } else {
                 format!(" {} ", tab.name)
             };
-            parts.push((tab.position, format!("{}", label.black().on_green().bold())));
+            // True black, not the palette's black: many terminals draw bold
+            // text of the first 8 colors in their bright version, and bright
+            // black is a gray that is hard to read on green.
+            let label = label.truecolor(0, 0, 0).on_green().bold();
+            parts.push((tab.position, format!("{label}")));
         } else {
             let mut chip = format!(" {}", tab.name.bold());
             if busy {
