@@ -5,7 +5,9 @@
 // the focused pane and gray for the others. On some dark backgrounds, and
 // through some terminals, they are hard to read. Here they use the
 // terminal's palette instead, like cockpit's bar does: its green for the
-// focused pane, its normal light gray for the others. Every other part stays
+// focused pane, its cyan for the others. A light gray looked too much like
+// the text inside the panes. zellij draws a frame's line in its title's
+// color, so the other panes' frame lines are cyan too. Every other part stays
 // zellij's default theme.
 //
 // `just install` copies this file to ~/.config/zellij/themes/. Turn it on in
@@ -27,7 +29,7 @@ themes {
             emphasis_3 1
         }
         frame_unselected {
-            base 7
+            base 6
             background 11 11 11
             emphasis_0 3
             emphasis_1 4
