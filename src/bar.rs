@@ -112,11 +112,7 @@ pub fn tab_chips(
             } else {
                 format!(" {} ", tab.name)
             };
-            // True black, not the palette's black: many terminals draw bold
-            // text of the first 8 colors in their bright version, and bright
-            // black is a gray that is hard to read on green.
-            let label = label.truecolor(0, 0, 0).on_green().bold();
-            parts.push((tab.position, format!("{label}")));
+            parts.push((tab.position, active_tab(&label)));
         } else {
             let mut chip = format!(" {}", tab.name.bold());
             if busy {
@@ -193,6 +189,16 @@ pub fn visible_len(s: &str) -> usize {
 /// Below this many columns, the pane title is left out: a few letters of it
 /// would only look like noise.
 pub const MIN_TITLE_COLS: usize = 10;
+
+/// The active tab's label: bold true black on the terminal's green. True
+/// black, not the palette's black: many terminals draw bold text of the
+/// first 8 colors in their bright version, and bright black is a gray that
+/// is hard to read on green. Written by hand, like `muted`, because the
+/// `colored` crate turns a 24-bit color back into palette black when
+/// `COLORTERM` is not set, and a zellij plugin has no `COLORTERM`.
+pub fn active_tab(label: &str) -> String {
+    format!("\x1b[1;42;38;2;0;0;0m{label}\x1b[0m")
+}
 
 /// The grey of labels and secondary text in the bar and in `cockpit-tree`.
 /// A fixed light grey: the terminal's own dim style or bright black were too
@@ -506,6 +512,14 @@ mod tests {
     #[test]
     fn visible_len_counts_an_emoji_as_two_columns() {
         assert_eq!(visible_len("💬2"), 3);
+    }
+
+    #[test]
+    fn the_active_tab_is_true_black_on_green() {
+        let chip = active_tab(" UISG ");
+        assert!(chip.contains("38;2;0;0;0"));
+        assert_eq!(visible_len(&chip), 6);
+        assert_eq!(strip_colors(&chip), " UISG ");
     }
 
     #[test]
