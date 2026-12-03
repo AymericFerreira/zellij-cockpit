@@ -5,31 +5,30 @@ Source demo/common/start.tape
 
 Env CAPTION "When a PR changes, cockpit-pr runs your notify hook"
 Sleep 3.5s
-Env CAPTION "Here, the hook writes each event to a file. A new pane shows it"
+Env CAPTION "The hook is a small script. This one sends the message to your phone"
 Sleep 1.5s
 Alt+n
 Sleep 1.5s
-Type "tail -f ~/pr-events.log"
+Type "cat ~/.config/zellij-cockpit/notify"
 Sleep 500ms
 Enter
-Sleep 2s
+Wait+Screen /ntfy\.sh/
+Sleep 4s
 Env CAPTION "CI fails on PR #482"
 Sleep 1s
 Env CUE "pr 482 ci=FAILURE threads=2"
 Ctrl+]
-Wait+Screen /ci_failed/
-Sleep 3s
-Env CAPTION "CI passes on PR #131"
-Sleep 1s
-Env CUE "pr 131 ci=SUCCESS"
-Ctrl+]
-Wait+Screen /ci_passed/
-Sleep 3s
-Env CAPTION "PR #57 is merged"
+Wait+Screen /#482 CI✗/
+Env PHONE "PR #482 in copperfox-api: CI failed"
+Sleep 5s
+Env CAPTION "PR #57, in another tab, is merged"
 Sleep 1s
 Env CUE "pr 57 state=MERGED ci=SUCCESS review=APPROVED"
 Ctrl+]
-Wait+Screen /merged  /
+Sleep 1s
+Env PHONE "PR #57 in driftnote-cli: merged"
+Sleep 5s
+Env CAPTION "Each event comes as JSON, so a script can pick what it sends"
 Sleep 3.5s
 
 Source demo/common/stop.tape

@@ -18,6 +18,12 @@ shows, and in which order. Everything else about a clip is in its tape:
                     the end: -1 is the last row or column.
     Env PLACE "top" put the next caption at the top of the window. It goes
                     there on its own when the zoom is on the lower half.
+    Env PHONE "PR #482 in copperfox-api: CI failed"
+                    a phone notification card slides in at the top right,
+                    with this message, as a notify hook would send it
+    Env BROWSER "https://github.com/..."
+                    a browser card slides in with this address: what a key
+                    that opens a link would show
     Env KEY "Click" the badge of the next key, for a key a viewer must not
                     see as such: Ctrl+] plays a cue
     Env CUE "click ashgrove-docs"
@@ -86,7 +92,16 @@ PILL_ALPHA = 0.88
 # The pill sits this far from the top or the bottom of the frame. A zoom
 # keeps its area out of that band.
 PILL_GAP = 26
-PILL_BAND = INSET + PILL_GAP + 84 + 20
+# The bottom pill leaves zellij's status bar, the last row, in view.
+STATUS_ROW = 26
+PILL_BAND = INSET + PILL_GAP + STATUS_ROW + 84 + 20
+# The cards: their size, and the small title over their text.
+CARDS = {
+    "PHONE": ((640, 116), "ntfy  ·  zellij-cockpit  ·  now"),
+    "BROWSER": ((860, 116), "Opens in your browser"),
+}
+CARD_COLOR = (44, 48, 56)
+CARD_SHOWN = 4.5
 KEY_COLOR = "0xa1c281"
 SANS = "Noto Sans"
 MONO = "JetBrains Mono"
@@ -185,6 +200,8 @@ class Notes:
     captions: list[Overlay] = field(default_factory=list)
     keys: list[Overlay] = field(default_factory=list)
     zooms: list[Zoom] = field(default_factory=list)
+    # Cards that slide in: (kind, text, start, end), kind PHONE or BROWSER.
+    cards: list[tuple[str, str, float, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -445,6 +462,8 @@ def timeline(stamped: list[tuple[float, str]], length: float, cells: Grid) -> No
                 place_top = text == "top"
             elif name == "KEY":
                 label = text
+            elif name in CARDS:
+                notes.cards.append((name, text, at, at + CARD_SHOWN))
             continue
         text = badge(line)
         if text is None:
@@ -606,15 +625,25 @@ def card(name: str, title: str, about: str) -> Path:
 def pill() -> Path:
     """The caption pill: a rounded dark rectangle, a little see-through,
     with smooth edges."""
-    out = WORK / "pill.png"
-    w, h = PILL
-    r = h / 2
+    return rounded("pill", PILL, PILL[1] / 2, PILL_COLOR, PILL_ALPHA)
+
+
+def rounded(
+    name: str,
+    size: tuple[int, int],
+    r: float,
+    color: tuple[int, int, int],
+    alpha_max: float,
+) -> Path:
+    """A rounded rectangle with smooth edges, as a PNG with alpha."""
+    out = WORK / f"{name}.png"
+    w, h = size
     # How far a pixel is outside the rounded rectangle: <= 0 inside.
     dx = f"max(max({r}-X,X-({w - 1}-{r})),0)"
     dy = f"max(max({r}-Y,Y-({h - 1}-{r})),0)"
     edge = f"(hypot({dx},{dy})-{r - 0.5})"
-    alpha = f"{255 * PILL_ALPHA}*clip(1-{edge},0,1)"
-    red, green, blue = PILL_COLOR
+    alpha = f"{255 * alpha_max}*clip(1-{edge},0,1)"
+    red, green, blue = color
     ffmpeg(
         "-f",
         "lavfi",
@@ -681,7 +710,7 @@ def finish(clip: Clip, raw: Path, notes: Notes) -> None:
     pw, ph = PILL
     px = (WIDTH - pw) // 2
     # Inside the window, clear of its edges.
-    ys = {False: HEIGHT - INSET - ph - PILL_GAP, True: INSET + PILL_GAP}
+    ys = {False: HEIGHT - INSET - ph - PILL_GAP - STATUS_ROW, True: INSET + PILL_GAP}
     graph = [f"[0:v]{','.join([*zoom_filters(notes.zooms), 'format=yuv420p'])}[z]"]
     last = "z"
     for top in (False, True):
@@ -719,13 +748,55 @@ def finish(clip: Clip, raw: Path, notes: Notes) -> None:
                 enable=f"'between(t,{k.start:.3f},{k.end:.3f})'",
             )
         )
+    inputs = ["-i", str(raw), "-i", pill().name]
+    for kind, text, start, end in notes.cards:
+        size, title = CARDS[kind]
+        cw = size[0]
+        # Slide in from the right edge, stay, slide back out.
+        rest = WIDTH - INSET - 24 - cw
+        d = 0.45
+        u_in = f"(t-{start:.3f})/{d}"
+        u_out = f"(t-{end:.3f})/{d}"
+        ease = "({u})*({u})*(3-2*({u}))"
+        x = (
+            f"if(lt(t,{start:.3f}),{WIDTH},"
+            f"if(lt(t,{start + d:.3f}),{WIDTH}-({WIDTH - rest})*{ease.format(u=u_in)},"
+            f"if(lt(t,{end:.3f}),{rest},"
+            f"{rest}+({WIDTH - rest})*{ease.format(u=u_out)})))"
+        )
+        on = f"between(t,{start:.3f},{end + d:.3f})"
+        y = INSET + 24
+        n = len(inputs) // 2
+        inputs += ["-i", rounded(kind.lower(), size, 22, CARD_COLOR, 0.97).name]
+        out = f"c{n}"
+        graph.append(f"[{last}][{n}:v]overlay=x='{x}':y={y}:enable='{on}'[{out}]")
+        last = out
+        texts.append(
+            drawtext(
+                text_file(f"{clip.name}.{kind}{n}.title", title),
+                fontfile=f"'{font(SANS, bold=True)}'",
+                fontsize=24,
+                fontcolor=DIM,
+                x=f"'{x}+28'",
+                y=y + 22,
+                enable=f"'{on}'",
+            )
+        )
+        texts.append(
+            drawtext(
+                text_file(f"{clip.name}.{kind}{n}.text", text),
+                fontfile=f"'{font(MONO if kind == 'BROWSER' else SANS)}'",
+                fontsize=26 if kind == "BROWSER" else 30,
+                fontcolor=TEXT,
+                x=f"'{x}+28'",
+                y=y + 62,
+                enable=f"'{on}'",
+            )
+        )
     graph.append(f"[{last}]{','.join([*texts, f'fps={FPS}', 'format=yuv420p'])}[out]")
     body = clip.work("body.mp4")
     ffmpeg(
-        "-i",
-        str(raw),
-        "-i",
-        pill().name,
+        *inputs,
         "-filter_complex",
         ";".join(graph),
         "-map",
