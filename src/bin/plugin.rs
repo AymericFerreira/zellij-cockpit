@@ -19,7 +19,7 @@ use zellij_tile::prelude::*;
 
 use zellij_cockpit::activity::{PaneRun, Tracker};
 use zellij_cockpit::bar::{
-    Attn, TabView, fit_title, human_duration, tab_at, tab_attention, tab_chips, visible_len,
+    Attn, TabView, fit_title, human_duration, muted, tab_at, tab_attention, tab_chips, visible_len,
     window_label,
 };
 use zellij_cockpit::config::DisplayConfig;
@@ -280,7 +280,7 @@ impl State {
             let cpu = m.cpu as f64;
             segs.push(format!(
                 "{} {}",
-                "CPU".bright_black(),
+                muted("CPU"),
                 usage_color(
                     format!("{cpu:.0}%"),
                     cpu,
@@ -309,7 +309,7 @@ impl State {
             };
 
             let mut mem_parts = vec![
-                format!("{}", "MEM".bright_black()),
+                muted("MEM"),
                 format!(
                     "{}",
                     usage_color(format!("{used_g:.1}/{total_g:.0}G"), level, warn, crit)
@@ -338,7 +338,7 @@ impl State {
             let used_g = m.swap_used as f64 / 1e9;
             segs.push(format!(
                 "{} {}",
-                "SWAP".bright_black(),
+                muted("SWAP"),
                 usage_color(
                     human_bytes(m.swap_used),
                     used_g,
@@ -369,7 +369,7 @@ fn provider_segments(label: &str, u: &ProviderUsage, display: &DisplayConfig) ->
 
     let mut usage_parts = Vec::new();
     if display.show_provider_labels {
-        usage_parts.push(format!("{}", label.bright_black()));
+        usage_parts.push(muted(label));
     }
     if display.show_cost {
         usage_parts.push(format!(
@@ -399,12 +399,9 @@ fn provider_segments(label: &str, u: &ProviderUsage, display: &DisplayConfig) ->
         let pct = u.block_elapsed_frac * 100.0;
         let mut window_parts = Vec::new();
         if display.show_provider_labels && !has_usage_segment {
-            window_parts.push(format!("{}", label.bright_black()));
+            window_parts.push(muted(label));
         }
-        window_parts.push(format!(
-            "{}",
-            window_label(u.block_window_min).bright_black()
-        ));
+        window_parts.push(muted(&window_label(u.block_window_min)));
 
         if u.block_is_quota {
             window_parts.push(format!(
@@ -431,10 +428,10 @@ fn provider_segments(label: &str, u: &ProviderUsage, display: &DisplayConfig) ->
             window_parts.push(format!("{}", bar5(u.block_elapsed_frac).bright_black()));
         }
 
-        window_parts.push(format!(
-            "{}",
-            format!("{} left", human_duration(u.block_remaining_min)).bright_black()
-        ));
+        window_parts.push(muted(&format!(
+            "{} left",
+            human_duration(u.block_remaining_min)
+        )));
         segs.push(window_parts.join(" "));
     }
 

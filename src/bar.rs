@@ -194,6 +194,20 @@ pub fn visible_len(s: &str) -> usize {
 /// would only look like noise.
 pub const MIN_TITLE_COLS: usize = 10;
 
+/// The grey of labels and secondary text in the bar and in `cockpit-tree`.
+/// A fixed light grey: the terminal's own dim style or bright black were too
+/// dark to read on some dark backgrounds.
+pub const MUTED: (u8, u8, u8) = (176, 180, 186);
+
+/// `text` in the `MUTED` grey, as a 24-bit color escape. Written by hand:
+/// the `colored` crate turns 24-bit colors into plain white unless
+/// `COLORTERM` says the terminal supports them, and a zellij plugin has no
+/// `COLORTERM`.
+pub fn muted(text: &str) -> String {
+    let (r, g, b) = MUTED;
+    format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[39m")
+}
+
 /// `title` cut to fit `width` columns, with "…" when cut. None when there is
 /// no room for it. Pane titles come from the programs in the panes, so
 /// characters that could change the terminal or reorder text are dropped.

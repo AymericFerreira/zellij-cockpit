@@ -6,11 +6,15 @@
 //! a PR, y copies its link, x closes the pane once you say yes, z shows the
 //! panes idle for more than a day, / filters the panes by what you type,
 //! q quits. `n` opens a new tab with Claude Code in the selected pane's
-//! repo, and `R` lists the repo's past conversations to resume one. PR links
+//! repo, and `R` lists the repo's past conversations to resume one. `O`
+//! opens the next PR that is ready to merge, without moving to it. PR links
 //! and the URLs in the preview are clickable. With `--once`, or when its
 //! output is not a terminal, it prints the tree once. With `--popup`, a jump
 //! or a new tab also quits, so a floating pane opened by a shortcut closes
 //! once it has done its job.
+//!
+//! With `--open-ready`, it starts as a popup that opens the PR ready to
+//! merge: see `App::start_ready`.
 //!
 //! Beside the tree, a preview shows the last lines of the selected pane, so
 //! you can read what an agent asks without jumping to it. `p` hides it.
@@ -36,6 +40,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use serde_json::Value;
 
+use zellij_cockpit::bar::{self, MUTED};
 use zellij_cockpit::close::{self, Closing};
 use zellij_cockpit::conversations::{self, Conversation};
 use zellij_cockpit::link;
@@ -54,7 +59,16 @@ const REFRESH_EVERY: Duration = Duration::from_secs(2);
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let once = args.iter().any(|a| a == "--once");
-    let popup = args.iter().any(|a| a == "--popup");
+    let open_ready = args.iter().any(|a| a == "--open-ready");
+    let popup = open_ready || args.iter().any(|a| a == "--popup");
+    if open_ready
+        && (once || args.iter().any(|a| a == "--json") || !std::io::stdout().is_terminal())
+    {
+        eprintln!(
+            "cockpit-tree: --open-ready needs a terminal: it shows the tree when no PR or several PRs are ready"
+        );
+        std::process::exit(2);
+    }
     if let Some(code) = json_mode(&args) {
         std::process::exit(code);
     }
@@ -81,6 +95,8 @@ fn main() {
     let terminal = ratatui::init();
     let app = App {
         popup,
+        ready_at_start: open_ready,
+        close_on_open: open_ready,
         preview_on: true,
         ..App::default()
     };
@@ -254,7 +270,11 @@ fn print(rows: &[Row]) {
             let colored = match s.tone {
                 Tone::Plain => text.normal(),
                 Tone::Bold => text.bold(),
-                Tone::Dim => text.dimmed(),
+                // By hand, so a pipe gets plain text like the other tones.
+                Tone::Dim if colored::control::SHOULD_COLORIZE.should_colorize() => {
+                    bar::muted(text).normal()
+                }
+                Tone::Dim => text.normal(),
                 Tone::Red => text.red(),
                 Tone::RedBold => text.red().bold(),
                 Tone::Green => text.green(),
@@ -413,6 +433,14 @@ struct App {
     typing: bool,
     /// How many panes match the filter, and how many there are.
     matched: (usize, usize),
+    /// Show only the panes with a PR ready to merge, and only those PRs.
+    ready_only: bool,
+    /// The URL of the last PR `O` opened. The next `O` opens the one after.
+    last_ready: Option<String>,
+    /// `--open-ready`: open the ready PR once the first read is in.
+    ready_at_start: bool,
+    /// `--open-ready`: quit once a PR opens, so the popup closes.
+    close_on_open: bool,
 }
 
 /// A repo, as `n` and `R` use it.
@@ -459,7 +487,11 @@ enum Done {
         worked: bool,
         message: String,
     },
-    Open(String),
+    /// A PR opened in a browser, or why not.
+    Open {
+        worked: bool,
+        message: String,
+    },
     Answer(String),
     /// A new tab opened, or why not.
     Tab {
@@ -539,8 +571,15 @@ impl App {
                     Ok(snapshot) => {
                         self.trouble = snapshot.errors.first().cloned();
                         self.about = about(&snapshot.tree);
+                        // Wait for a read that worked: an empty tree would
+                        // say that no PR is ready, which nobody knows.
+                        let start = self.ready_at_start && !snapshot.none_read();
                         self.snapshot = Some(snapshot);
                         self.show();
+                        if start {
+                            self.ready_at_start = false;
+                            self.start_ready(&done);
+                        }
                     }
                     // Keep the last rows: they are better than nothing.
                     Err(e) => self.trouble = Some(e),
@@ -594,7 +633,13 @@ impl App {
                         }
                         self.message = Some(message);
                     }
-                    Done::Open(message) => self.message = Some(message),
+                    Done::Open { worked, message } => {
+                        // The PR is open, so the popup has nothing left to do.
+                        if worked && self.close_on_open {
+                            return Ok(());
+                        }
+                        self.message = Some(message);
+                    }
                     Done::Answer(message) => {
                         // Answered or not, the question you saw is gone or
                         // out of date: read the pane again now, and show it.
@@ -684,6 +729,10 @@ impl App {
                         self.filter.clear();
                         self.show();
                     }
+                    KeyCode::Esc if self.ready_only => {
+                        self.ready_only = false;
+                        self.show();
+                    }
                     KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         return Ok(());
@@ -700,6 +749,7 @@ impl App {
                     KeyCode::Char('n') => self.new_conversation(&done),
                     KeyCode::Char('R') => self.list_past(&done),
                     KeyCode::Char('o') => self.open_pr(&done),
+                    KeyCode::Char('O') => self.open_next_ready(&done),
                     KeyCode::Char('y') => self.copy_link(),
                     KeyCode::Char('x') => self.ask_close(),
                     KeyCode::Char('p') => self.preview_on = !self.preview_on,
@@ -730,17 +780,33 @@ impl App {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let rows = tree::rows_matching(
-            &snapshot.tree,
-            &self.filter,
-            self.show_folded,
-            snapshot.many_sessions,
-            snapshot.now,
-        );
-        self.matched = (
-            tree::filter(&snapshot.tree, &self.filter).panes().count(),
-            snapshot.tree.panes().count(),
-        );
+        let rows = if self.ready_only {
+            tree::rows_ready(
+                &snapshot.tree,
+                &self.filter,
+                snapshot.many_sessions,
+                snapshot.now,
+            )
+        } else {
+            tree::rows_matching(
+                &snapshot.tree,
+                &self.filter,
+                self.show_folded,
+                snapshot.many_sessions,
+                snapshot.now,
+            )
+        };
+        let count = |tree: &Tree| {
+            (
+                tree::filter(tree, &self.filter).panes().count(),
+                tree.panes().count(),
+            )
+        };
+        self.matched = if self.ready_only {
+            count(&tree::only_ready(&snapshot.tree))
+        } else {
+            count(&snapshot.tree)
+        };
         let mut previous = self.target().cloned();
         // The pane being closed is gone: go on to the next pane, as when
         // the close reports back first.
@@ -1121,18 +1187,72 @@ impl App {
         };
         let done = done.clone();
         std::thread::spawn(move || {
-            let message = match opener::find() {
-                Opener::Here => match open(&url) {
-                    Ok(()) => format!("opened {url} and {copied}"),
-                    Err(e) => format!("{copied}, cannot open it: {e}"),
-                },
-                Opener::Ssh(ip) => match open_over_ssh(ip, &url) {
-                    Ok(()) => format!("opened {url} on {ip} and {copied}"),
-                    Err(e) => format!("{copied}, cannot open it on {ip}: {e}"),
-                },
+            let (worked, message) = match open_here_or_there(&url) {
+                Ok(None) => (true, format!("opened {url} and {copied}")),
+                Ok(Some(ip)) => (true, format!("opened {url} on {ip} and {copied}")),
+                Err(e) => (false, format!("{copied}, {e}")),
             };
-            let _ = done.send(Done::Open(message));
+            let _ = done.send(Done::Open { worked, message });
         });
+    }
+
+    /// `O`: open the next PR that is ready to merge, without moving to it.
+    /// Each press opens the next one in tree order, and the first again
+    /// after the last. It looks at the whole tree: folded panes, and panes
+    /// the filter hides, count too. Like `o`, it also copies the link.
+    fn open_next_ready(&mut self, done: &mpsc::Sender<Done>) {
+        let Some(snapshot) = self.snapshot.as_ref().filter(|_| self.loaded) else {
+            self.message = Some("still reading the zellij sessions".to_owned());
+            return;
+        };
+        let ready = tree::ready_prs(&snapshot.tree);
+        let Some(at) = tree::next_ready(&ready, self.last_ready.as_deref()) else {
+            self.message = Some("no PR is ready to merge".to_owned());
+            return;
+        };
+        let pr = &ready[at];
+        self.last_ready = Some(pr.url.clone());
+        let what = preview::printable(&format!("#{} {}", pr.number, pr.repo));
+        let Some(url) = link::safe_url(&pr.url).map(str::to_owned) else {
+            self.message = Some(format!("{what}: its link is not a plain https link"));
+            return;
+        };
+        let count = format!("{} of {} ready", at + 1, ready.len());
+        let copied = copy(&url).is_ok();
+        self.message = Some(format!("opening {what}…"));
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let (worked, message) = match open_here_or_there(&url) {
+                Ok(None) => (true, format!("opened {what}, {count}")),
+                Ok(Some(ip)) => (true, format!("opened {what} on {ip}, {count}")),
+                Err(e) if copied => (false, format!("{what}: {e}, copied its link")),
+                Err(e) => (false, format!("{what}: {e}")),
+            };
+            let _ = done.send(Done::Open { worked, message });
+        });
+    }
+
+    /// `--open-ready`, once the first read is in. One ready PR opens at
+    /// once, and the popup closes once it did. Several show alone, to pick
+    /// one with `o`. With none, the whole tree shows, and the footer says so.
+    fn start_ready(&mut self, done: &mpsc::Sender<Done>) {
+        let count = self
+            .snapshot
+            .as_ref()
+            .map_or(0, |s| tree::ready_prs(&s.tree).len());
+        match count {
+            0 => self.message = Some("no PR is ready to merge".to_owned()),
+            1 => self.open_next_ready(done),
+            _ => {
+                self.ready_only = true;
+                self.show();
+                let first = self
+                    .rows
+                    .iter()
+                    .position(|r| r.target.as_ref().is_some_and(|t| t.url.is_some()));
+                self.select(first);
+            }
+        }
     }
 
     /// Copy the selected PR's link to the clipboard of the terminal.
@@ -1241,6 +1361,13 @@ impl App {
                 Style::new().fg(Color::Red),
             ));
         }
+        if self.ready_only {
+            let count = self
+                .snapshot
+                .as_ref()
+                .map_or(0, |s| tree::ready_prs(&s.tree).len());
+            spans.extend(ready_spans(count));
+        }
         if self.typing || !self.filter.is_empty() {
             spans.extend(self.filter_spans(footer.width as usize / 2));
         }
@@ -1254,18 +1381,12 @@ impl App {
         } else if failing.is_some() {
             // No pane to act on: only these keys do something.
             &["r try now · q quit"]
+        } else if self.ready_only {
+            READY_HELPS
         } else {
-            &[
-                "↑↓ move · enter jump · → answer · n new Claude · R resume · o open PR · y copy link · x close · p preview · z folded · / filter · r refresh · q quit",
-                "↑↓ move · enter jump · → answer · n new · R resume · o open · y copy · x close · / filter · q quit",
-                "↑↓ move · enter · → answer · n new · R resume · x close · / filter · q quit",
-                "↑↓ move · enter jump · / filter · q quit",
-            ]
+            TREE_HELPS
         };
-        spans.push(Span::styled(
-            fit_help(helps, room),
-            Style::new().add_modifier(Modifier::DIM),
-        ));
+        spans.push(Span::styled(fit_help(helps, room), muted()));
         let text = Line::from(spans);
         frame.render_widget(Paragraph::new(text), footer);
     }
@@ -1312,10 +1433,7 @@ impl App {
             spans.push(Span::styled(format!("  {count} of {all}"), count_style));
         }
         if !self.typing {
-            spans.push(Span::styled(
-                " · esc clear",
-                Style::new().add_modifier(Modifier::DIM),
-            ));
+            spans.push(Span::styled(" · esc clear", muted()));
         }
         spans.push(Span::raw("   "));
         spans
@@ -1323,7 +1441,7 @@ impl App {
 
     /// The last lines of the selected pane, with "tab · repo" on top.
     fn draw_preview(&self, frame: &mut Frame, area: ratatui::layout::Rect, borders: Borders) {
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = muted();
         let asks = matches!(
             (&self.previewing, &self.preview),
             (Some(want), Some((pane, Ok(read)))) if pane == want && read.dialog.is_some()
@@ -1394,6 +1512,36 @@ impl App {
             }
         }
     }
+}
+
+/// The keys of the tree, longest first. `fit_help` shows the first one that
+/// fits.
+const TREE_HELPS: &[&str] = &[
+    "↑↓ move · enter jump · → answer · n new Claude · R resume · o open PR · O next ready · y copy link · x close · p preview · z folded · / filter · r refresh · q quit",
+    "↑↓ move · enter jump · → answer · n new · R resume · o open · O ready · y copy · x close · / filter · q quit",
+    "↑↓ move · enter · → answer · n new · R resume · x close · / filter · q quit",
+    "↑↓ move · enter jump · / filter · q quit",
+];
+
+/// The keys of the view with only the ready PRs. `esc` goes back to the
+/// whole tree.
+const READY_HELPS: &[&str] = &[
+    "↑↓ move · o open PR · O next ready · y copy · enter jump · / filter · q quit",
+    "↑↓ move · o open · O next · enter jump · q quit",
+];
+
+/// "2 ready PRs · esc all", in the footer of the view with only the ready
+/// PRs.
+fn ready_spans(count: usize) -> Vec<Span<'static>> {
+    let prs = if count == 1 { "PR" } else { "PRs" };
+    vec![
+        Span::styled(
+            format!("{count} ready {prs}"),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" · esc all", Style::new().add_modifier(Modifier::DIM)),
+        Span::raw("   "),
+    ]
 }
 
 /// The first help that fits in `room` columns. When none does, the first
@@ -1481,10 +1629,7 @@ impl App {
         } else {
             "↑↓ choose · enter or 1-9 answer · ← back"
         };
-        lines.push(Line::from(Span::styled(
-            keys,
-            Style::new().add_modifier(Modifier::DIM),
-        )));
+        lines.push(Line::from(Span::styled(keys, muted())));
         // When it is too long, drop lines from the top, but always keep the
         // highlighted choice in view: Enter sends that one.
         let height = area.height as usize;
@@ -1527,6 +1672,14 @@ fn read_pane(pane: &PaneKey) -> Result<PaneRead, String> {
 /// scrolled off the screen: then it is read from the scrollback.
 fn dialog_in(pane: &PaneKey, screen: &str) -> Result<Option<preview::Dialog>, String> {
     match preview::dialog(screen) {
+        // Its top is off the screen: the scrollback may still hold it. A
+        // program on the alternate screen, like Claude Code, leaves none, so
+        // the cut dialog is all there is.
+        Some(dialog) if dialog.cut => Ok(Some(
+            preview::dialog(&dump_pane(pane, true)?)
+                .filter(|full| !full.cut)
+                .unwrap_or(dialog),
+        )),
         Some(dialog) => Ok(Some(dialog)),
         None if preview::ends_like_a_dialog(screen) => Ok(preview::dialog(&dump_pane(pane, true)?)),
         None => Ok(None),
@@ -1667,12 +1820,19 @@ fn close_pane(closing: &Closing) -> Result<String, String> {
     }
 }
 
+/// Secondary text: ages, paths, the help line. The light grey the bar uses.
+const MUTED_COLOR: Color = Color::Rgb(MUTED.0, MUTED.1, MUTED.2);
+
+fn muted() -> Style {
+    Style::new().fg(MUTED_COLOR)
+}
+
 fn style(tone: Tone) -> Style {
     let s = Style::new();
     match tone {
         Tone::Plain => s,
         Tone::Bold => s.add_modifier(Modifier::BOLD),
-        Tone::Dim => s.add_modifier(Modifier::DIM),
+        Tone::Dim => s.fg(MUTED_COLOR),
         Tone::Red => s.fg(Color::Red),
         Tone::RedBold => s.fg(Color::Red).add_modifier(Modifier::BOLD),
         Tone::Green => s.fg(Color::Green),
@@ -1767,7 +1927,7 @@ fn past(path: &str) -> Result<Vec<Conversation>, String> {
 /// One row of the past conversations: how long ago, where it started when
 /// that is not the repo folder, and the title.
 fn past_spans(c: &Conversation, now: u64) -> Vec<Span<'static>> {
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = muted();
     let mut spans = vec![Span::styled(
         format!("{:>4}  ", tree::ago(now, c.modified_ms)),
         dim,
@@ -1806,7 +1966,7 @@ fn draw_trouble(frame: &mut Frame, area: Rect, trouble: &str) {
     lines.push(Line::default());
     lines.push(Line::from(Span::styled(
         format!("trying again every {}s", REFRESH_EVERY.as_secs()),
-        Style::new().add_modifier(Modifier::DIM),
+        muted(),
     )));
     frame.render_widget(
         Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
@@ -1822,7 +1982,7 @@ fn one_line(text: &str) -> String {
 /// The past conversations of a repo, newest first, with how long ago each
 /// one last changed.
 fn draw_past(frame: &mut Frame, area: Rect, resume: &mut Resume, now: u64) {
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = muted();
     let [head, body] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(area);
     let repo = &resume.repo;
     frame.render_widget(
@@ -1877,6 +2037,19 @@ fn copy(url: &str) -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
     out.write_all(link::osc52(url).as_bytes())?;
     out.flush()
+}
+
+/// Open `url` on the computer you sit at, see `opener`. Ok: where it
+/// opened, None for this computer. Err: why not, as "cannot open it: ...".
+fn open_here_or_there(url: &str) -> Result<Option<std::net::IpAddr>, String> {
+    match opener::find() {
+        Opener::Here => open(url)
+            .map(|()| None)
+            .map_err(|e| format!("cannot open it: {e}")),
+        Opener::Ssh(ip) => open_over_ssh(ip, url)
+            .map(|()| Some(ip))
+            .map_err(|e| format!("cannot open it on {ip}: {e}")),
+    }
 }
 
 /// Open `url` in the browser. Not through `process::run`: the opener can
@@ -1939,7 +2112,21 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_help;
+    use super::{READY_HELPS, TREE_HELPS, fit_help};
+    use ratatui::text::Line;
+
+    #[test]
+    fn a_short_help_fits_a_popup_in_80_columns() {
+        // The popup takes 90% of 80 columns, less its frame.
+        for helps in [TREE_HELPS, READY_HELPS] {
+            let shortest = helps.last().unwrap();
+            assert!(Line::from(*shortest).width() <= 70, "{shortest}");
+            assert_eq!(fit_help(helps, 70), *shortest);
+        }
+        // A whole 80-column terminal shows a longer one.
+        assert!(fit_help(TREE_HELPS, 80).contains("R resume"));
+        assert_eq!(fit_help(READY_HELPS, 80), READY_HELPS[0]);
+    }
 
     #[test]
     fn the_help_fits_without_cutting_a_key() {

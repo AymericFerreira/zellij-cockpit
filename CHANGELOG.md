@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.1.4](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.1.3...v1.1.4) (2026-12-02)
+
+
+### Bug Fixes
+
+* **pr:** restore the hand-set name also when a tag cannot be saved ([#45](https://github.com/AymericFerreira/zellij-cockpit/issues/45)) ([c9d9b3c](https://github.com/AymericFerreira/zellij-cockpit/commit/c9d9b3c77cc22ca079800758f64e170230dc0283))
+
+## [1.1.3](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.1.2...v1.1.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* **pr:** give a pane back the name set by hand once its PR is done ([#43](https://github.com/AymericFerreira/zellij-cockpit/issues/43)) ([5850b3b](https://github.com/AymericFerreira/zellij-cockpit/commit/5850b3b41e7dbe9fa7dd8fcaef65e17dd6ae8a52))
+* **tree:** say why zellij cannot be read, instead of waiting forever ([#42](https://github.com/AymericFerreira/zellij-cockpit/issues/42)) ([189b367](https://github.com/AymericFerreira/zellij-cockpit/commit/189b367cffca05fdcc9d751785c7647a77752eb7))
+
 ## [1.1.2](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.1.1...v1.1.2) (2026-12-02)
 
 
