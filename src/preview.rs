@@ -208,6 +208,8 @@ pub struct Dialog {
     pub choices: Vec<String>,
     /// The choice the `❯` cursor is on, from 0. The first when none shows it.
     pub selected: usize,
+    /// Its top scrolled off the screen, with the `─` rule and the title.
+    pub cut: bool,
     /// Everything between the rule and "Esc to cancel". Two reads show the
     /// same dialog only when this is the same.
     block: Vec<String>,
@@ -233,9 +235,16 @@ pub fn dialog(dump: &str) -> Option<Dialog> {
     if !lines.last()?.contains("Esc to cancel") {
         return None;
     }
-    let rule = lines.iter().rposition(|l| is_rule(l))?;
-    let block = lines[rule + 1..lines.len() - 1].to_vec();
     let frame = |l: &str| l.chars().count() >= 10 && l.chars().all(|c| c == '╌');
+    // A dialog taller than the pane has its top scrolled away, with the `─`
+    // rule and the title. Claude Code draws on the alternate screen, so the
+    // scrollback has nothing more. Its last `╌` rule still marks where the
+    // command ends and the question starts.
+    let rule = lines.iter().rposition(|l| is_rule(l));
+    if rule.is_none() && !lines.iter().any(|l| frame(l)) {
+        return None;
+    }
+    let block = lines[rule.map_or(0, |r| r + 1)..lines.len() - 1].to_vec();
     let frames: Vec<usize> = (0..block.len()).filter(|&i| frame(&block[i])).collect();
     let start = frames.last().map_or(0, |f| f + 1);
     let first = (start..block.len())
@@ -243,6 +252,10 @@ pub fn dialog(dump: &str) -> Option<Dialog> {
     let mut choices: Vec<String> = Vec::new();
     let mut selected = 0;
     for line in &block[first..] {
+        // "↑ 11 more lines": the scrolled dialog says what is above.
+        if is_more_lines(line) {
+            continue;
+        }
         match choice(line) {
             Some((number, text)) if number == choices.len() + 1 => {
                 if line.starts_with('❯') {
@@ -262,8 +275,11 @@ pub fn dialog(dump: &str) -> Option<Dialog> {
         }
     }
     let (head, body, question): (&[String], &[String], &[String]) =
-        match (frames.first(), frames.last()) {
-            (Some(&f0), Some(&fl)) => (
+        match (rule, frames.first(), frames.last()) {
+            // Scrolled: everything above the last `╌` rule is the end of
+            // the command, and the title is gone.
+            (None, _, Some(&fl)) => (&[], &block[..fl], &block[start..first]),
+            (Some(_), Some(&f0), Some(&fl)) => (
                 &block[..f0],
                 if fl > f0 { &block[f0 + 1..fl] } else { &[] },
                 &block[start..first],
@@ -272,8 +288,15 @@ pub fn dialog(dump: &str) -> Option<Dialog> {
         };
     let mut body: Vec<String> = body.iter().filter(|l| !l.is_empty()).cloned().collect();
     if body.len() > DIALOG_BODY_LINES {
-        body.truncate(DIALOG_BODY_LINES);
-        body.push("…".to_owned());
+        if rule.is_some() {
+            body.truncate(DIALOG_BODY_LINES);
+            body.push("…".to_owned());
+        } else {
+            // Its start is off the screen already: keep the end, near the
+            // question.
+            body.drain(..body.len() - DIALOG_BODY_LINES);
+            body.insert(0, "…".to_owned());
+        }
     }
     let shown = head
         .iter()
@@ -286,6 +309,7 @@ pub fn dialog(dump: &str) -> Option<Dialog> {
         lines: shown,
         choices,
         selected,
+        cut: rule.is_none(),
         block,
     })
 }
@@ -318,6 +342,19 @@ pub fn ends_like_a_dialog(dump: &str) -> bool {
         .rev()
         .find(|l| !l.trim().is_empty())
         .is_some_and(|l| l.contains("Esc to cancel"))
+}
+
+/// "↑ 11 more lines" or "↓ 1 more line", which a dialog taller than the
+/// pane shows in place of what it scrolled away.
+fn is_more_lines(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix(['↑', '↓']) else {
+        return false;
+    };
+    let mut words = rest.split_whitespace();
+    words.next().is_some_and(|n| n.parse::<u32>().is_ok())
+        && words.next() == Some("more")
+        && matches!(words.next(), Some("line" | "lines"))
+        && words.next().is_none()
 }
 
 /// `1. Yes` or `❯ 1. Yes` as (1, "Yes").
@@ -429,6 +466,56 @@ mod tests {
 
 ";
 
+    /// A dialog taller than the pane: Claude Code scrolled its top away, so
+    /// the `─` rule, the title and the first `╌` rule are off the screen.
+    const TALL_DIALOG: &str = " │ step one
+ │ 1. not a choice
+ │ step three
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Rule Bash(rm *) from user settings overrides auto mode.
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+ ↑ 11 more lines
+ Esc to cancel · Tab to amend · ctrl+x ctrl+k twice to stop background agents
+";
+
+    #[test]
+    fn reads_a_dialog_whose_top_scrolled_away() {
+        let d = dialog(TALL_DIALOG).unwrap();
+        assert_eq!(d.choices, vec!["Yes", "No"]);
+        assert_eq!(d.selected, 0);
+        assert_eq!(
+            d.lines,
+            vec![
+                "│ step one",
+                "│ 1. not a choice",
+                "│ step three",
+                "Rule Bash(rm *) from user settings overrides auto mode.",
+                "Do you want to proceed?",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_scrolled_dialog_keeps_the_end_of_a_long_command() {
+        let body: String = (1..=20).map(|n| format!(" │ line {n}\n")).collect();
+        let d = dialog(&format!(
+            "{body}{}",
+            TALL_DIALOG.split_once("step three\n").unwrap().1
+        ))
+        .unwrap();
+        assert_eq!(d.lines.first().map(String::as_str), Some("…"));
+        assert_eq!(d.lines[DIALOG_BODY_LINES].as_str(), "│ line 20");
+        assert_eq!(d.choices, vec!["Yes", "No"]);
+    }
+
+    #[test]
+    fn without_a_rule_or_a_frame_there_is_no_dialog() {
+        assert_eq!(dialog(" 1. Yes\n 2. No\n Esc to cancel\n"), None);
+    }
+
     const WRITE_DIALOG: &str = "────────────────────────────────────────
  Create file
  notes.md
@@ -504,7 +591,8 @@ mod tests {
     #[test]
     fn a_dialog_cut_at_the_top_ends_like_one() {
         let cut = BASH_DIALOG.split_once("╌\n").unwrap().1;
-        assert_eq!(dialog(cut), None);
+        assert!(dialog(cut).unwrap().cut);
+        assert!(!dialog(BASH_DIALOG).unwrap().cut);
         assert!(ends_like_a_dialog(cut));
         assert!(!ends_like_a_dialog("● Done.\n❯\n"));
     }

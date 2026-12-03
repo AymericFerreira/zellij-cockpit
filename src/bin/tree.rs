@@ -1527,6 +1527,14 @@ fn read_pane(pane: &PaneKey) -> Result<PaneRead, String> {
 /// scrolled off the screen: then it is read from the scrollback.
 fn dialog_in(pane: &PaneKey, screen: &str) -> Result<Option<preview::Dialog>, String> {
     match preview::dialog(screen) {
+        // Its top is off the screen: the scrollback may still hold it. A
+        // program on the alternate screen, like Claude Code, leaves none, so
+        // the cut dialog is all there is.
+        Some(dialog) if dialog.cut => Ok(Some(
+            preview::dialog(&dump_pane(pane, true)?)
+                .filter(|full| !full.cut)
+                .unwrap_or(dialog),
+        )),
         Some(dialog) => Ok(Some(dialog)),
         None if preview::ends_like_a_dialog(screen) => Ok(preview::dialog(&dump_pane(pane, true)?)),
         None => Ok(None),
