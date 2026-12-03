@@ -36,6 +36,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use serde_json::Value;
 
+use zellij_cockpit::bar::{self, MUTED};
 use zellij_cockpit::close::{self, Closing};
 use zellij_cockpit::conversations::{self, Conversation};
 use zellij_cockpit::link;
@@ -254,7 +255,11 @@ fn print(rows: &[Row]) {
             let colored = match s.tone {
                 Tone::Plain => text.normal(),
                 Tone::Bold => text.bold(),
-                Tone::Dim => text.dimmed(),
+                // By hand, so a pipe gets plain text like the other tones.
+                Tone::Dim if colored::control::SHOULD_COLORIZE.should_colorize() => {
+                    bar::muted(text).normal()
+                }
+                Tone::Dim => text.normal(),
                 Tone::Red => text.red(),
                 Tone::RedBold => text.red().bold(),
                 Tone::Green => text.green(),
@@ -1262,10 +1267,7 @@ impl App {
                 "↑↓ move · enter jump · / filter · q quit",
             ]
         };
-        spans.push(Span::styled(
-            fit_help(helps, room),
-            Style::new().add_modifier(Modifier::DIM),
-        ));
+        spans.push(Span::styled(fit_help(helps, room), muted()));
         let text = Line::from(spans);
         frame.render_widget(Paragraph::new(text), footer);
     }
@@ -1312,10 +1314,7 @@ impl App {
             spans.push(Span::styled(format!("  {count} of {all}"), count_style));
         }
         if !self.typing {
-            spans.push(Span::styled(
-                " · esc clear",
-                Style::new().add_modifier(Modifier::DIM),
-            ));
+            spans.push(Span::styled(" · esc clear", muted()));
         }
         spans.push(Span::raw("   "));
         spans
@@ -1323,7 +1322,7 @@ impl App {
 
     /// The last lines of the selected pane, with "tab · repo" on top.
     fn draw_preview(&self, frame: &mut Frame, area: ratatui::layout::Rect, borders: Borders) {
-        let dim = Style::new().add_modifier(Modifier::DIM);
+        let dim = muted();
         let asks = matches!(
             (&self.previewing, &self.preview),
             (Some(want), Some((pane, Ok(read)))) if pane == want && read.dialog.is_some()
@@ -1481,10 +1480,7 @@ impl App {
         } else {
             "↑↓ choose · enter or 1-9 answer · ← back"
         };
-        lines.push(Line::from(Span::styled(
-            keys,
-            Style::new().add_modifier(Modifier::DIM),
-        )));
+        lines.push(Line::from(Span::styled(keys, muted())));
         // When it is too long, drop lines from the top, but always keep the
         // highlighted choice in view: Enter sends that one.
         let height = area.height as usize;
@@ -1667,12 +1663,19 @@ fn close_pane(closing: &Closing) -> Result<String, String> {
     }
 }
 
+/// Secondary text: ages, paths, the help line. The light grey the bar uses.
+const MUTED_COLOR: Color = Color::Rgb(MUTED.0, MUTED.1, MUTED.2);
+
+fn muted() -> Style {
+    Style::new().fg(MUTED_COLOR)
+}
+
 fn style(tone: Tone) -> Style {
     let s = Style::new();
     match tone {
         Tone::Plain => s,
         Tone::Bold => s.add_modifier(Modifier::BOLD),
-        Tone::Dim => s.add_modifier(Modifier::DIM),
+        Tone::Dim => s.fg(MUTED_COLOR),
         Tone::Red => s.fg(Color::Red),
         Tone::RedBold => s.fg(Color::Red).add_modifier(Modifier::BOLD),
         Tone::Green => s.fg(Color::Green),
@@ -1767,7 +1770,7 @@ fn past(path: &str) -> Result<Vec<Conversation>, String> {
 /// One row of the past conversations: how long ago, where it started when
 /// that is not the repo folder, and the title.
 fn past_spans(c: &Conversation, now: u64) -> Vec<Span<'static>> {
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = muted();
     let mut spans = vec![Span::styled(
         format!("{:>4}  ", tree::ago(now, c.modified_ms)),
         dim,
@@ -1806,7 +1809,7 @@ fn draw_trouble(frame: &mut Frame, area: Rect, trouble: &str) {
     lines.push(Line::default());
     lines.push(Line::from(Span::styled(
         format!("trying again every {}s", REFRESH_EVERY.as_secs()),
-        Style::new().add_modifier(Modifier::DIM),
+        muted(),
     )));
     frame.render_widget(
         Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
@@ -1822,7 +1825,7 @@ fn one_line(text: &str) -> String {
 /// The past conversations of a repo, newest first, with how long ago each
 /// one last changed.
 fn draw_past(frame: &mut Frame, area: Rect, resume: &mut Resume, now: u64) {
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = muted();
     let [head, body] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(area);
     let repo = &resume.repo;
     frame.render_widget(
