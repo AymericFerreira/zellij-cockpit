@@ -88,7 +88,7 @@ def tree_groups_by_repo(w: World) -> None:
     screen = w.wait_screen("5 agents · 1 needs you")
     for repo in ["copperfox-api", "mossgate-web", "driftnote-cli", "ashgrove-docs"]:
         check(
-            re.search(rf"─ {repo}  {re.escape(str(w.code / repo))}", screen),
+            re.search(rf"─ {repo}  ~/code/{repo}", screen),
             f"no repo line for {repo}",
         )
     # Repos that need you come first, and each pane sits under its repo.
