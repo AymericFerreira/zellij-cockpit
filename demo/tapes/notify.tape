@@ -12,7 +12,7 @@ Sleep 1.5s
 Type "cat ~/.config/zellij-cockpit/notify"
 Sleep 500ms
 Enter
-Wait+Screen /ntfy\.sh/
+Wait+Screen /my-topic/
 Sleep 4s
 Env CAPTION "CI fails on PR #482"
 Sleep 1s

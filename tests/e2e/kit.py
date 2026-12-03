@@ -385,7 +385,13 @@ class World:
             "[ -f ~/.bashrc ] && . ~/.bashrc\n"
         )
         (self.home / ".bash_profile").write_text(profile)
-        (self.home / ".bashrc").write_text("PS1='$ '\n")
+        # The system bashrc may title each pane user@host:dir, with the real
+        # names. Here a shell pane is titled with its folder alone.
+        (self.home / ".bashrc").write_text(
+            "PS1='$ '\n"
+            "unset PROMPT_COMMAND\n"
+            "PROMPT_COMMAND='printf \"\\033]0;%s\\007\" \"${PWD/#$HOME/\\~}\"'\n"
+        )
         (self.home / ".gitconfig").write_text(
             "[user]\n\tname = Test User\n\temail = test@example.invalid\n"
             "[init]\n\tdefaultBranch = main\n"
@@ -544,16 +550,19 @@ class World:
         Alt r bindings that cockpit-setup adds."""
         if not self.popup:
             return ""
-        # The notify hook writes here: a clip can `tail -f` it from the start.
+        # The fake notify hook writes each event's message here.
         (self.home / "pr-events.log").touch()
         # A notify hook as a user would write one, for a clip to show. The
         # demo runs the fake one in $XDG_CONFIG_HOME: this one sends nothing.
+        # Each line fits in a pane a third of the window wide, so a clip
+        # shows it without wrapping.
         hook = self.home / ".config" / "zellij-cockpit" / "notify"
         hook.parent.mkdir(parents=True, exist_ok=True)
         hook.write_text(
             "#!/bin/sh\n"
-            "# Send each PR event to my phone, with ntfy.\n"
-            "jq -r .message | curl -s -d @- https://ntfy.sh/your-own-topic >/dev/null\n"
+            "# Send each PR event to my phone.\n"
+            "jq -r .message |\n"
+            "  curl -s -d @- ntfy.sh/my-topic\n"
         )
         hook.chmod(0o755)
         themes = self.config / "zellij" / "themes"

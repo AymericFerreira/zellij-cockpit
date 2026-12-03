@@ -480,7 +480,7 @@ Put an executable file at `~/.config/zellij-cockpit/notify` (or `$XDG_CONFIG_HOM
 Each time a PR changes in a way worth knowing about, `cockpit-pr` runs it once, with the event as one JSON object on its stdin.
 With no file there, nothing happens.
 
-![A pane shows the events a notify hook writes: CI failed, CI passed, merged](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/notify.gif)
+![A notify hook script, then a phone notification when CI fails and when a PR is merged](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/notify.gif)
 
 The events:
 

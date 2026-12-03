@@ -149,6 +149,7 @@ AREAS: dict[str, Callable[[int, int], tuple[int, int, int, int]]] = {
     "preview": lambda c, r: (r // 2, c // 2 + 1, r - 4, c - c // 20),
     "footer": lambda c, r: (r - 5, c // 20, r - 2, c - c // 20),
     "shell": lambda c, r: (0, 0, 20, c * 2 // 3),
+    "status": lambda c, r: (r - 3, 0, r - 1, c * 2 // 3),
 }
 
 
@@ -456,7 +457,12 @@ def timeline(stamped: list[tuple[float, str]], length: float, cells: Grid) -> No
                         caption = notes.captions[-1]
                     top = caption.top if caption else False
                     zoom = zoom_on(area, at, length, top)
-                    if zoom:
+                    last = notes.zooms[-1] if notes.zooms else None
+                    if zoom and last and same_view(last, zoom) and at - last.end < 0.05:
+                        # The next step zooms on the same thing: the camera
+                        # stays, rather than zoom out and in again.
+                        last.end = length
+                    elif zoom:
                         notes.zooms.append(zoom)
             elif name == "PLACE":
                 place_top = text == "top"
@@ -487,6 +493,14 @@ def timeline(stamped: list[tuple[float, str]], length: float, cells: Grid) -> No
         now = [c for c in notes.captions if c.start <= k.start + 0.05]
         k.top = now[-1].top if now else False
     return notes
+
+
+def same_view(a: Zoom, b: Zoom) -> bool:
+    """Whether two zooms show the same part of the frame at the same place."""
+    return all(
+        abs(p - q) < 0.5
+        for p, q in [(a.x, b.x), (a.y, b.y), (a.scale * 100, b.scale * 100), (a.sx, b.sx), (a.sy, b.sy)]
+    )
 
 
 def zoom_on(
@@ -658,23 +672,30 @@ def rounded(
     return out
 
 
-def zoom_filters(zooms: list[Zoom]) -> list[str]:
-    """Scale the frame up, then crop it back to its size around the zoom
-    point. The scale and the point ease in and out, so the camera glides.
-    One expression of the time for each, built from the zooms."""
+def zoom_filters(zooms: list[Zoom], rate: str) -> list[str]:
+    """Zoom and pan with zoompan: the scale and the point ease in and out, so
+    the camera glides. One expression of the time for each, built from the
+    zooms.
+
+    zoompan cuts its window at whole pixels of its input. The frame is twice
+    as large first, so the camera moves in half pixels and does not shake.
+    A scale filter with eval=frame then a crop does not work: the crop keeps
+    the size the frame had at the start, and every zoom goes to the top
+    left corner. zoompan makes one frame of each frame at `rate`, the rate
+    of the clip: another rate would change the clip's length."""
     if not zooms:
         return []
 
     def eased(z: Zoom) -> str:
         d = EASE_SECONDS
-        up = f"(t-{z.start:.3f})/{d}"
-        down = f"1-(t-{z.end:.3f})/{d}"
+        up = f"(it-{z.start:.3f})/{d}"
+        down = f"1-(it-{z.end:.3f})/{d}"
         smooth = "({u})*({u})*(3-2*({u}))"
         return (
-            f"if(lt(t,{z.start:.3f}),0,"
-            f"if(lt(t,{z.start + d:.3f}),{smooth.format(u=up)},"
-            f"if(lt(t,{z.end:.3f}),1,"
-            f"if(lt(t,{z.end + d:.3f}),{smooth.format(u=down)},0))))"
+            f"if(lt(it,{z.start:.3f}),0,"
+            f"if(lt(it,{z.start + d:.3f}),{smooth.format(u=up)},"
+            f"if(lt(it,{z.end:.3f}),1,"
+            f"if(lt(it,{z.end + d:.3f}),{smooth.format(u=down)},0))))"
         )
 
     def glide(rest: float, values: list[tuple[float, Zoom]]) -> str:
@@ -688,16 +709,16 @@ def zoom_filters(zooms: list[Zoom]) -> list[str]:
     cy = glide(HEIGHT / 2, [(z.y, z) for z in zooms])
     sx = glide(WIDTH / 2, [(z.sx, z) for z in zooms])
     sy = glide(HEIGHT / 2, [(z.sy, z) for z in zooms])
-    # The crop uses the scale the frame really got: in_w / WIDTH. The zoom
-    # point lands on (sx, sy) of the frame.
-    x = f"clip(({cx})*iw/{WIDTH}-({sx}),0,iw-{WIDTH})"
-    y = f"clip(({cy})*ih/{HEIGHT}-({sy}),0,ih-{HEIGHT})"
+    # The top left of the window, in pixels of the frame: the zoom point
+    # lands on (sx, sy), and the window stays inside the frame.
+    x = f"2*clip(({cx})-({sx})/zoom,0,{WIDTH}-{WIDTH}/zoom)"
+    y = f"2*clip(({cy})-({sy})/zoom,0,{HEIGHT}-{HEIGHT}/zoom)"
     return [
-        (
-            f"scale=w='2*trunc({WIDTH}*({scale})/2)':h='2*trunc({HEIGHT}*({scale})/2)'"
-            ":eval=frame:flags=bicubic"
-        ),
-        f"crop={WIDTH}:{HEIGHT}:x='{x}':y='{y}'",
+        f"scale={2 * WIDTH}:{2 * HEIGHT}:flags=bicubic",
+        f"zoompan=z='{scale}':x='{x}':y='{y}':d=1:s={WIDTH}x{HEIGHT}:fps={rate}",
+        # zoompan's frames have no duration: the fps filter at the end then
+        # adds frames without end. New timestamps fix it.
+        "setpts=N/FRAME_RATE/TB",
     ]
 
 
@@ -711,7 +732,8 @@ def finish(clip: Clip, raw: Path, notes: Notes) -> None:
     px = (WIDTH - pw) // 2
     # Inside the window, clear of its edges.
     ys = {False: HEIGHT - INSET - ph - PILL_GAP - STATUS_ROW, True: INSET + PILL_GAP}
-    graph = [f"[0:v]{','.join([*zoom_filters(notes.zooms), 'format=yuv420p'])}[z]"]
+    rate = probe(raw, "stream=r_frame_rate")
+    graph = [f"[0:v]{','.join([*zoom_filters(notes.zooms, rate), 'format=yuv420p'])}[z]"]
     last = "z"
     for top in (False, True):
         spans = [c for c in notes.captions if c.top == top]
