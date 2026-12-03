@@ -6,6 +6,9 @@
 //   - appends one line per start and per answer to $FAKE_CLAUDE_LOG,
 //   - plays a scene: a title, a state for zellij (OSC 7501), subagents,
 //     some lines of text, and maybe a permission dialog,
+//   - on SIGUSR1, plays a cue: $FAKE_CLAUDE_CUES/<session>, a short scene
+//     with only state, kind, msg and line keys. Its lines go under the
+//     ones on screen. The demo uses it to change an agent's state live,
 //   - waits until it gets a signal, then removes its registry file.
 //
 // The scene comes from `--fake-scene <file>`. Without one, it shows a short
@@ -29,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -47,6 +51,13 @@ static void on_signal(int sig) {
     (void)sig;
     cleanup();
     _exit(0);
+}
+
+static volatile sig_atomic_t cue_due = 0;
+
+static void on_cue(int sig) {
+    (void)sig;
+    cue_due = 1;
 }
 
 static void b64(const char *in, char *out, size_t cap) {
@@ -131,6 +142,32 @@ static void register_session(const char *sid, const char *cwd) {
     fclose(f);
 }
 
+// Play the cue file of this session, then remove it.
+static void play_cue(const char *sid) {
+    const char *dir = getenv("FAKE_CLAUDE_CUES");
+    char path[2048], buf[MAX_TEXT + 32];
+    char state[32] = "", kind[32] = "", msg[MAX_TEXT] = "";
+    if (!dir || !*dir || !*sid) return;
+    snprintf(path, sizeof path, "%s/%s", dir, sid);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(buf, sizeof buf, f)) {
+        buf[strcspn(buf, "\n")] = 0;
+        if (buf[0] == '#' || !buf[0]) continue;
+        char *val = strchr(buf, ' ');
+        if (val) *val++ = 0; else val = "";
+        if (!strcmp(buf, "state")) snprintf(state, sizeof state, "%s", val);
+        else if (!strcmp(buf, "kind")) snprintf(kind, sizeof kind, "%s", val);
+        else if (!strcmp(buf, "msg")) snprintf(msg, sizeof msg, "%s", val);
+        else if (!strcmp(buf, "line")) printf("%s\r\n", val);
+    }
+    fclose(f);
+    unlink(path);
+    if (state[0]) report(state, kind, msg, NULL, NULL);
+    fflush(stdout);
+    logf_line("cue %s %s", sid, state);
+}
+
 int main(int argc, char **argv) {
     const char *scene = NULL, *resume = NULL;
     for (int i = 1; i + 1 < argc; i++) {
@@ -141,6 +178,11 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_signal);
     signal(SIGHUP, on_signal);
     signal(SIGINT, on_signal);
+    // No SA_RESTART: a cue must wake the read below.
+    struct sigaction cue_action = {0};
+    cue_action.sa_handler = on_cue;
+    sigemptyset(&cue_action.sa_mask);
+    sigaction(SIGUSR1, &cue_action, NULL);
     atexit(cleanup);
 
     char cwd[1024] = "?";
@@ -202,13 +244,19 @@ int main(int argc, char **argv) {
     }
     register_session(sid, cwd);
 
+    // Claude Code hides the terminal cursor. So does this fake, so a demo
+    // clip shows no stray block under its text.
+    printf("\033[?25l");
     if (title[0]) printf("\033]0;%s\007", title);
     for (int i = 0; i < nlines; i++) printf("%s\r\n", lines[i]);
     for (int i = 0; i < ntasks; i++) report("working", NULL, NULL, tasks[i][0], tasks[i][1]);
     if (dialog[0]) {
         printf("\r\n");
-        printf("\xe2\x94\x80");  // the rule, made of U+2500
-        for (int i = 1; i < 60; i++) printf("\xe2\x94\x80");
+        // The rule, made of U+2500, across the whole pane like Claude Code's.
+        // A short rule over an empty line reads as an underline.
+        struct winsize ws;
+        int width = ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 ? ws.ws_col : 60;
+        for (int i = 0; i < width; i++) printf("\xe2\x94\x80");
         printf("\r\n %s\r\n\r\n", dialog);
         for (int i = 0; i < nbody; i++) printf("   %s\r\n", body[i]);
         if (nbody) printf("\r\n");
@@ -236,10 +284,20 @@ int main(int argc, char **argv) {
     for (;;) {
         char c;
         ssize_t n = read(0, &c, 1);
+        if (cue_due) {
+            cue_due = 0;
+            play_cue(sid);
+        }
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             // No terminal to read: just wait for a signal.
-            for (;;) pause();
+            for (;;) {
+                pause();
+                if (cue_due) {
+                    cue_due = 0;
+                    play_cue(sid);
+                }
+            }
         }
         if (dialog[0] && c >= '1' && c < '1' + nchoices) {
             int k = c - '1';

@@ -28,10 +28,16 @@ It shows all coding-agent panes of all zellij sessions as a tree, grouped by rep
 `Alt r` opens the PR that is ready to merge.
 See [Session tree](#session-tree).
 
+![Alt t opens cockpit-tree over the agent panes: every agent, grouped by repo](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/tree.gif)
+
+[Watch the features in one video](https://github.com/AymericFerreira/zellij-cockpit/raw/media/zellij-cockpit-features.mp4) (mp4).
+Every repo, agent and PR in it is made up: see [Feature video](#feature-video).
+
 ## What it shows
 
 - **Tabs** with the active tab highlighted, plus a per-tab **attention icon**.
   Click a tab to go to it, like in zellij's own tab bar.
+
   The icons come from zellij itself, which tracks each pane (zellij 0.46 or newer).
   Coding agents such as Claude Code and Codex report their state to zellij on their own.
   A tab shows its most urgent pane:
@@ -41,6 +47,8 @@ See [Session tree](#session-tree).
   - `◐` working: an agent is working
   - `▶` a shell command is running in a pane on that tab.
     This one stays on the tab you are looking at: it tells you the command has not finished yet.
+
+  ![A tab gets a check mark when its agent finishes, and a dot when an agent waits; a click on the tab goes there](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/attention.gif)
 - **The focused pane's title**, after the tabs, with its PR tag when it has one.
   zellij 0.46 draws no title row above a tab's only pane, so the bar shows it.
   It is cut to fit the free space, and left out when the metrics need the room.
@@ -50,6 +58,8 @@ See [Session tree](#session-tree).
   `●` for a question stays until the agent gets its answer.
   A pane muted in zellij (`zellij action mute-pane`) shows no icon.
 - **CPU %** and **Memory** (used/total), color-coded by load
+
+  ![The right of the bar: CPU, memory, Claude's cost and tokens today, and the 5-hour window](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/usage.gif)
 - **Swap** used, and on macOS the **memory pressure** that colors the MEM number.
   Used memory is a poor health signal on a Mac: the kernel keeps caches and compressible
   pages resident, so "used" sits near total even when everything is fine.
@@ -87,6 +97,10 @@ See [Session tree](#session-tree).
   Its PR row in `cockpit-tree` goes away with it.
   Pane names show in the pane frames, so keep pane frames on (`Ctrl+p` then `z` toggles them).
 
+  ![A PR tag in a pane frame: CI runs, then passes and the PR is approved, then the tag goes once merged](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/pr-tags.gif)
+
+  ![One pane with two PRs, #482 and #490, each tag updating on its own](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/pr-tags-many.gif)
+
 A provider is shown only when it's enabled *and* has data, so you get Claude-only, Codex-only,
 or both. When the terminal is narrow, the right-hand segments drop one at a time so the tabs
 always stay visible.
@@ -97,16 +111,16 @@ always stay visible.
 
 ```
 work  7 agents · 1 needs you
-├─ untitled-idle-sprint-game  /home/me/Work/untitled-idle-sprint-game
+├─ untitled-idle-sprint-game  ~/Work/untitled-idle-sprint-game
 │  └─ ● UISG  Animated coder room mock-up
 │        needs you: permission prompt · 13m  claude
 │        ↳ Run full npm run check  16m
-├─ Zenith  /home/me/Work/Zenith
+├─ Zenith  ~/Work/Zenith
 │  ├─ ✓ new config  New design waiting for feedback from team
 │  │     done, not seen yet · 11m  claude
 │  └─ · API  API future-proofing and cleanup
 │        idle · 10m  claude
-├─ probe-core  /home/me/Work/probe-core
+├─ probe-core  ~/Work/probe-core
 │  └─ ◐ #195  PR #195 implementation status
 │        working: Running scenario S1 in the arm64 container · 4s  claude
 │        PR #453 CI✓ 💬1  https://github.com/you/Zenith/pull/453
@@ -114,6 +128,8 @@ work  7 agents · 1 needs you
 ```
 
 - **Repos** come from each pane's folder. A worktree groups with its main checkout.
+  A folder in your home shows with `~`, like `~/Work/Zenith`.
+  `--json` gives the full path.
   Repos and panes that need you come first.
 - **Each pane** shows its tab, its title, and what zellij knows about it: its state, why, and since when.
   The tab gets its session name in front when more than one session runs.
@@ -146,6 +162,8 @@ Then it waits up to 5 seconds for the question to go away, and says what happene
 zellij cannot read a pane and press a key in one step, so a new question that appears in the few milliseconds between that last read and the key press could still get it.
 In the pane, the tree presses the choice's number.
 When the question has 10 choices or more, a number could be read as the start of "10", so the tree moves the pane's cursor to the choice with the arrow keys and presses Enter instead.
+
+![The tree shows an agent's permission question, and → then Enter answers it](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/answer.gif)
 
 PR links and the http and https links in the preview are clickable, also when the text is cut or wrapped.
 On a PR line, the `PR #453` label is part of the same link, so you can click the number too.
@@ -198,10 +216,16 @@ Both start Claude Code through a login shell, `bash -lc`, so it gets your usual 
 The new tab opens in the session the tree runs in, so both keys need the tree inside zellij.
 With `--popup`, the tree closes once the tab is open.
 
+![n on a repo in the tree opens a new tab with a new conversation](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/new.gif)
+
+![R lists the past conversations of a repo, and Enter resumes one in a new tab](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/resume.gif)
+
 `x` closes only the pane you saw.
 Right before it closes, the tree reads the session again.
 If the pane is gone, or has another title, tab, or neighbours, it does not close it.
 It never closes the pane the tree itself runs in.
+
+![x on an agent in the tree asks first, and y closes its pane and its tab](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/close.gif)
 
 The copy goes to the clipboard of the computer you type on, also over SSH.
 It uses the OSC 52 escape sequence, which zellij sends on to your terminal.
@@ -252,6 +276,8 @@ While you type, every key goes to the filter: `q` or `o` types a letter, it does
 The filter stays when the tree refreshes.
 Folders match too, so a word like `home` can match almost every pane.
 
+![/ then drift keeps one agent, copperfox keeps two, and Esc clears the filter](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/filter.gif)
+
 `cockpit-tree --once` prints the tree once and exits. It does the same when its output is not a terminal, for example `cockpit-tree | less`.
 It prints the folded row closed, with its count.
 `cockpit-tree --json` prints it as JSON instead, see [JSON for scripts](#json-for-scripts).
@@ -297,6 +323,8 @@ What it does depends on how many PRs are ready:
   The link is copied.
 
 It does not open every ready PR at once: with many of them, a row of new browser tabs gets in the way, and you merge them one at a time anyway.
+
+![Alt r opens the one ready PR in the browser; with two ready, it shows only those, and o opens one](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/ready.gif)
 You still see the floating pane for a moment, even with one ready PR: zellij opens a pane for any program a key starts.
 `--open-ready` needs a terminal, so it does not work with `--once` or `--json`.
 
@@ -440,6 +468,8 @@ cockpit-tree --json --questions | jq -r '
 work/api: Fix the login page - Do you want to proceed?
 ```
 
+![cockpit-tree --json piped to jq: the repos, then the question an agent waits on](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/json.gif)
+
 ## PR notifications
 
 The [PR tags](#what-it-shows) change while you are away from the screen.
@@ -449,6 +479,8 @@ It works like a git hook: you write a small program, and `cockpit-pr` runs it.
 Put an executable file at `~/.config/zellij-cockpit/notify` (or `$XDG_CONFIG_HOME/zellij-cockpit/notify`).
 Each time a PR changes in a way worth knowing about, `cockpit-pr` runs it once, with the event as one JSON object on its stdin.
 With no file there, nothing happens.
+
+![A notify hook script, then a phone notification when CI fails and when a PR is merged](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/notify.gif)
 
 The events:
 
@@ -564,6 +596,8 @@ cockpit-restart work                # the same, for the session "work"
 cockpit-restart --go                # restart "cockpit" and reopen its conversations
 cockpit-restart --go --from FILE    # reopen the tabs saved in FILE, if a restart went wrong
 ```
+
+![cockpit-restart shows its plan: each tab, each pane, and the conversation it resumes](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/restart.gif)
 
 Run it from a terminal outside that session: it refuses to restart the session it runs in.
 From another computer, run it in a plain SSH shell.
@@ -785,6 +819,8 @@ It does not touch a file it cannot parse.
 A second run changes nothing.
 `just setup --dry-run` only shows the changes, and `just setup --yes` applies them without asking.
 
+![cockpit-setup --dry-run lists the changes, then the diff of the zellij config, and writes nothing](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/setup.gif)
+
 Setup finds the zellij config the way zellij does: `ZELLIJ_CONFIG_FILE`, then `ZELLIJ_CONFIG_DIR`, then `~/.config/zellij` or `$XDG_CONFIG_HOME/zellij`.
 It follows `layout_dir` and `theme_dir` in that config, and `CLAUDE_CONFIG_DIR` for Claude Code.
 
@@ -917,20 +953,94 @@ Wait for a condition with `w.wait`, `w.wait_screen` or `w.wait_match`, never wit
 just demo          # start, attach, and stop when you detach (Ctrl+b then d)
 just demo-start    # start it in the background
 just demo-attach   # attach this terminal
+just demo-shell    # a bash in the demo world, with a made-up prompt
 just demo-stop     # stop it and remove it
 just demo-check    # fail if a real user, host or path shows on any tab
 ```
 
-The demo is the same isolated world, with the cockpit bar, for screen recordings.
+The demo is the same isolated world, set up like a real user's zellij, for screen recordings.
+It has the cockpit bar on top and no zellij status bar, the cockpit theme with full pane frames, and agent panes in tabs.
+Alt t opens the tree as a floating pane, as `cockpit-setup` binds it.
 Every name in it is made up: repos, PRs, conversation titles and the GitHub owner.
-Each start gives the same state: the same tabs, panes, titles, PR badges and past conversations, with one pane waiting on a permission dialog, and the tree on its first row.
+Each start gives the same state: the same tabs, panes, titles, PR badges and past conversations, with one pane waiting on a permission dialog, on the first tab.
 It takes about 2 seconds, so a recording can start a fresh demo for each clip.
 The "idle for" times count from the start, so a clip that waits the same time shows the same numbers.
 The client starts at 160×45 and takes the size of the terminal that attaches.
 The bar shows made-up CPU, memory and Claude usage numbers, the same in each clip.
 The first `just demo-start` also builds the bar plugin, which takes about a minute: run it once before you record.
 
-A [vhs](https://github.com/charmbracelet/vhs) tape can run `just demo` itself, record, then press Ctrl+b and d to detach, which stops the demo.
+`just demo-shell` opens a bash that reaches the demo session, for clips of commands like `cockpit-tree --json`.
+Its HOME is the demo's home.
+With `--fresh`, it is a new user's folder: the cockpit binaries are in place, but setup has not run.
+It needs a running demo: `just demo-start` first.
+
+### Feature video
+
+```bash
+just video             # record every clip, and join them into one video
+just clip attention    # record only these clips, without the video
+```
+
+The video is a list of short clips, one per feature.
+Each clip is a [vhs](https://github.com/charmbracelet/vhs) tape in `demo/tapes/`.
+`demo/clips.txt` lists the clips the video shows, in order.
+
+- To add a feature, write `demo/tapes/<name>.tape` and add its name to `demo/clips.txt`.
+- To remove one, delete both.
+  `just video` fails when a tape is not in the list, or the list names a missing tape.
+
+Each tape starts a fresh demo, hidden, records its clip, then stops the demo.
+So clips never depend on each other, and each one starts from the same state.
+A tape starts with the shared parts in `demo/common/`:
+
+- `settings.tape` sets the size, the fonts, the colors and the window of every clip, so the joined video looks like one piece.
+  The colors are those of a near-black Ghostty.
+- `start.tape` runs `just demo` and waits for the first tab. `stop.tape` detaches, which stops the demo.
+- `start-shell.tape` and `stop-shell.tape` do the same around `just demo-shell`.
+  `just demo-shell --fresh` gives the home of a new user instead, for `cockpit-setup`.
+
+Everything a viewer reads comes from the tape, so it cannot drift from what the clip does:
+
+- `# Title:` and `# About:` at the top: the title card before the clip, a title and one sentence under it.
+- `Env CAPTION "..."`: the caption, from that step on, in a dark pill over the terminal.
+- `Env ZOOM "tabs"` right after a caption: the camera glides in on that area for that step, then back out.
+  The area is a name, like `tabs`, `usage`, `tree`, `preview` or `footer`, or `cells R1 C1 R2 C2` for any block of cells.
+  `AREAS` in `demo/record.py` lists the names.
+  When the area is on the lower half, the pill moves to the top, so it never hides it.
+  `Env PLACE "top"` puts the next caption at the top by hand.
+- The key badge, on the right of the pill, shows each key the tape presses, and the short text it types.
+  vhs prints each step when it starts it, and `demo/record.py` notes the time of each line.
+  So badges, captions and zooms come when their step runs, also after a `Wait` of any length.
+- `Env CUE "..."` then `Ctrl+]`: something that happens in the demo, like a click on a tab, an agent that finishes, or new usage numbers.
+  vhs has no mouse, and cannot change the demo, so Ctrl+] makes `run.py demo cue` play the next cue of the tape.
+  See `run.py demo cue --help` for the cues.
+  A cue shows no key badge, unless an `Env KEY "Click"` before it names one.
+
+Use `Wait+Screen /text/` after each key, never a long `Sleep` to wait for something.
+A `Wait` that times out fails the clip.
+Leave each step a few seconds, and keep captions short: one idea each.
+
+`just video` writes everything to `demo/out/`:
+
+- `clips/<name>.mp4`: the clip, with its title card, its captions, its zooms and its key badges.
+- `clips/<name>.gif`: the clip without the card, smaller, for the README.
+- `clips/<name>.txt`: the screen text after each step of the tape.
+  `just video` fails when it holds a real name: your user, host, home folder, this checkout's path, your git name or email, or the GitHub owner of the repo.
+- `zellij-cockpit-features.mp4`: every clip in a row, after an intro card.
+
+It needs vhs 0.12, ttyd, ffmpeg and `fc-match`, plus what `just e2e` needs.
+The look depends on the fonts: install JetBrains Mono, DejaVu Sans Mono (or Adwaita Mono), Noto Sans and Noto Color Emoji.
+`just video` fails when Noto Sans or JetBrains Mono is missing.
+Recording takes about a minute per clip.
+
+The README shows the GIFs from the [`media` branch](https://github.com/AymericFerreira/zellij-cockpit/tree/media), not from `main`.
+GIFs weigh hundreds of KB each, and every new recording would add them again to the history of `main`.
+The `media` branch holds a single commit.
+On each release, the [release workflow](.github/workflows/release.yml) records the clips again, attaches the video to the release, and replaces that commit.
+So the history keeps no old GIFs, and the README follows the latest release.
+
+CI records every clip on each pull request, so a change that breaks a clip fails there.
+The video and the GIFs of a PR are in the `demo-video` artifact of its CI run.
 
 ## Releases
 

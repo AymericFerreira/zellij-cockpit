@@ -3,5 +3,11 @@
 # one line per event. It never sends anything anywhere.
 # cockpit-pr runs one hook per event at the same time: one printf keeps
 # each line whole.
+# The demo also sets $FAKE_NOTIFY_TEXT: a file that gets the event and its
+# message as text, for a clip to show with `tail -f`.
 event=$(cat)
 printf '%s\n' "$event" >> "${FAKE_NOTIFY_LOG:?FAKE_NOTIFY_LOG is not set}"
+if [ -n "${FAKE_NOTIFY_TEXT-}" ]; then
+  line=$(printf '%s' "$event" | jq -r '"\(.event)  \(.message)"')
+  printf '%s\n' "$line" >> "$FAKE_NOTIFY_TEXT"
+fi

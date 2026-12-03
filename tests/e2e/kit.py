@@ -19,12 +19,14 @@ Only the Python standard library is used. Linux only: cleanup reads /proc.
 from __future__ import annotations
 
 import fcntl
+import getpass
 import json
 import os
 import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import time
 from collections.abc import Callable
@@ -42,6 +44,28 @@ PREFIX = "zc-e2e-"
 
 class Failure(Exception):
     """A scenario check that did not hold."""
+
+
+def real_names() -> set[str]:
+    """Words that must never show in the demo: the user, the host, the home
+    folder, this checkout's path, the git name and email, and the GitHub
+    owner of this repo. Checked without case."""
+    names = {getpass.getuser(), socket.gethostname(), str(Path.home()), str(REPO)}
+    for key in ["user.name", "user.email"]:
+        names.add(git_config(key))
+    remote = git_config("remote.origin.url")
+    found = re.search(r"github\.com[:/]([^/]+)/", remote)
+    if found:
+        names.add(found.group(1))
+    names.discard("")
+    return names
+
+
+def git_config(key: str) -> str:
+    out = subprocess.run(
+        ["git", "config", key], capture_output=True, text=True, cwd=REPO, check=False
+    )
+    return out.stdout.strip()
 
 
 # ---------------------------------------------------------------- building
@@ -204,6 +228,7 @@ class World:
         user: str = "tester",
         size: tuple[int, int] = (180, 48),
         bar: bool = False,
+        popup: bool = False,
         world_id: str | None = None,
     ):
         self.build = build
@@ -214,6 +239,10 @@ class World:
         self.user = user
         self.size = size
         self.bar = bar
+        # The setup of a real user, for the demo: the tree is no tab, but a
+        # floating pane that Alt t opens. Only the cockpit bar, no zellij
+        # status bar, and the cockpit theme with full pane frames.
+        self.popup = popup
         # The program the bar runs for its numbers. The demo uses a fake one
         # with fixed numbers, so each clip shows the same bar.
         self.helper = "cockpit-helper"
@@ -275,7 +304,13 @@ class World:
             "FAKE_CLAUDE_LOG": str(self.claude_log),
             "FAKE_NOTIFY_LOG": str(self.notify_log),
             "FAKE_OPEN_LOG": str(self.open_log),
+            # Live changes for demo clips: see `run.py demo cue`.
+            "FAKE_CLAUDE_CUES": str(self.root / "cues"),
+            "FAKE_METRICS": str(self.root / "metrics.json"),
         }
+        if self.popup:
+            # What the notify hook got, as text, for a clip to show.
+            env["FAKE_NOTIFY_TEXT"] = str(self.home / "pr-events.log")
         env.update(extra)
         return env
 
@@ -295,6 +330,7 @@ class World:
             self.scenes,
             self.root / "state",
             self.root / "run",
+            self.root / "cues",
             self.root / "t",
             self.sock,
         ]:
@@ -349,7 +385,13 @@ class World:
             "[ -f ~/.bashrc ] && . ~/.bashrc\n"
         )
         (self.home / ".bash_profile").write_text(profile)
-        (self.home / ".bashrc").write_text("PS1='$ '\n")
+        # The system bashrc may title each pane user@host:dir, with the real
+        # names. Here a shell pane is titled with its folder alone.
+        (self.home / ".bashrc").write_text(
+            "PS1='$ '\n"
+            "unset PROMPT_COMMAND\n"
+            "PROMPT_COMMAND='printf \"\\033]0;%s\\007\" \"${PWD/#$HOME/\\~}\"'\n"
+        )
         (self.home / ".gitconfig").write_text(
             "[user]\n\tname = Test User\n\temail = test@example.invalid\n"
             "[init]\n\tdefaultBranch = main\n"
@@ -359,7 +401,7 @@ class World:
             "show_release_notes false\n"
             "session_serialization false\n"
             "pane_frames true\n"
-            'attention {\n    startup_card "never"\n}\n'
+            'attention {\n    startup_card "never"\n}\n' + self.popup_config()
         )
         # Without this, zellij opens its first-run setup screen.
         (self.data / "zellij").mkdir(parents=True, exist_ok=True)
@@ -503,17 +545,75 @@ class World:
         tmp.write_text(json.dumps(answer))
         tmp.replace(self.gh_dir / f"pr-{number}.json")
 
+    def popup_config(self) -> str:
+        """With `popup`: the cockpit theme, full frames, and the Alt t and
+        Alt r bindings that cockpit-setup adds."""
+        if not self.popup:
+            return ""
+        # The fake notify hook writes each event's message here.
+        (self.home / "pr-events.log").touch()
+        # A notify hook as a user would write one, for a clip to show. The
+        # demo runs the fake one in $XDG_CONFIG_HOME: this one sends nothing.
+        # Each line fits in a pane a third of the window wide, so a clip
+        # shows it without wrapping.
+        hook = self.home / ".config" / "zellij-cockpit" / "notify"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text(
+            "#!/bin/sh\n"
+            "# Send each PR event to my phone.\n"
+            "jq -r .message |\n"
+            "  curl -s -d @- ntfy.sh/my-topic\n"
+        )
+        hook.chmod(0o755)
+        themes = self.config / "zellij" / "themes"
+        themes.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / "assets" / "themes" / "cockpit.kdl", themes / "cockpit.kdl")
+        tree = kdl(str(self.bin / "cockpit-tree"))
+
+        def bind(key: str, flag: str) -> str:
+            return (
+                f"        bind {kdl(key)} {{\n"
+                f"            Run {tree} {kdl(flag)} {{\n"
+                '                name "cockpit-tree"\n'
+                "                floating true\n"
+                "                close_on_exit true\n"
+                '                x "5%"\n'
+                '                y "5%"\n'
+                '                width "90%"\n'
+                '                height "90%"\n'
+                "            }\n"
+                "        }\n"
+            )
+
+        return (
+            'theme "cockpit"\n'
+            'pane_frame_style "full"\n'
+            "keybinds {\n"
+            '    shared_except "locked" {\n'
+            + bind("Alt t", "--popup")
+            + bind("Alt r", "--open-ready")
+            + "    }\n"
+            "}\n"
+        )
+
     # ---- starting
 
     def layout(self) -> str:
-        """The layout: one tab with the tree, then the agent tabs."""
+        """The layout: one tab with the tree, then the agent tabs. With
+        `popup`, only the agent tabs: Alt t opens the tree."""
         cwd = kdl(str(self.home))
         if self.bar and "zellij-cockpit.wasm" in self.build.files:
             bar = (
                 f"plugin location={kdl('file:' + str(self.bin / 'zellij-cockpit.wasm'))} {{\n"
                 f"                helper {kdl(str(self.bin / self.helper))}\n"
                 '                live "false"\n'
-                "            }"
+                # A demo clip changes the numbers: show them soon.
+                + (
+                    '                pane_title "false"\n                interval "1"\n'
+                    if self.popup
+                    else ""
+                )
+                + "            }"
             )
             # The bar asks for permissions once. Grant them up front.
             (self.cache / "zellij" / "permissions.kdl").write_text(
@@ -530,17 +630,27 @@ class World:
             f"            {bar}",
             "        }",
             "        children",
+        ]
+        # zellij's status bar, as in assets/layout.kdl: the key hints.
+        out += [
             "        pane size=1 borderless=true {",
             '            plugin location="zellij:status-bar"',
             "        }",
             "    }",
-            '    tab name="cockpit" focus=true {',
-            *self.tree_pane(cwd),
-            "    }",
         ]
+        if not self.popup:
+            out += [
+                '    tab name="cockpit" focus=true {',
+                *self.tree_pane(cwd),
+                "    }",
+            ]
         n = 0
-        for tab in self.tabs:
-            out.append(f"    tab name={kdl(tab.name)} {{")
+        for i, tab in enumerate(self.tabs):
+            focus = " focus=true" if self.popup and i == 0 else ""
+            # Side by side in the demo: each agent gets the full height, so
+            # its dialog fits without scrolling.
+            split = ' split_direction="vertical"' if self.popup else ""
+            out.append(f"    tab name={kdl(tab.name)}{focus}{split} {{")
             for agent in tab.agents:
                 n += 1
                 scene = self.scenes / f"{n}.scene"
