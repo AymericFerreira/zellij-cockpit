@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.2.0](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.1.4...v1.2.0) (2026-12-03)
+
+
+### Features
+
+* **tree:** open the PR ready to merge with O or Alt r ([#50](https://github.com/AymericFerreira/zellij-cockpit/issues/50)) ([0285b68](https://github.com/AymericFerreira/zellij-cockpit/commit/0285b683bb432ec6e7550bac100e5285cd411b33))
+* **tree:** show folders under your home with ~ ([#53](https://github.com/AymericFerreira/zellij-cockpit/issues/53)) ([d99190e](https://github.com/AymericFerreira/zellij-cockpit/commit/d99190ed64836873f60fd340568c29deb625121f))
+
+
+### Bug Fixes
+
+* **bar:** keep the active tab label dark where bold text is bright ([#54](https://github.com/AymericFerreira/zellij-cockpit/issues/54)) ([0eb41bd](https://github.com/AymericFerreira/zellij-cockpit/commit/0eb41bdcb00a881e3e7e2d08cf7217daa32ffcfd))
+* make the grey text of the bar and the tree lighter ([#49](https://github.com/AymericFerreira/zellij-cockpit/issues/49)) ([0921978](https://github.com/AymericFerreira/zellij-cockpit/commit/0921978c0739bed907d3286e34b89b2f8e0443ba))
+* **theme:** show other panes' frame titles in cyan, not light gray ([#51](https://github.com/AymericFerreira/zellij-cockpit/issues/51)) ([cf092c7](https://github.com/AymericFerreira/zellij-cockpit/commit/cf092c776270f4a51cbd2111ca79900f76fd8103))
+* **tree:** answer a dialog taller than the pane ([#48](https://github.com/AymericFerreira/zellij-cockpit/issues/48)) ([485e07c](https://github.com/AymericFerreira/zellij-cockpit/commit/485e07cf3a45fc58bfe27e9b428ca18fcc69af05))
+
 ## [1.1.4](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.1.3...v1.1.4) (2026-12-02)
 
 
