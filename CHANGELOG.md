@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.4](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.1.3...v1.1.4) (2026-12-02)
+
+
+### Bug Fixes
+
+* **pr:** restore the hand-set name also when a tag cannot be saved ([#45](https://github.com/AymericFerreira/zellij-cockpit/issues/45)) ([c9d9b3c](https://github.com/AymericFerreira/zellij-cockpit/commit/c9d9b3c77cc22ca079800758f64e170230dc0283))
+
 ## [1.1.3](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.1.2...v1.1.3) (2026-12-02)
 
 
