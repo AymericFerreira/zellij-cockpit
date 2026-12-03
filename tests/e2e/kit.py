@@ -308,6 +308,9 @@ class World:
             "FAKE_CLAUDE_CUES": str(self.root / "cues"),
             "FAKE_METRICS": str(self.root / "metrics.json"),
         }
+        if self.popup:
+            # What the notify hook got, as text, for a clip to show.
+            env["FAKE_NOTIFY_TEXT"] = str(self.home / "pr-events.log")
         env.update(extra)
         return env
 
@@ -541,6 +544,8 @@ class World:
         binding that cockpit-setup adds, which opens the tree."""
         if not self.popup:
             return ""
+        # The notify hook writes here: a clip can `tail -f` it from the start.
+        (self.home / "pr-events.log").touch()
         themes = self.config / "zellij" / "themes"
         themes.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / "assets" / "themes" / "cockpit.kdl", themes / "cockpit.kdl")
@@ -616,7 +621,10 @@ class World:
         n = 0
         for i, tab in enumerate(self.tabs):
             focus = " focus=true" if self.popup and i == 0 else ""
-            out.append(f"    tab name={kdl(tab.name)}{focus} {{")
+            # Side by side in the demo: each agent gets the full height, so
+            # its dialog fits without scrolling.
+            split = ' split_direction="vertical"' if self.popup else ""
+            out.append(f"    tab name={kdl(tab.name)}{focus}{split} {{")
             for agent in tab.agents:
                 n += 1
                 scene = self.scenes / f"{n}.scene"

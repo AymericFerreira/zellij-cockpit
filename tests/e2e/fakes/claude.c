@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -251,8 +252,11 @@ int main(int argc, char **argv) {
     for (int i = 0; i < ntasks; i++) report("working", NULL, NULL, tasks[i][0], tasks[i][1]);
     if (dialog[0]) {
         printf("\r\n");
-        printf("\xe2\x94\x80");  // the rule, made of U+2500
-        for (int i = 1; i < 60; i++) printf("\xe2\x94\x80");
+        // The rule, made of U+2500, across the whole pane like Claude Code's.
+        // A short rule over an empty line reads as an underline.
+        struct winsize ws;
+        int width = ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 ? ws.ws_col : 60;
+        for (int i = 0; i < width; i++) printf("\xe2\x94\x80");
         printf("\r\n %s\r\n\r\n", dialog);
         for (int i = 0; i < nbody; i++) printf("   %s\r\n", body[i]);
         if (nbody) printf("\r\n");

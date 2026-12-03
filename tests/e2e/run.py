@@ -5,7 +5,7 @@
     run.py demo start                         start the demo session, detached
     run.py demo attach [--cue CUE ...]        attach this terminal to it
     run.py demo cue                           play the next cue, on Ctrl+]
-    run.py demo shell                         a bash in the demo world
+    run.py demo shell [--fresh]               a bash in the demo world
     run.py demo stop                          stop it and remove it
     run.py demo check                         fail if real names show on screen
 
@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fixture
 import kit
-from scenarios import SCENARIOS
+from scenarios import SCENARIOS, poke
 
 DEMO_ROOT = kit.TMP / "zc-demo"
 # Not a name a real session is likely to have.
@@ -244,6 +244,9 @@ def demo_cue() -> int:
     usage key=value           change the bar numbers: cpu=, mem= (GB used),
                               cost=, tokens=, used= (5h window, 0 to 1),
                               left= (minutes)
+    pr NUMBER key=value       what the fake gh says about the PR from now on:
+                              ci=, review=, threads=, state=, draft=,
+                              conflict=. Then cockpit-pr refreshes the tags
     """
     env = demo_env()
     cues = DEMO_ROOT / "cues.json"
@@ -262,6 +265,8 @@ def demo_cue() -> int:
         return cue_agent(env, args[0], [(k, v) for k, _, v in pairs])
     if action == "usage":
         return cue_usage(env, {k: v for k, _, v in pairs})
+    if action == "pr":
+        return cue_pr(int(args[0]), {k: v for k, _, v in pairs})
     print(f"demo cue: unknown cue {cue!r}")
     return 1
 
@@ -300,6 +305,31 @@ def cue_agent(env: dict[str, str], session: str, keys: list[tuple[str, str]]) ->
     return 0
 
 
+def cue_pr(number: int, keys: dict[str, str]) -> int:
+    """Change the PR on the fake GitHub, then refresh the tags now: the
+    watcher would take up to 20 seconds."""
+    w = demo_saved()
+    if w is None:
+        print("demo cue: no demo runs")
+        return 1
+    answer: dict[str, object] = {}
+    for key in ["ci", "review", "state"]:
+        if key in keys:
+            answer[key] = keys[key]
+    for key in ["draft", "conflict"]:
+        if key in keys:
+            answer[key] = keys[key] == "true"
+    if "threads" in keys:
+        answer["threads"] = int(keys["threads"])
+    w.pr_answer(number, **answer)
+    poke(w)
+    out = w.run(["cockpit-pr", "refresh"], timeout=60)
+    if out.returncode != 0:
+        print(f"demo cue: cockpit-pr refresh failed: {out.stderr}")
+        return 1
+    return 0
+
+
 def cue_usage(env: dict[str, str], keys: dict[str, str]) -> int:
     """The numbers of fakes/demo-helper, with some changed."""
     gib = 1073741824
@@ -331,18 +361,20 @@ def cue_usage(env: dict[str, str], keys: dict[str, str]) -> int:
     return 0
 
 
-def demo_shell() -> int:
+def demo_shell(fresh: bool) -> int:
     """A bash in the demo world, with a made-up prompt, for clips that run
-    commands. It reaches the demo session like the tree does. Its HOME is a
-    new user's folder, with the cockpit binaries in place but not set up,
-    so `cockpit-setup` only sees made-up files."""
+    commands. It reaches the demo session like the tree does. With `fresh`,
+    its HOME is a new user's folder, with the cockpit binaries in place but
+    not set up, so `cockpit-setup` only sees made-up files."""
     env = demo_env()
-    home = DEMO_ROOT / "fresh"
-    fresh_home(home, DEMO_ROOT / "bin")
-    env["HOME"] = str(home)
-    # Setup then finds ~/.config/zellij, as on a new computer.
-    env.pop("ZELLIJ_CONFIG_DIR", None)
-    env.pop("XDG_CONFIG_HOME", None)
+    home = Path(env["HOME"])
+    if fresh:
+        home = DEMO_ROOT / "fresh"
+        fresh_home(home, DEMO_ROOT / "bin")
+        env["HOME"] = str(home)
+        # Setup then finds ~/.config/zellij, as on a new computer.
+        env.pop("ZELLIJ_CONFIG_DIR", None)
+        env.pop("XDG_CONFIG_HOME", None)
     env["PATH"] = f"{home / '.local' / 'bin'}:{env['PATH']}"
     env["PS1"] = r"\[\e[1;32m\]demo@cockpit\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]$ "
     env["HISTFILE"] = "/dev/null"
@@ -422,7 +454,10 @@ def demo_main(argv: list[str]) -> int:
         help="each Ctrl+] plays the next cue, see `demo cue`",
     )
     sub.add_parser("cue", help="play the next cue given to attach")
-    sub.add_parser("shell", help="a bash in the demo world")
+    shell = sub.add_parser("shell", help="a bash in the demo world")
+    shell.add_argument(
+        "--fresh", action="store_true", help="in the home of a new user, for setup"
+    )
     sub.add_parser("stop", help="stop it and remove it")
     sub.add_parser("check", help="fail if real names show on screen")
     args = parser.parse_args(argv)
@@ -433,7 +468,7 @@ def demo_main(argv: list[str]) -> int:
     if args.action == "cue":
         return demo_cue()
     if args.action == "shell":
-        return demo_shell()
+        return demo_shell(args.fresh)
     if args.action == "stop":
         demo_stop()
         return 0

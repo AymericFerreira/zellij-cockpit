@@ -73,8 +73,8 @@ demo-stop:
 
 # A bash in the demo world, with a made-up prompt and a new user's HOME.
 [group("demo")]
-demo-shell:
-    python3 tests/e2e/run.py demo shell
+demo-shell *args:
+    python3 tests/e2e/run.py demo shell {{args}}
 
 # Start a demo, fail if a real user, host or path shows on any tab, then stop it.
 [group("demo")]
