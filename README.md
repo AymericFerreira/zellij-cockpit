@@ -99,6 +99,8 @@ Every repo, agent and PR in it is made up: see [Feature video](#feature-video).
 
   ![A PR tag in a pane frame: CI runs, then passes and the PR is approved, then the tag goes once merged](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/pr-tags.gif)
 
+  ![One pane with two PRs, #482 and #490, each tag updating on its own](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/pr-tags-many.gif)
+
 A provider is shown only when it's enabled *and* has data, so you get Claude-only, Codex-only,
 or both. When the terminal is narrow, the right-hand segments drop one at a time so the tabs
 always stay visible.
@@ -321,6 +323,8 @@ What it does depends on how many PRs are ready:
   The link is copied.
 
 It does not open every ready PR at once: with many of them, a row of new browser tabs gets in the way, and you merge them one at a time anyway.
+
+![Alt r opens the one ready PR in the browser; with two ready, it shows only those, and o opens one](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/ready.gif)
 You still see the floating pane for a moment, even with one ready PR: zellij opens a pane for any program a key starts.
 `--open-ready` needs a terminal, so it does not work with `--once` or `--json`.
 
