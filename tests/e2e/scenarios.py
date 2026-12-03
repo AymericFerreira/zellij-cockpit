@@ -600,6 +600,12 @@ def open_ready_shortcut(w: World) -> None:
         "bind Alt r to open the PR ready to merge" in setup.stdout,
         f"cockpit-setup did not bind Alt r: {setup.stdout}",
     )
+    # Without a terminal, it says why instead of printing a tree.
+    out = w.run(["cockpit-tree", "--open-ready"])
+    check(
+        out.returncode == 2 and "--open-ready needs a terminal" in out.stderr,
+        f"--open-ready without a terminal: exit {out.returncode}, {out.stderr!r}",
+    )
     w.start()
 
     def popup() -> list[dict]:
