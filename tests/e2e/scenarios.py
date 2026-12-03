@@ -275,6 +275,31 @@ def answer_dialog(w: World) -> None:
     )
 
 
+@scenario
+def answer_dialog_beside_a_panel(w: World) -> None:
+    """`→` answers a dialog that has Claude Code's `/diff` side panel beside it.
+
+    The panel draws a `│` at the end of every row. The preview leaves it out."""
+    office(w)
+    rate = next(a for t in w.tabs for a in t.agents if a.scene.title == RATE)
+    rate.scene.panel = "No changes this session"
+    w.start()
+    w.select("Rate limit")
+    w.wait_match(r"copperfox-api · copperfox-api · → answer")
+    check("No changes this session" not in w.screen(), "the preview shows the panel")
+    w.keys("Right")
+    screen = w.wait_screen("↑↓ choose · enter or 1-9 answer · ← back")
+    check("Do you want to proceed?" in screen, "the question is not shown")
+    check("Yes, and don't ask again" in screen, "the choices are not shown")
+    w.type("1")
+    w.wait(
+        lambda: "answered 1 Yes" in w.claude_log.read_text(),
+        10,
+        "the fake claude to get choice 1",
+    )
+    w.wait_screen('answered "Yes"')
+
+
 def flat(screen: str) -> str:
     """The screen as one line: no pane frame, one space between words. A
     message that wraps over several rows reads as one."""

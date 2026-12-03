@@ -3,6 +3,7 @@
 //! The text comes from `zellij action dump-screen`. Pure functions, so the
 //! cutting and wrapping are tested without zellij.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use unicode_width::UnicodeWidthChar;
@@ -30,11 +31,12 @@ pub fn printable(text: &str) -> String {
 /// - Claude Code's input box and the status lines under it are cut. They look
 ///   the same in every pane and would push the useful text out of view.
 ///   A permission dialog has no input box, so it stays.
+/// - A side panel on the right, like the one `/diff` opens, is cut.
 /// - Blank lines at both ends go, and a run of blank lines becomes one.
 pub fn screen_lines(dump: &str) -> Vec<String> {
-    let mut lines: Vec<String> = dump
-        .lines()
-        .map(|line| printable(line).trim_end().to_owned())
+    let mut lines: Vec<String> = main_lines(dump)
+        .into_iter()
+        .map(|line| line.trim_end().to_owned())
         .collect();
     if let Some(input_box) = input_box_start(&lines) {
         lines.truncate(input_box);
@@ -51,6 +53,78 @@ pub fn screen_lines(dump: &str) -> Vec<String> {
         out.pop();
     }
     out
+}
+
+/// The `printable` lines of `dump`, without a side panel.
+///
+/// Claude Code can show a panel on the right, like the one `/diff` opens.
+/// A `│` line splits it from the conversation, at the same column on every
+/// row, often down to the bottom of a dialog. Its text is not part of the
+/// conversation, and the `│` at the end of each row hides the rules a dialog
+/// is made of. So each row that has the divider is cut before it.
+fn main_lines(dump: &str) -> Vec<String> {
+    let lines: Vec<String> = dump.lines().map(printable).collect();
+    match side_panel_column(&lines) {
+        Some(column) => lines.iter().map(|l| before_column(l, column)).collect(),
+        None => lines,
+    }
+}
+
+/// The characters a panel's divider is drawn with.
+fn is_divider(c: char) -> bool {
+    matches!(c, '│' | '├' | '┤' | '┼' | '┬' | '┴')
+}
+
+/// The display column of the side panel's divider, if `lines` have one.
+///
+/// The divider is the longest run of rows with a divider character at the
+/// same column. It counts when it covers at least half of the rows, and at
+/// least `MIN_ROWS`. A box or a table in the conversation is shorter. Columns
+/// near the left edge do not count: a box's left side is not a panel. On a
+/// tie, the rightmost column wins, so the least text is cut.
+fn side_panel_column(lines: &[String]) -> Option<usize> {
+    const MIN_ROWS: usize = 8;
+    const MIN_COLUMN: usize = 20;
+    let rows = lines.iter().rposition(|l| !l.trim().is_empty())? + 1;
+    // For each column: the row after the run that goes on there, its length,
+    // and the longest run so far.
+    let mut runs: HashMap<usize, (usize, usize, usize)> = HashMap::new();
+    for (row, line) in lines[..rows].iter().enumerate() {
+        let mut column = 0;
+        for c in line.chars() {
+            if is_divider(c) && column >= MIN_COLUMN {
+                let (next, length, longest) = runs.entry(column).or_default();
+                *length = if *next == row { *length + 1 } else { 1 };
+                *next = row + 1;
+                *longest = (*longest).max(*length);
+            }
+            column += c.width().unwrap_or(0);
+        }
+    }
+    runs.into_iter()
+        .map(|(column, (_, _, longest))| (longest, column))
+        .filter(|&(longest, _)| longest >= MIN_ROWS && longest * 2 >= rows)
+        .max()
+        .map(|(_, column)| column)
+}
+
+/// `line` up to display column `column`, when a divider is there.
+fn before_column(line: &str, column: usize) -> String {
+    let mut at = 0;
+    for (i, c) in line.char_indices() {
+        if at == column {
+            return if is_divider(c) {
+                line[..i].to_owned()
+            } else {
+                line.to_owned()
+            };
+        }
+        at += c.width().unwrap_or(0);
+        if at > column {
+            break;
+        }
+    }
+    line.to_owned()
 }
 
 /// Where Claude Code's input box starts. The box is a rule, a line that
@@ -225,9 +299,9 @@ const DIALOG_BODY_LINES: usize = 12;
 /// The command or the file can have lines that look like choices, so only
 /// the lines after the last `╌` rule count.
 pub fn dialog(dump: &str) -> Option<Dialog> {
-    let mut lines: Vec<String> = dump
-        .lines()
-        .map(|line| printable(line).trim().to_owned())
+    let mut lines: Vec<String> = main_lines(dump)
+        .into_iter()
+        .map(|line| line.trim().to_owned())
         .collect();
     while lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
@@ -338,7 +412,8 @@ impl Dialog {
 /// The screen ends like a dialog ("Esc to cancel"). When `dialog` finds
 /// none there, its top scrolled off the screen: read the scrollback too.
 pub fn ends_like_a_dialog(dump: &str) -> bool {
-    dump.lines()
+    main_lines(dump)
+        .iter()
         .rev()
         .find(|l| !l.trim().is_empty())
         .is_some_and(|l| l.contains("Esc to cancel"))
@@ -595,6 +670,72 @@ mod tests {
         assert!(!dialog(BASH_DIALOG).unwrap().cut);
         assert!(ends_like_a_dialog(cut));
         assert!(!ends_like_a_dialog("● Done.\n❯\n"));
+    }
+
+    /// What Claude Code showed with its `/diff` panel open on the right: a
+    /// `│` at the end of every row, and the panel's text after some.
+    const BESIDE_A_PANEL: &str = include_str!("testdata/dialog-beside-diff-panel.txt");
+
+    #[test]
+    fn a_dialog_beside_a_side_panel_is_read() {
+        assert!(ends_like_a_dialog(BESIDE_A_PANEL));
+        let d = dialog(BESIDE_A_PANEL).unwrap();
+        assert!(!d.cut);
+        assert_eq!(
+            d.choices,
+            [
+                "Yes",
+                "Yes, and always allow access to /tmp/demo-project/build-output/scratch-dir from this project",
+                "Yes, and switch to auto mode · auto mode handles these prompts for you",
+                "No",
+            ]
+        );
+        assert_eq!(
+            d.lines,
+            [
+                "Bash command",
+                "Create the probe-dir directory",
+                "mkdir -p /tmp/demo-project/build-output/scratch-dir/probe-dir",
+                "Do you want to proceed?",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tall_dialog_beside_a_side_panel_is_read() {
+        // Its top scrolled off the screen: the rows from its first `╌` rule.
+        let start = BESIDE_A_PANEL.find("╌").unwrap();
+        let cut = &BESIDE_A_PANEL[BESIDE_A_PANEL[..start].rfind('\n').unwrap() + 1..];
+        assert!(ends_like_a_dialog(cut));
+        let d = dialog(cut).unwrap();
+        assert!(d.cut);
+        assert_eq!(d.choices.len(), 4);
+        assert_eq!(d.choices[3], "No");
+        assert!(d.lines.contains(&"Do you want to proceed?".to_owned()));
+    }
+
+    #[test]
+    fn the_preview_leaves_out_a_side_panel() {
+        let lines = screen_lines(BESIDE_A_PANEL);
+        assert!(lines.iter().all(|l| !l.contains('│')), "{lines:#?}");
+        assert!(lines.iter().all(|l| !l.contains("No changes this session")));
+        assert!(lines.contains(&"   4. No".to_owned()), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_table_is_not_a_side_panel() {
+        let row = format!("│ {:<30}│ {:<30}│ c", "a", "b");
+        // Fewer than 8 rows.
+        let short = format!("{row}\n").repeat(7);
+        assert!(screen_lines(&short).iter().all(|l| *l == row));
+        // 8 rows, but less than half of the screen.
+        let tall = format!("{}{}", format!("{row}\n").repeat(8), "● text\n".repeat(9));
+        assert!(screen_lines(&tall)[..8].iter().all(|l| *l == row));
+        // A table that fills the screen loses only its right side: the
+        // rightmost column wins, and nothing is after it.
+        let table = format!("│ {:<30}│ {:<30}│\n", "a", "b").repeat(10);
+        let want = format!("│ {:<30}│ {:<30}", "a", "b").trim_end().to_owned();
+        assert!(screen_lines(&table).iter().all(|l| *l == want));
     }
 
     #[test]

@@ -23,9 +23,13 @@
 //   body <text>         a line of the command the dialog asks about
 //   question <text>     the question of the dialog
 //   choice <text>       one numbered choice
+//   panel <text>        a side panel on the right, like the one `/diff`
+//                       opens: a `│` at the end of every row, and this
+//                       text after it on the last row of the dialog
 // A dialog is drawn last. A digit key answers it.
 #include <errno.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +42,29 @@
 
 static char registry[2048];
 static const char *log_path;
+
+// The column of the side panel's `│`, and the panel's text ("" for none).
+#define PANEL_COLUMN 90
+static char panel[MAX_TEXT];
+
+// Print one row of the screen. With a side panel, pad it to the panel's
+// column and draw the divider, then `side` after it.
+static void row(const char *side, const char *fmt, ...) {
+    char text[MAX_TEXT * 2];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof text, fmt, ap);
+    va_end(ap);
+    fputs(text, stdout);
+    if (panel[0]) {
+        // Display width: every character the scenes use is one column wide.
+        int width = 0;
+        for (const char *c = text; *c; c++) width += (*c & 0xC0) != 0x80;
+        for (; width < PANEL_COLUMN; width++) putchar(' ');
+        printf("\xe2\x94\x82%s", side);
+    }
+    fputs("\r\n", stdout);
+}
 
 static void cleanup(void) {
     if (registry[0]) unlink(registry);
@@ -173,6 +200,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(buf, "msg")) snprintf(msg, sizeof msg, "%s", val);
             else if (!strcmp(buf, "dialog")) snprintf(dialog, sizeof dialog, "%s", val);
             else if (!strcmp(buf, "question")) snprintf(question, sizeof question, "%s", val);
+            else if (!strcmp(buf, "panel")) snprintf(panel, sizeof panel, "%s", val);
             else if (!strcmp(buf, "line") && nlines < MAX_LINES)
                 snprintf(lines[nlines++], MAX_TEXT, "%s", val);
             else if (!strcmp(buf, "body") && nbody < 16)
@@ -203,19 +231,23 @@ int main(int argc, char **argv) {
     register_session(sid, cwd);
 
     if (title[0]) printf("\033]0;%s\007", title);
-    for (int i = 0; i < nlines; i++) printf("%s\r\n", lines[i]);
+    for (int i = 0; i < nlines; i++) row("", "%s", lines[i]);
     for (int i = 0; i < ntasks; i++) report("working", NULL, NULL, tasks[i][0], tasks[i][1]);
     if (dialog[0]) {
-        printf("\r\n");
-        printf("\xe2\x94\x80");  // the rule, made of U+2500
-        for (int i = 1; i < 60; i++) printf("\xe2\x94\x80");
-        printf("\r\n %s\r\n\r\n", dialog);
-        for (int i = 0; i < nbody; i++) printf("   %s\r\n", body[i]);
-        if (nbody) printf("\r\n");
-        if (question[0]) printf(" %s\r\n", question);
+        // The rule, made of U+2500, goes up to the side panel.
+        char rule[PANEL_COLUMN * 3 + 1] = "";
+        for (int i = 0; i < (panel[0] ? PANEL_COLUMN : 60); i++) strcat(rule, "\xe2\x94\x80");
+        row("", "");
+        row("", "%s", rule);
+        row("", " %s", dialog);
+        row("", "");
+        for (int i = 0; i < nbody; i++) row("", "   %s", body[i]);
+        if (nbody) row("", "");
+        if (question[0]) row("", " %s", question);
         for (int i = 0; i < nchoices; i++)
-            printf(" %s %d. %s\r\n", i ? " " : "\xe2\x9d\xaf", i + 1, choices[i]);
-        printf("\r\n Esc to cancel\r\n");
+            row("", " %s %d. %s", i ? " " : "\xe2\x9d\xaf", i + 1, choices[i]);
+        row(panel, "");
+        row("", " Esc to cancel");
         report("blocked", kind[0] ? kind : "permission", msg[0] ? msg : "permission prompt", NULL,
                NULL);
     } else {
@@ -248,7 +280,7 @@ int main(int argc, char **argv) {
             logf_line("answered %s %s", number, choices[k]);
             // Clear the screen, so the dialog is gone from it.
             printf("\033[2J\033[H");
-            for (int i = 0; i < nlines; i++) printf("%s\r\n", lines[i]);
+            for (int i = 0; i < nlines; i++) row("", "%s", lines[i]);
             printf("\r\n  \xe2\x8e\xbf  %s\r\n\r\n \xe2\x97\x8f Working\xe2\x80\xa6\r\n", choices[k]);
             dialog[0] = 0;
             report("working", NULL, "Running the command", NULL, NULL);
