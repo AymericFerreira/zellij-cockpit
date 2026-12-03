@@ -38,13 +38,13 @@ jobs:
         with:
           tool: just
 
-      # The fonts of demo/common/settings.tape, so a clip recorded here looks
-      # like one recorded on a desktop.
+      # The fonts of demo/common/settings.tape and of the captions, so a clip
+      # recorded here looks like one recorded on a desktop.
       - name: Install tmux, ffmpeg, jq and the fonts
         run: |
           sudo apt-get update
           sudo apt-get install -y tmux ffmpeg jq \
-            fonts-jetbrains-mono fonts-dejavu-core fonts-noto-color-emoji
+            fonts-jetbrains-mono fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji
 
       - uses: ./.github/actions/zellij
 
@@ -76,7 +76,7 @@ jobs:
           name: demo-video
           path: |
             demo/out/clips/
-            demo/out/zellij-cockpit-features.*
+            demo/out/zellij-cockpit-features.mp4
           if-no-files-found: ignore
 
       - name: Attach the video to the release
@@ -86,7 +86,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: >-
           gh release upload "$TAG" --clobber --repo "$GITHUB_REPOSITORY"
-          demo/out/zellij-cockpit-features.mp4 demo/out/zellij-cockpit-features.webm
+          demo/out/zellij-cockpit-features.mp4
 
       # The README shows the GIFs from the media branch. The branch holds one
       # commit, replaced on each release, so old GIFs never pile up in the

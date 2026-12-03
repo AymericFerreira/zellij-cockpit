@@ -5,17 +5,30 @@
     record.py NAME ...     record only these clips, without the join
 
 Each clip is one tape in demo/tapes/. clips.txt says which clips the video
-shows, in which order, and the title shown before each one. Each tape starts
-its own fresh demo, so clips never depend on each other.
+shows, and in which order. Everything else about a clip is in its tape:
 
-For each clip, demo/out/clips/ gets an mp4 for the video, a GIF for the
-README, and a txt of the screen text after each step of the tape. The txt
-is scanned for real names: the user, the host, the home folder, this
-checkout's path, the git name and email, and the GitHub owner. A clip that
-shows one fails.
+    # Title: Attention on every tab           the title card, large
+    # About: See which agent needs you, ...   one sentence under it
+    Env CAPTION "Press Alt t to open the tree"
+                    a caption from now on, under the terminal
+    Env KEY "Click"   the badge of the next key, for a key a viewer must
+                    not see as such: Ctrl+] plays a cue
+    Env CUE "click ashgrove-docs"
+                    what the next Ctrl+] does, see `run.py demo cue`
 
-The joined video is demo/out/zellij-cockpit-features.mp4, and a webm of it.
-Before each clip, it shows a title card made with ffmpeg.
+The key badges come from the keys the tape presses. vhs prints each step
+of a tape when it starts it. This script stamps each printed line with the
+time, so the captions and the badges show when their step runs. A `Wait`
+takes as long as it takes, and the times still match.
+
+For each clip, demo/out/clips/ gets:
+    NAME.mp4   the title card, then the clip with captions and key badges
+    NAME.gif   the clip alone, smaller, for the README
+    NAME.txt   the screen text after each step, scanned for real names:
+               the user, the host, the home folder, this checkout's path,
+               the git name and email, and the GitHub owner.
+
+The joined video is demo/out/zellij-cockpit-features.mp4.
 
 Needs vhs, ttyd, ffmpeg and fc-match on PATH, plus what `just e2e` needs.
 """
@@ -23,12 +36,15 @@ Needs vhs, ttyd, ffmpeg and fc-match on PATH, plus what `just e2e` needs.
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -36,7 +52,8 @@ REPO = HERE.parent
 RUN = REPO / "tests" / "e2e" / "run.py"
 OUT = HERE / "out"
 CLIPS = OUT / "clips"
-VIDEO = OUT / "zellij-cockpit-features"
+WORK = OUT / "work"
+VIDEO = OUT / "zellij-cockpit-features.mp4"
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(REPO / "tests" / "e2e"))
@@ -45,24 +62,45 @@ import kit
 
 # A clip that takes longer than this has a stuck step.
 CLIP_TIMEOUT = 300
-# The title cards use the colors of the vhs theme in common/settings.tape,
-# Catppuccin Mocha: its background, text and dim text.
-CARD_BG = "0x1e1e2e"
-CARD_FG = "0xcdd6f4"
-CARD_DIM = "0x7f849c"
-CARD_FONT = "JetBrains Mono:bold"
-CARD_SECONDS = 2.2
+# The frame of every clip. vhs draws the terminal window on the backdrop,
+# with the size of common/settings.tape. The strip under it holds the
+# captions and the key badges, so they never cover the terminal.
+WIDTH, HEIGHT = 1920, 1080
 FPS = 30
+BACKDROP = "0x141518"
+TEXT = "0xe6e6e6"
+DIM = "0x8b9096"
+BADGE = "0x2c3036"
+SANS = "Noto Sans"
+MONO = "JetBrains Mono"
+CARD_SECONDS = 3.0
 INTRO = (
     "zellij-cockpit",
-    "A top bar and a session tree for coding agents in zellij",
+    "A top bar and a session tree for your coding agents in zellij",
 )
+# How long a key badge stays, at least, after its key.
+BADGE_SECONDS = 1.4
+# The names of the keys vhs prints, as a badge shows them.
+KEY_NAMES = {
+    "Enter": "Enter",
+    "Escape": "Esc",
+    "Backspace": "⌫",
+    "Tab": "Tab",
+    "Space": "Space",
+    "Up": "↑",
+    "Down": "↓",
+    "Left": "←",
+    "Right": "→",
+    "PageUp": "PgUp",
+    "PageDown": "PgDn",
+}
 
 
 @dataclass
 class Clip:
     name: str
-    title: str
+    title: str = ""
+    about: str = ""
 
     @property
     def tape(self) -> Path:
@@ -71,20 +109,33 @@ class Clip:
     def out(self, ext: str) -> Path:
         return CLIPS / f"{self.name}.{ext}"
 
+    def work(self, ext: str) -> Path:
+        return WORK / f"{self.name}.{ext}"
+
+
+@dataclass
+class Overlay:
+    """A text drawn from `start` to `end`, in seconds of the clip."""
+
+    text: str
+    start: float
+    end: float
+
+
+@dataclass
+class Notes:
+    captions: list[Overlay] = field(default_factory=list)
+    keys: list[Overlay] = field(default_factory=list)
+
 
 def read_clips() -> list[Clip]:
     """The clips of clips.txt, in order. Every tape must be listed, so a
     feature you remove cannot leave its tape behind."""
-    clips = []
-    for n, line in enumerate((HERE / "clips.txt").read_text().splitlines(), 1):
+    names = []
+    for line in (HERE / "clips.txt").read_text().splitlines():
         line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        name, _, title = line.partition(" ")
-        if not title.strip():
-            raise SystemExit(f"clips.txt:{n}: no title after {name!r}")
-        clips.append(Clip(name, title.strip()))
-    names = [c.name for c in clips]
+        if line and not line.startswith("#"):
+            names.append(line.split()[0])
     missing = [n for n in names if not (HERE / "tapes" / f"{n}.tape").exists()]
     if missing:
         raise SystemExit(f"clips.txt names tapes that do not exist: {missing}")
@@ -95,6 +146,17 @@ def read_clips() -> list[Clip]:
         raise SystemExit(f"tapes not in clips.txt: {unlisted}. List or delete them.")
     if len(set(names)) != len(names):
         raise SystemExit("clips.txt names a tape twice")
+    clips = []
+    for name in names:
+        clip = Clip(name)
+        for line in clip.tape.read_text().splitlines():
+            if line.startswith("# Title:"):
+                clip.title = line.split(":", 1)[1].strip()
+            elif line.startswith("# About:"):
+                clip.about = line.split(":", 1)[1].strip()
+        if not clip.title or not clip.about:
+            raise SystemExit(f"{clip.tape}: needs a '# Title:' and an '# About:' line")
+        clips.append(clip)
     return clips
 
 
@@ -111,42 +173,100 @@ def need_tools() -> None:
         )
 
 
-def vhs_env() -> dict[str, str]:
+def font(family: str, bold: bool = False) -> str:
+    """The font file of `family`. fc-match always answers, with another
+    font when the family is missing: fail then, the look would change."""
+    out = subprocess.run(
+        ["fc-match", "-f", "%{family}|%{file}", f"{family}:bold" if bold else family],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    found, _, path = out.partition("|")
+    # JetBrains Mono also comes as "JetBrainsMono Nerd Font".
+    squash = family.replace(" ", "").lower()
+    if squash not in found.replace(" ", "").lower():
+        raise SystemExit(f"font {family!r} is not installed: fc-match gave {found!r}")
+    return path
+
+
+def vhs_env(cues: Path) -> dict[str, str]:
     """The environment of the shell vhs starts. Nothing of the zellij or
     tmux session you run this from must reach the demo. ZELLIJ_BIN stays:
     it names the zellij the demo runs."""
-    return {
+    env = {
         k: v
         for k, v in os.environ.items()
         if k == "ZELLIJ_BIN"
         or not (k.startswith("ZELLIJ") or k in {"TMUX", "TMUX_PANE"})
     }
+    env["DEMO_CUES"] = str(cues)
+    return env
+
+
+def expand(tape: Path) -> list[str]:
+    """The lines of `tape`, with each `Source` replaced by the lines of its
+    tape, as vhs runs them. Paths are from the repo, where vhs runs."""
+    lines = []
+    for line in tape.read_text().splitlines():
+        found = re.match(r"\s*Source\s+(\S+)", line)
+        if found:
+            lines += expand(REPO / found.group(1).strip('"'))
+        else:
+            lines.append(line)
+    return lines
+
+
+def env_value(line: str, name: str) -> str | None:
+    """The value of `Env NAME "value"` in a tape line."""
+    found = re.match(rf'\s*Env\s+{name}\s+"(.*)"\s*$', line)
+    return found.group(1) if found else None
 
 
 def record(clip: Clip) -> str | None:
     """Record one clip. Returns why it failed, or None."""
-    for ext in ["mp4", "gif", "txt"]:
-        clip.out(ext).unlink(missing_ok=True)
-    tape = OUT / "tapes" / f"{clip.name}.tape"
-    tape.parent.mkdir(parents=True, exist_ok=True)
-    # vhs writes a txt only for an Output line in the tape, not for -o.
-    # Paths from the repo, where vhs runs: an absolute path does not parse.
-    outputs = "".join(
-        f'Output "{clip.out(ext).relative_to(REPO)}"\n' for ext in ["mp4", "gif", "txt"]
+    for path in [clip.out("mp4"), clip.out("gif"), clip.out("txt")]:
+        path.unlink(missing_ok=True)
+    lines = expand(clip.tape)
+    cues = clip.work("cues")
+    cues.write_text(
+        "".join(f"{v}\n" for v in (env_value(l, "CUE") for l in lines) if v)
     )
-    tape.write_text(outputs + clip.tape.read_text())
+    raw = clip.work("mp4")
+    raw.unlink(missing_ok=True)
+    tape = clip.work("tape")
+    # Paths from the repo, where vhs runs: an absolute path does not parse.
+    # vhs writes a txt only for an Output line, not for -o.
+    outputs = [
+        f'Output "{raw.relative_to(REPO)}"',
+        f'Output "{clip.out("txt").relative_to(REPO)}"',
+    ]
+    tape.write_text("\n".join(outputs + lines) + "\n")
+    stamped: list[tuple[float, str]] = []
     try:
-        out = subprocess.run(
-            ["vhs", "-q", str(tape)],
+        proc = subprocess.Popen(
+            ["vhs", str(tape)],
             cwd=REPO,
-            env=vhs_env(),
-            capture_output=True,
+            env=vhs_env(cues),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
-            timeout=CLIP_TIMEOUT,
-            check=False,
+            bufsize=1,
         )
-    except subprocess.TimeoutExpired:
-        return f"vhs ran for more than {CLIP_TIMEOUT}s"
+        started = time.monotonic()
+
+        def read() -> None:
+            for line in proc.stdout:
+                stamped.append((time.monotonic() - started, line.rstrip("\n")))
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        try:
+            code = proc.wait(timeout=CLIP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            return f"vhs ran for more than {CLIP_TIMEOUT}s"
+        reader.join(5)
     finally:
         # The tape stops the demo itself. This is for a tape that failed.
         subprocess.run(
@@ -154,13 +274,76 @@ def record(clip: Clip) -> str | None:
             capture_output=True,
             check=False,
         )
-    if out.returncode != 0:
-        lines = (out.stdout + out.stderr).strip().splitlines()
-        return "vhs failed:\n" + "\n".join(lines[-30:])
-    for ext in ["mp4", "gif", "txt"]:
-        if not clip.out(ext).exists():
-            return f"vhs wrote no {ext}"
-    return scan(clip)
+    clip.work("log").write_text("".join(f"{t:8.3f} {l}\n" for t, l in stamped))
+    if code != 0:
+        return "vhs failed:\n" + "\n".join(l for _, l in stamped[-30:])
+    for path in [raw, clip.out("txt")]:
+        if not path.exists():
+            return f"vhs wrote no {path.name}"
+    error = scan(clip)
+    if error:
+        return error
+    notes = timeline(stamped, seconds(raw))
+    finish(clip, raw, notes)
+    return None
+
+
+def timeline(stamped: list[tuple[float, str]], length: float) -> Notes:
+    """The captions and key badges, in seconds of the clip, from the steps
+    vhs printed. The clip runs from the first Show to the last Hide."""
+    steps = [(t, l.strip()) for t, l in stamped]
+    show = next(t for t, l in steps if l == "Show")
+    hide = max((t for t, l in steps if l == "Hide" and t > show), default=None)
+    if hide is None:
+        hide = show + length
+    # Video time can run a little slower than the clock: scale to match.
+    scale = length / (hide - show) if hide > show else 1.0
+    notes = Notes()
+    label = None
+    for t, line in steps:
+        if not show <= t < hide:
+            continue
+        at = (t - show) * scale
+        caption = re.match(r"Env CAPTION=(.*)", line)
+        key = re.match(r"Env KEY=(.*)", line)
+        if caption:
+            notes.captions.append(Overlay(caption.group(1), at, length))
+            continue
+        if key:
+            label = key.group(1)
+            continue
+        text = badge(line)
+        if text is None:
+            continue
+        if label is not None:
+            text, label = label, None
+        elif text == "Ctrl ]":
+            # A cue, not a key a person presses.
+            continue
+        if not text:
+            continue
+        typed = len(line) - len("Type ") if line.startswith("Type ") else 0
+        end = at + max(BADGE_SECONDS, typed * 0.12 + 1.0)
+        notes.keys.append(Overlay(text, at, end))
+    # Each one ends where the next one starts.
+    for items in [notes.captions, notes.keys]:
+        for a, b in itertools.pairwise(items):
+            a.end = min(a.end, b.start)
+    return notes
+
+
+def badge(line: str) -> str | None:
+    """The badge of a key step vhs printed, or None for another step."""
+    if line.startswith("Type "):
+        return line[len("Type ") :]
+    found = re.match(r"(Ctrl|Alt|Shift)((?: \S+)+)$", line)
+    if found:
+        return f"{found.group(1)} {found.group(2).strip()}"
+    found = re.match(r"(\w+) (\d+)$", line)
+    if found and found.group(1) in KEY_NAMES:
+        name, count = KEY_NAMES[found.group(1)], int(found.group(2))
+        return name if count == 1 else f"{name} ×{count}"
+    return None
 
 
 def scan(clip: Clip) -> str | None:
@@ -199,42 +382,57 @@ def seconds(path: Path) -> float:
 def ffmpeg(*args: str) -> None:
     subprocess.run(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args],
-        cwd=OUT,
+        cwd=WORK,
         check=True,
     )
 
 
-def card(name: str, small: str, big: str, size: str) -> Path:
-    """A title card: a small line, a big line, centered, fading in and out.
-    The text goes through files, so no character needs escaping."""
-    font = subprocess.run(
-        ["fc-match", "-f", "%{file}", CARD_FONT],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    cards = OUT / "cards"
-    cards.mkdir(exist_ok=True)
-    (cards / f"{name}.small.txt").write_text(small)
-    (cards / f"{name}.big.txt").write_text(big)
-    out = cards / f"{name}.mp4"
-    text = (
-        f"drawtext=fontfile='{font}':expansion=none:textfile=cards/{name}.{{part}}.txt"
-        ":x=(w-text_w)/2:fontcolor={color}:fontsize={px}:y={y}"
-    )
-    fade = CARD_SECONDS - 0.3
+def text_file(name: str, text: str) -> str:
+    """Write `text` for drawtext's textfile, so no character needs
+    escaping. Returns its path from WORK, where ffmpeg runs."""
+    path = WORK / "text" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return str(path.relative_to(WORK))
+
+
+def drawtext(file: str, **opts: str | int) -> str:
+    args = [f"textfile={file}", "expansion=none"]
+    args += [f"{k}={v}" for k, v in opts.items()]
+    return "drawtext=" + ":".join(args)
+
+
+def card(name: str, title: str, about: str) -> Path:
+    """A title card: the title large, one sentence under it, fading in
+    and out on the backdrop."""
+    out = WORK / f"card-{name}.mp4"
+    fade = CARD_SECONDS - 0.4
     ffmpeg(
         "-f",
         "lavfi",
         "-i",
-        f"color=c={CARD_BG}:s={size}:r={FPS}:d={CARD_SECONDS}",
+        f"color=c={BACKDROP}:s={WIDTH}x{HEIGHT}:r={FPS}:d={CARD_SECONDS}",
         "-vf",
         ",".join(
             [
-                text.format(part="small", color=CARD_DIM, px=30, y="h/2-70"),
-                text.format(part="big", color=CARD_FG, px=46, y="h/2"),
-                "fade=t=in:st=0:d=0.3",
-                f"fade=t=out:st={fade}:d=0.3",
+                drawtext(
+                    text_file(f"{name}.title", title),
+                    fontfile=f"'{font(SANS, bold=True)}'",
+                    fontsize=76,
+                    fontcolor=TEXT,
+                    x="(w-text_w)/2",
+                    y="h/2-text_h-14",
+                ),
+                drawtext(
+                    text_file(f"{name}.about", about),
+                    fontfile=f"'{font(SANS)}'",
+                    fontsize=38,
+                    fontcolor=DIM,
+                    x="(w-text_w)/2",
+                    y="h/2+30",
+                ),
+                "fade=t=in:st=0:d=0.4",
+                f"fade=t=out:st={fade}:d=0.4",
                 "format=yuv420p",
             ]
         ),
@@ -242,62 +440,92 @@ def card(name: str, small: str, big: str, size: str) -> Path:
         "libx264",
         "-crf",
         "18",
-        str(out.relative_to(OUT)),
+        out.name,
     )
     return out
 
 
-def join(clips: list[Clip]) -> None:
-    """The intro card, then a title card and the clip for each clip."""
-    first = clips[0].out("mp4")
-    size = f"{probe(first, 'stream=width')}x{probe(first, 'stream=height')}"
-    parts = [card("intro", INTRO[0], INTRO[1], size)]
-    for clip in clips:
-        parts.append(card(clip.name, "zellij-cockpit", clip.title, size))
-        parts.append(clip.out("mp4"))
+def finish(clip: Clip, raw: Path, notes: Notes) -> None:
+    """The clip with its captions and key badges, under the terminal, then
+    the final mp4 with the title card first, and the GIF without it."""
+    w, h = int(probe(raw, "stream=width")), int(probe(raw, "stream=height"))
+    if w != WIDTH or h > HEIGHT:
+        raise SystemExit(f"{raw}: {w}x{h} does not fit {WIDTH}x{HEIGHT}")
+    # The strip under the terminal: captions on the left, keys on the right.
+    middle = h + (HEIGHT - h) // 2
+    filters = [f"pad={WIDTH}:{HEIGHT}:0:0:color={BACKDROP}"]
+    for i, c in enumerate(notes.captions):
+        filters.append(
+            drawtext(
+                text_file(f"{clip.name}.caption{i}", c.text),
+                fontfile=f"'{font(SANS)}'",
+                fontsize=38,
+                fontcolor=TEXT,
+                x=64,
+                y=f"{middle}-text_h/2",
+                enable=f"'between(t,{c.start:.3f},{c.end:.3f})'",
+            )
+        )
+    for i, k in enumerate(notes.keys):
+        filters.append(
+            drawtext(
+                text_file(f"{clip.name}.key{i}", k.text),
+                fontfile=f"'{font(MONO, bold=True)}'",
+                fontsize=34,
+                fontcolor=TEXT,
+                box=1,
+                boxcolor=BADGE,
+                boxborderw=18,
+                x="w-text_w-82",
+                y=f"{middle}-text_h/2",
+                enable=f"'between(t,{k.start:.3f},{k.end:.3f})'",
+            )
+        )
+    filters += [f"fps={FPS}", "format=yuv420p"]
+    body = clip.work("body.mp4")
+    ffmpeg(
+        "-i",
+        str(raw),
+        "-vf",
+        ",".join(filters),
+        "-c:v",
+        "libx264",
+        "-crf",
+        "20",
+        body.name,
+    )
+    head = card(clip.name, clip.title, clip.about)
+    concat([head, body], clip.out("mp4"))
+    ffmpeg(
+        "-i",
+        body.name,
+        "-vf",
+        "fps=15,scale=1280:-2:flags=lanczos,split[a][b];"
+        "[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=none",
+        str(clip.out("gif")),
+    )
+
+
+def concat(parts: list[Path], out: Path) -> None:
     inputs = []
     for p in parts:
         inputs += ["-i", str(p)]
-    # The same frame rate, size and pixel format for every part.
-    filters = [
-        f"[{i}:v]fps={FPS},scale={size.replace('x', ':')},setsar=1,format=yuv420p[v{i}]"
-        for i in range(len(parts))
-    ]
-    chain = "".join(f"[v{i}]" for i in range(len(parts)))
-    filters.append(f"{chain}concat=n={len(parts)}:v=1:a=0[out]")
-    mp4 = VIDEO.with_suffix(".mp4")
+    chain = "".join(f"[{i}:v]" for i in range(len(parts)))
     ffmpeg(
         *inputs,
         "-filter_complex",
-        ";".join(filters),
+        f"{chain}concat=n={len(parts)}:v=1:a=0[out]",
         "-map",
         "[out]",
         "-c:v",
         "libx264",
         "-crf",
-        "22",
+        "20",
         "-preset",
         "medium",
         "-movflags",
         "+faststart",
-        str(mp4),
-    )
-    ffmpeg(
-        "-i",
-        str(mp4),
-        "-c:v",
-        "libvpx-vp9",
-        "-crf",
-        "36",
-        "-b:v",
-        "0",
-        "-row-mt",
-        "1",
-        "-deadline",
-        "good",
-        "-cpu-used",
-        "5",
-        str(VIDEO.with_suffix(".webm")),
+        str(out),
     )
 
 
@@ -310,6 +538,8 @@ def main() -> int:
     # One line per clip as it ends, also in a CI log.
     sys.stdout.reconfigure(line_buffering=True)
     need_tools()
+    for family in [SANS, MONO]:
+        font(family)
     clips = read_clips()
     if args.names:
         unknown = [n for n in args.names if n not in {c.name for c in clips}]
@@ -320,6 +550,7 @@ def main() -> int:
     print("building the demo binaries")
     kit.build(wasm=True)
     CLIPS.mkdir(parents=True, exist_ok=True)
+    WORK.mkdir(parents=True, exist_ok=True)
     failed = []
     for clip in clips:
         started = time.monotonic()
@@ -340,12 +571,9 @@ def main() -> int:
     print(f"\n{len(clips)} clips in {CLIPS}")
     if args.names:
         return 0
-    join(clips)
-    mp4 = VIDEO.with_suffix(".mp4")
-    print(
-        f"video: {mp4} ({seconds(mp4):.0f}s, {mp4.stat().st_size // 1024} KB)"
-        f" and {VIDEO.with_suffix('.webm').name}"
-    )
+    intro = card("intro", *INTRO)
+    concat([intro, *(c.out("mp4") for c in clips)], VIDEO)
+    print(f"video: {VIDEO} ({seconds(VIDEO):.0f}s, {VIDEO.stat().st_size // 1024} KB)")
     return 0
 
 
