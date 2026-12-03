@@ -4,4 +4,14 @@
 # To remove one, delete both.
 attention
 usage
+pr-tags
+notify
+restart
 tree
+filter
+answer
+close
+new
+resume
+json
+setup

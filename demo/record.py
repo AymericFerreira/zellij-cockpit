@@ -10,20 +10,27 @@ shows, and in which order. Everything else about a clip is in its tape:
     # Title: Attention on every tab           the title card, large
     # About: See which agent needs you, ...   one sentence under it
     Env CAPTION "Press Alt t to open the tree"
-                    a caption from now on, under the terminal
-    Env KEY "Click"   the badge of the next key, for a key a viewer must
-                    not see as such: Ctrl+] plays a cue
+                    a caption from now on, in a pill over the terminal
+    Env ZOOM "tabs"
+                    zoom on an area until the next caption or zoom: a name
+                    of AREAS below, or "cells ROW COL ROW COL", the top-left
+                    and bottom-right cells. A negative number counts from
+                    the end: -1 is the last row or column.
+    Env PLACE "top" put the next caption at the top of the window. It goes
+                    there on its own when the zoom is on the lower half.
+    Env KEY "Click" the badge of the next key, for a key a viewer must not
+                    see as such: Ctrl+] plays a cue
     Env CUE "click ashgrove-docs"
                     what the next Ctrl+] does, see `run.py demo cue`
 
 The key badges come from the keys the tape presses. vhs prints each step
 of a tape when it starts it. This script stamps each printed line with the
-time, so the captions and the badges show when their step runs. A `Wait`
-takes as long as it takes, and the times still match.
+time, so the captions, the zooms and the badges come when their step runs.
+A `Wait` takes as long as it takes, and the times still match.
 
 For each clip, demo/out/clips/ gets:
-    NAME.mp4   the title card, then the clip with captions and key badges
-    NAME.gif   the clip alone, smaller, for the README
+    NAME.mp4   the title card, then the clip with captions, zooms and keys
+    NAME.gif   the clip without the card, smaller, for the README
     NAME.txt   the screen text after each step, scanned for real names:
                the user, the host, the home folder, this checkout's path,
                the git name and email, and the GitHub owner.
@@ -44,6 +51,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -62,15 +70,24 @@ import kit
 
 # A clip that takes longer than this has a stuck step.
 CLIP_TIMEOUT = 300
-# The frame of every clip. vhs draws the terminal window on the backdrop,
-# with the size of common/settings.tape. The strip under it holds the
-# captions and the key badges, so they never cover the terminal.
+# The frame of every clip, as common/settings.tape draws it: the terminal
+# is a window on the backdrop. INSET is the Margin plus the Padding there:
+# where the first cell starts.
 WIDTH, HEIGHT = 1920, 1080
+INSET = 48 + 22
 FPS = 30
 BACKDROP = "0x141518"
 TEXT = "0xe6e6e6"
 DIM = "0x8b9096"
-BADGE = "0x2c3036"
+# The caption pill: dark, a little see-through, over the terminal.
+PILL = (1500, 84)
+PILL_COLOR = (14, 15, 17)
+PILL_ALPHA = 0.88
+# The pill sits this far from the top or the bottom of the frame. A zoom
+# keeps its area out of that band.
+PILL_GAP = 26
+PILL_BAND = INSET + PILL_GAP + 84 + 20
+KEY_COLOR = "0xa1c281"
 SANS = "Noto Sans"
 MONO = "JetBrains Mono"
 CARD_SECONDS = 3.0
@@ -78,8 +95,15 @@ INTRO = (
     "zellij-cockpit",
     "A top bar and a session tree for your coding agents in zellij",
 )
+# Typed text longer than this gets no badge.
+LONGEST_TYPED = 24
 # How long a key badge stays, at least, after its key.
 BADGE_SECONDS = 1.4
+# A zoom eases in and out over this time, and goes no closer than ZOOM_MAX.
+EASE_SECONDS = 0.5
+ZOOM_MAX = 2.0
+# Room around a zoomed area, in pixels of the frame.
+ZOOM_ROOM = 70
 # The names of the keys vhs prints, as a badge shows them.
 KEY_NAMES = {
     "Enter": "Enter",
@@ -93,6 +117,23 @@ KEY_NAMES = {
     "Right": "→",
     "PageUp": "PgUp",
     "PageDown": "PgDn",
+}
+# Areas a tape can zoom on, by name: (top row, left column, bottom row,
+# right column), from the terminal's columns C and rows R. The tree opens at
+# 5% from the top left, 90% wide and high, with the preview on its right.
+AREAS: dict[str, Callable[[int, int], tuple[int, int, int, int]]] = {
+    "bar": lambda c, r: (0, 0, 0, c - 1),
+    "tabs": lambda c, r: (0, 0, 0, 72),
+    "usage": lambda c, r: (0, c - 78, 0, c - 1),
+    "left-frame": lambda c, r: (1, 0, 2, c // 2 - 30),
+    "right-frame": lambda c, r: (1, c // 2, 2, c - 30),
+    "left-pane": lambda c, r: (1, 0, r // 2, c // 2),
+    "right-pane": lambda c, r: (1, c // 2, r - 1, c - 1),
+    "tree": lambda c, r: (2, c // 20, r // 2, c // 2),
+    "popup-top": lambda c, r: (2, c // 20, 12, c - c // 20),
+    "preview": lambda c, r: (r // 2, c // 2 + 1, r - 4, c - c // 20),
+    "footer": lambda c, r: (r - 5, c // 20, r - 2, c - c // 20),
+    "shell": lambda c, r: (0, 0, 20, c * 2 // 3),
 }
 
 
@@ -115,17 +156,71 @@ class Clip:
 
 @dataclass
 class Overlay:
-    """A text drawn from `start` to `end`, in seconds of the clip."""
+    """A text drawn from `start` to `end`, in seconds of the clip, at the
+    top of the window or at its bottom."""
 
     text: str
     start: float
     end: float
+    top: bool = False
+
+
+@dataclass
+class Zoom:
+    """A zoom on the frame point (x, y), `scale` times, from `start` to
+    `end`, easing in after `start` and out after `end`. The point shows at
+    (sx, sy) of the frame: the middle of the room the caption leaves."""
+
+    x: float
+    y: float
+    scale: float
+    start: float
+    end: float
+    sx: float
+    sy: float
 
 
 @dataclass
 class Notes:
     captions: list[Overlay] = field(default_factory=list)
     keys: list[Overlay] = field(default_factory=list)
+    zooms: list[Zoom] = field(default_factory=list)
+
+
+@dataclass
+class Grid:
+    """Where the terminal cells are in the frame."""
+
+    cols: int
+    rows: int
+
+    @property
+    def cell(self) -> tuple[float, float]:
+        return (
+            (WIDTH - 2 * INSET) / self.cols,
+            (HEIGHT - 2 * INSET) / self.rows,
+        )
+
+    def area(self, spec: str) -> tuple[float, float, float, float]:
+        """The frame rectangle (x1, y1, x2, y2) of a ZOOM value."""
+        words = spec.split()
+        if words and words[0] == "cells" and len(words) == 5:
+            r1, c1, r2, c2 = (int(w) for w in words[1:])
+        elif spec in AREAS:
+            r1, c1, r2, c2 = AREAS[spec](self.cols, self.rows)
+        else:
+            raise SystemExit(
+                f"ZOOM {spec!r}: use 'cells R1 C1 R2 C2' or one of {sorted(AREAS)}"
+            )
+        r1, r2 = (r % self.rows for r in (r1, r2))
+        c1, c2 = (c % self.cols for c in (c1, c2))
+        cw, ch = self.cell
+        return (
+            INSET + c1 * cw,
+            INSET + r1 * ch,
+            INSET + (c2 + 1) * cw,
+            INSET + (r2 + 1) * ch,
+        )
 
 
 def read_clips() -> list[Clip]:
@@ -283,14 +378,27 @@ def record(clip: Clip) -> str | None:
     error = scan(clip)
     if error:
         return error
-    notes = timeline(stamped, seconds(raw))
+    notes = timeline(stamped, seconds(raw), grid(clip))
     finish(clip, raw, notes)
     return None
 
 
-def timeline(stamped: list[tuple[float, str]], length: float) -> Notes:
-    """The captions and key badges, in seconds of the clip, from the steps
-    vhs printed. The clip runs from the first Show to the last Hide."""
+def grid(clip: Clip) -> Grid:
+    """The columns and rows of the terminal, from the screen text: the bar
+    fills the first row, and each screen has one line per row."""
+    screens = [
+        s.strip("\n").split("\n")
+        for s in clip.out("txt").read_text().split("─" * 80)
+        if s.strip()
+    ]
+    cols = max(len(s[0]) for s in screens)
+    rows = max(len(s) for s in screens)
+    return Grid(cols, rows)
+
+
+def timeline(stamped: list[tuple[float, str]], length: float, cells: Grid) -> Notes:
+    """The captions, zooms and key badges, in seconds of the clip, from the
+    steps vhs printed. The clip runs from the first Show to the last Hide."""
     steps = [(t, l.strip()) for t, l in stamped]
     show = next(t for t, l in steps if l == "Show")
     hide = max((t for t, l in steps if l == "Hide" and t > show), default=None)
@@ -300,17 +408,43 @@ def timeline(stamped: list[tuple[float, str]], length: float) -> Notes:
     scale = length / (hide - show) if hide > show else 1.0
     notes = Notes()
     label = None
+    place_top = False
     for t, line in steps:
         if not show <= t < hide:
             continue
         at = (t - show) * scale
-        caption = re.match(r"Env CAPTION=(.*)", line)
-        key = re.match(r"Env KEY=(.*)", line)
-        if caption:
-            notes.captions.append(Overlay(caption.group(1), at, length))
-            continue
-        if key:
-            label = key.group(1)
+        value = re.match(r"Env (\w+)=(.*)", line)
+        if value:
+            name, text = value.groups()
+            if name == "CAPTION":
+                notes.captions.append(Overlay(text, at, length, place_top))
+                place_top = False
+                # A zoom lasts until the next caption.
+                if notes.zooms and notes.zooms[-1].end > at:
+                    notes.zooms[-1].end = at
+            elif name == "ZOOM":
+                if notes.zooms and notes.zooms[-1].end > at:
+                    notes.zooms[-1].end = at
+                if text:
+                    area = cells.area(text)
+                    # The caption of this step goes where it hides nothing:
+                    # at the top when the area is on the lower half.
+                    caption = None
+                    if notes.captions and abs(notes.captions[-1].start - at) < 0.05:
+                        caption = notes.captions[-1]
+                        if (area[1] + area[3]) / 2 > HEIGHT * 0.55:
+                            caption.top = True
+                    elif notes.captions:
+                        # A zoom later in the step keeps the pill where it is.
+                        caption = notes.captions[-1]
+                    top = caption.top if caption else False
+                    zoom = zoom_on(area, at, length, top)
+                    if zoom:
+                        notes.zooms.append(zoom)
+            elif name == "PLACE":
+                place_top = text == "top"
+            elif name == "KEY":
+                label = text
             continue
         text = badge(line)
         if text is None:
@@ -322,20 +456,44 @@ def timeline(stamped: list[tuple[float, str]], length: float) -> Notes:
             continue
         if not text:
             continue
-        typed = len(line) - len("Type ") if line.startswith("Type ") else 0
+        typed = len(text) if line.startswith("Type") else 0
         end = at + max(BADGE_SECONDS, typed * 0.12 + 1.0)
         notes.keys.append(Overlay(text, at, end))
     # Each one ends where the next one starts.
     for items in [notes.captions, notes.keys]:
         for a, b in itertools.pairwise(items):
             a.end = min(a.end, b.start)
+    # A key shows in the pill of the caption it comes with.
+    for k in notes.keys:
+        now = [c for c in notes.captions if c.start <= k.start + 0.05]
+        k.top = now[-1].top if now else False
     return notes
+
+
+def zoom_on(
+    area: tuple[float, float, float, float], at: float, end: float, top: bool
+) -> Zoom | None:
+    """Fit `area` in the part of the frame the caption pill leaves free."""
+    x1, y1, x2, y2 = area
+    room = HEIGHT - PILL_BAND
+    scale = min(
+        ZOOM_MAX,
+        WIDTH / (x2 - x1 + 2 * ZOOM_ROOM),
+        room / (y2 - y1 + 2 * ZOOM_ROOM),
+    )
+    if scale < 1.1:
+        return None
+    sy = PILL_BAND + room / 2 if top else room / 2
+    return Zoom((x1 + x2) / 2, (y1 + y2) / 2, scale, at, end, WIDTH / 2, sy)
 
 
 def badge(line: str) -> str | None:
     """The badge of a key step vhs printed, or None for another step."""
-    if line.startswith("Type "):
-        return line[len("Type ") :]
+    found = re.match(r"Type(?:@\S+)? (.*)", line)
+    if found:
+        # A long command shows on screen as it is typed: no badge.
+        text = found.group(1)
+        return text if len(text) <= LONGEST_TYPED else ""
     found = re.match(r"(Ctrl|Alt|Shift)((?: \S+)+)$", line)
     if found:
         return f"{found.group(1)} {found.group(2).strip()}"
@@ -445,49 +603,133 @@ def card(name: str, title: str, about: str) -> Path:
     return out
 
 
+def pill() -> Path:
+    """The caption pill: a rounded dark rectangle, a little see-through,
+    with smooth edges."""
+    out = WORK / "pill.png"
+    w, h = PILL
+    r = h / 2
+    # How far a pixel is outside the rounded rectangle: <= 0 inside.
+    dx = f"max(max({r}-X,X-({w - 1}-{r})),0)"
+    dy = f"max(max({r}-Y,Y-({h - 1}-{r})),0)"
+    edge = f"(hypot({dx},{dy})-{r - 0.5})"
+    alpha = f"{255 * PILL_ALPHA}*clip(1-{edge},0,1)"
+    red, green, blue = PILL_COLOR
+    ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c=black:s={w}x{h},format=rgba",
+        "-vf",
+        f"geq=r={red}:g={green}:b={blue}:a='{alpha}'",
+        "-frames:v",
+        "1",
+        out.name,
+    )
+    return out
+
+
+def zoom_filters(zooms: list[Zoom]) -> list[str]:
+    """Scale the frame up, then crop it back to its size around the zoom
+    point. The scale and the point ease in and out, so the camera glides.
+    One expression of the time for each, built from the zooms."""
+    if not zooms:
+        return []
+
+    def eased(z: Zoom) -> str:
+        d = EASE_SECONDS
+        up = f"(t-{z.start:.3f})/{d}"
+        down = f"1-(t-{z.end:.3f})/{d}"
+        smooth = "({u})*({u})*(3-2*({u}))"
+        return (
+            f"if(lt(t,{z.start:.3f}),0,"
+            f"if(lt(t,{z.start + d:.3f}),{smooth.format(u=up)},"
+            f"if(lt(t,{z.end:.3f}),1,"
+            f"if(lt(t,{z.end + d:.3f}),{smooth.format(u=down)},0))))"
+        )
+
+    def glide(rest: float, values: list[tuple[float, Zoom]]) -> str:
+        """`rest` with no zoom, each zoom's value as it eases in."""
+        return f"{rest:.2f}" + "".join(
+            f"+({v - rest:.2f})*{eased(z)}" for v, z in values
+        )
+
+    scale = glide(1.0, [(z.scale, z) for z in zooms])
+    cx = glide(WIDTH / 2, [(z.x, z) for z in zooms])
+    cy = glide(HEIGHT / 2, [(z.y, z) for z in zooms])
+    sx = glide(WIDTH / 2, [(z.sx, z) for z in zooms])
+    sy = glide(HEIGHT / 2, [(z.sy, z) for z in zooms])
+    # The crop uses the scale the frame really got: in_w / WIDTH. The zoom
+    # point lands on (sx, sy) of the frame.
+    x = f"clip(({cx})*iw/{WIDTH}-({sx}),0,iw-{WIDTH})"
+    y = f"clip(({cy})*ih/{HEIGHT}-({sy}),0,ih-{HEIGHT})"
+    return [
+        (
+            f"scale=w='2*trunc({WIDTH}*({scale})/2)':h='2*trunc({HEIGHT}*({scale})/2)'"
+            ":eval=frame:flags=bicubic"
+        ),
+        f"crop={WIDTH}:{HEIGHT}:x='{x}':y='{y}'",
+    ]
+
+
 def finish(clip: Clip, raw: Path, notes: Notes) -> None:
-    """The clip with its captions and key badges, under the terminal, then
-    the final mp4 with the title card first, and the GIF without it."""
+    """The clip with its zooms, captions and key badges, then the final mp4
+    with the title card first, and the GIF without it."""
     w, h = int(probe(raw, "stream=width")), int(probe(raw, "stream=height"))
-    if w != WIDTH or h > HEIGHT:
-        raise SystemExit(f"{raw}: {w}x{h} does not fit {WIDTH}x{HEIGHT}")
-    # The strip under the terminal: captions on the left, keys on the right.
-    middle = h + (HEIGHT - h) // 2
-    filters = [f"pad={WIDTH}:{HEIGHT}:0:0:color={BACKDROP}"]
+    if (w, h) != (WIDTH, HEIGHT):
+        raise SystemExit(f"{raw}: {w}x{h}, not {WIDTH}x{HEIGHT}")
+    pw, ph = PILL
+    px = (WIDTH - pw) // 2
+    # Inside the window, clear of its edges.
+    ys = {False: HEIGHT - INSET - ph - PILL_GAP, True: INSET + PILL_GAP}
+    graph = [f"[0:v]{','.join([*zoom_filters(notes.zooms), 'format=yuv420p'])}[z]"]
+    last = "z"
+    for top in (False, True):
+        spans = [c for c in notes.captions if c.top == top]
+        if not spans:
+            continue
+        on = "+".join(f"between(t,{c.start:.3f},{c.end:.3f})" for c in spans)
+        out = f"p{int(top)}"
+        graph.append(f"[{last}][1:v]overlay={px}:{ys[top]}:enable='{on}'[{out}]")
+        last = out
+    texts = []
     for i, c in enumerate(notes.captions):
-        filters.append(
+        fade = f"min(1,(t-{c.start:.3f})/0.25)"
+        texts.append(
             drawtext(
                 text_file(f"{clip.name}.caption{i}", c.text),
                 fontfile=f"'{font(SANS)}'",
-                fontsize=38,
+                fontsize=36,
                 fontcolor=TEXT,
-                x=64,
-                y=f"{middle}-text_h/2",
+                alpha=f"'{fade}'",
+                x=px + 40,
+                y=f"{ys[c.top] + ph // 2}-text_h/2-4",
                 enable=f"'between(t,{c.start:.3f},{c.end:.3f})'",
             )
         )
     for i, k in enumerate(notes.keys):
-        filters.append(
+        texts.append(
             drawtext(
                 text_file(f"{clip.name}.key{i}", k.text),
                 fontfile=f"'{font(MONO, bold=True)}'",
-                fontsize=34,
-                fontcolor=TEXT,
-                box=1,
-                boxcolor=BADGE,
-                boxborderw=18,
-                x="w-text_w-82",
-                y=f"{middle}-text_h/2",
+                fontsize=32,
+                fontcolor=KEY_COLOR,
+                x=f"{px + pw - 40}-text_w",
+                y=f"{ys[k.top] + ph // 2}-text_h/2",
                 enable=f"'between(t,{k.start:.3f},{k.end:.3f})'",
             )
         )
-    filters += [f"fps={FPS}", "format=yuv420p"]
+    graph.append(f"[{last}]{','.join([*texts, f'fps={FPS}', 'format=yuv420p'])}[out]")
     body = clip.work("body.mp4")
     ffmpeg(
         "-i",
         str(raw),
-        "-vf",
-        ",".join(filters),
+        "-i",
+        pill().name,
+        "-filter_complex",
+        ";".join(graph),
+        "-map",
+        "[out]",
         "-c:v",
         "libx264",
         "-crf",
@@ -500,7 +742,7 @@ def finish(clip: Clip, raw: Path, notes: Notes) -> None:
         "-i",
         body.name,
         "-vf",
-        "fps=15,scale=1280:-2:flags=lanczos,split[a][b];"
+        "fps=12,scale=1024:-2:flags=lanczos,split[a][b];"
         "[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=none",
         str(clip.out("gif")),
     )
