@@ -176,6 +176,7 @@ class Scene:
     body: list[str] = field(default_factory=list)
     question: str = ""
     choices: list[str] = field(default_factory=list)
+    panel: str = ""
 
     def text(self) -> str:
         out = [f"title {self.title}", f"state {self.state}"]
@@ -191,6 +192,8 @@ class Scene:
             if self.question:
                 out.append(f"question {self.question}")
             out += [f"choice {c}" for c in self.choices]
+        if self.panel:
+            out.append(f"panel {self.panel}")
         return "\n".join(out) + "\n"
 
 

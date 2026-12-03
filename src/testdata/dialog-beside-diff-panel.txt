@@ -1,0 +1,56 @@
+                                                                                                                                                              │                                                         ✕
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+❯ /diff                                                                                                                                                       │
+  ⎿  Diff panel shown                                                                                                                                         │
+                                                                                                                                                              │
+❯ Run exactly this bash command and nothing else: mkdir -p /tmp/demo-project/build-output/scratch-dir/probe-dir                                               │
+                                                                                                                                                              │
+  Creating the probe-dir directory                                                                                                                            │
+  ⎿  $ mkdir -p /tmp/demo-project/build-output/scratch-dir/probe-dir                                                                                          │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │                 No changes this session
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+                                                                                                                                                              │
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+ Bash command                                                                                                                                                 │
+ Tip: auto mode handles these prompts for you — choose "switch to auto mode" below                                                                            │
+ Create the probe-dir directory                                                                                                                               │
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌│
+ mkdir -p /tmp/demo-project/build-output/scratch-dir/probe-dir                                                                                                │
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌│
+ Do you want to proceed?                                                                                                                                      │
+ ❯ 1. Yes                                                                                                                                                     │
+   2. Yes, and always allow access to /tmp/demo-project/build-output/scratch-dir from this project                                                            │
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you                                                                                  │
+   4. No                                                                                                                                                      │
+                                                                                                                                                              │+9 files edited before this session (show)
+ Esc to cancel · Tab to amend · ctrl+x r to report unwanted prompt                                                                                            │

@@ -34,6 +34,9 @@ import fixture
 import kit
 from scenarios import SCENARIOS, poke
 
+# The scenario names line up in one column.
+NAME_WIDTH = max(map(len, SCENARIOS))
+
 DEMO_ROOT = kit.TMP / "zc-demo"
 # Not a name a real session is likely to have.
 DEMO_SESSION = "zc-demo"
@@ -109,7 +112,7 @@ def run_tests(names: list[str], keep: bool) -> int:
         verdict = "PASS" if error is None else "FAIL"
         guard = f"guard {allowed} allowed, {blocked} blocked"
         print(
-            f"{verdict}  {name:<22} {took:5.1f}s  {guard}  {fn.__doc__.splitlines()[0]}"
+            f"{verdict}  {name:<{NAME_WIDTH}} {took:5.1f}s  {guard}  {fn.__doc__.splitlines()[0]}"
         )
         if error:
             print(f"      {error.strip()}")
@@ -502,7 +505,7 @@ def main() -> int:
     stop_on_signals()
     if args.list:
         for name, fn in SCENARIOS.items():
-            print(f"{name:<22} {fn.__doc__.splitlines()[0]}")
+            print(f"{name:<{NAME_WIDTH}} {fn.__doc__.splitlines()[0]}")
         return 0
     return run_tests(args.names, args.keep)
 
