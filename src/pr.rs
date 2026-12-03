@@ -135,6 +135,12 @@ impl Pr {
         known
     }
 
+    /// True when the last check said `✓ready`: approved, and nothing blocks
+    /// the merge.
+    pub fn ready(&self) -> bool {
+        has_badge(&self.badges, READY)
+    }
+
     /// `github.com` for `https://github.com/o/r/pull/1`.
     pub fn host(&self) -> &str {
         self.url
@@ -432,6 +438,9 @@ pub struct Notice {
     /// Every pane that holds the PR, sorted by session, then pane id.
     pub panes: Vec<Place>,
 }
+
+/// The badge of a PR that is ready to merge.
+pub const READY: &str = "✓ready";
 
 /// True if `badges` holds `badge` as a whole word.
 fn has_badge(badges: &str, badge: &str) -> bool {

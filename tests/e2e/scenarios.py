@@ -501,3 +501,166 @@ def pr_keeps_hand_name(w: World) -> None:
     # The fake claude still sets its own title: only the name set by hand
     # can show "Fix camera".
     check(title() == "Fix camera", f"the pane shows {title()!r}, not 'Fix camera'")
+
+
+def opened(w: World) -> list[str]:
+    """The URLs the fake xdg-open got, in order."""
+    return [
+        l.split(" ", 1)[1]
+        for l in w.open_log.read_text().splitlines()
+        if l.startswith("xdg-open ")
+    ]
+
+
+def ready_prs(w: World) -> None:
+    """Tag two PRs that are ready to merge: #482 and #57. copperfox-api
+    needs you, so the tree shows #482 before #57."""
+    w.pr_answer(482, ci="SUCCESS", review="APPROVED")
+    w.pr_answer(57, ci="SUCCESS", review="APPROVED")
+    tag(w, RETRY, "copperfox-api", 482)
+    tag(w, ENV, "driftnote-cli", 57)
+    check_now(w)
+
+
+def check_now(w: World) -> None:
+    """Ask gh about the new tags now. A watcher that already runs would
+    only check them on its next round."""
+    w.run(["cockpit-pr", "refresh"], timeout=60)
+
+
+@scenario
+def open_ready_key(w: World) -> None:
+    """`O` opens the next PR ready to merge, in tree order, and cycles.
+
+    `✓ready` is green, and `PR #57` is part of the PR's link."""
+    office(w)
+    # An 80-column terminal: the footer must still say what `O` opened.
+    w.size = (80, 30)
+    w.start()
+    # Hide the preview, so every row of the tree fits on screen.
+    w.type("p")
+    w.pr_answer(131, ci="FAILURE")
+    tag(w, DARK, "mossgate-web", 131)
+    check_now(w)
+    w.wait_screen("PR #131 CI✗", 15)
+    w.type("O")
+    w.wait_screen("no PR is ready to merge")
+    check(opened(w) == [], f"O opened a PR that is not ready: {opened(w)}")
+
+    ready_prs(w)
+    w.wait(
+        lambda: all(f"PR #{n} CI✓ ✓ready" in w.screen() for n in [482, 57]),
+        15,
+        "two ready PRs in the tree",
+    )
+    first, second = pr_url("copperfox-api", 482), pr_url("driftnote-cli", 57)
+    for n, (url, says) in enumerate(
+        [
+            (first, "opened #482 copperfox-api, 1 of 2 ready"),
+            (second, "opened #57 driftnote-cli, 2 of 2 ready"),
+            (first, "opened #482 copperfox-api, 1 of 2 ready"),
+        ]
+    ):
+        w.type("O")
+        w.wait(lambda: len(opened(w)) == n + 1, 10, f"open number {n + 1}")
+        check(opened(w)[-1] == url, f"O opened {opened(w)[-1]}, not {url}")
+        w.wait_screen(says)
+
+    # The badge is green, and the label `PR #57` is a link to the PR.
+    colored = w.tmux("capture-pane", "-p", "-e", "-t", "main")
+    # The URL on screen is cut at 80 columns, after "/pull".
+    row = next(
+        (l for l in colored.splitlines() if "driftnote-cli/pull" in l), colored
+    )
+    check(
+        # Green as tmux writes it: 32, or 38;5;2 for color 2.
+        re.search(r"\x1b\[(?:[0-9;]*;)?(?:32|38;5;2)m✓ready", row),
+        f"✓ready is not green: {row!r}",
+    )
+    label = re.search(r"\x1b\]8;[^;]*;([^\x1b]*)\x1b\\(?:\x1b\[[0-9;]*m)*P", row)
+    check(label and label.group(1) == second, f"PR #57 is not a link: {row!r}")
+
+
+@scenario
+def open_ready_shortcut(w: World) -> None:
+    """Alt r, as cockpit-setup binds it, opens the PR ready to merge.
+
+    None: the popup says so. One: it opens, and the popup closes. Several:
+    the popup lists only the ready PRs, and `o` opens the selected one."""
+    office(w)
+    # A narrow terminal: the popup is only 72 columns wide.
+    w.size = (80, 30)
+    plugins = w.home / ".config" / "zellij" / "plugins"
+    plugins.mkdir(parents=True)
+    # What `just install` puts there. Setup checks they are all in place.
+    for name in ["cockpit-tree", "cockpit-pr", "cockpit-helper", "cockpit-restart"]:
+        shutil.copy2(w.bin / name, plugins / name)
+    # The world draws zellij's own tab bar: the bar plugin is never loaded.
+    (plugins / "zellij-cockpit.wasm").write_bytes(b"")
+    setup = w.run(["cockpit-setup", "--yes"])
+    check(setup.returncode == 0, f"cockpit-setup failed: {setup.stdout}{setup.stderr}")
+    check(
+        "bind Alt r to open the PR ready to merge" in setup.stdout,
+        f"cockpit-setup did not bind Alt r: {setup.stdout}",
+    )
+    # Without a terminal, it says why instead of printing a tree.
+    out = w.run(["cockpit-tree", "--open-ready"])
+    check(
+        out.returncode == 2 and "--open-ready needs a terminal" in out.stderr,
+        f"--open-ready without a terminal: exit {out.returncode}, {out.stderr!r}",
+    )
+    w.start()
+
+    def popup() -> list[dict]:
+        return [
+            p
+            for p in w.panes()
+            if p.get("is_floating") and not p["is_plugin"] and not p.get("exited")
+        ]
+
+    def alt_r() -> None:
+        w.keys("M-r")
+        w.wait(popup, 10, "the popup to open")
+
+    # Setup adds Alt r in a block of its own: Alt t still works.
+    w.keys("M-t")
+    w.wait(popup, 10, "Alt t to open the tree")
+    w.type("q")
+    w.wait(lambda: not popup(), 10, "the tree popup to close")
+
+    # No PR is ready: the popup shows the tree, and says so.
+    alt_r()
+    w.wait_screen("no PR is ready to merge")
+    w.type("q")
+    w.wait(lambda: not popup(), 10, "the popup to close")
+
+    # One PR is ready: it opens, and the popup closes on its own. It can
+    # close before a check sees it, so only the open and the close count.
+    w.pr_answer(57, ci="SUCCESS", review="APPROVED")
+    tag(w, ENV, "driftnote-cli", 57)
+    check_now(w)
+    w.wait(lambda: "✓ready" in w.pane(ENV)["title"], 15, "PR #57 to be ready")
+    w.keys("M-r")
+    w.wait(lambda: opened(w) == [pr_url("driftnote-cli", 57)], 10, "PR #57 to open")
+    w.wait(lambda: not popup(), 10, "the popup to close once the PR opened")
+
+    # Two PRs are ready: the popup lists only them, `o` opens the first.
+    w.pr_answer(482, ci="SUCCESS", review="APPROVED")
+    w.pr_answer(131, ci="FAILURE")
+    tag(w, RETRY, "copperfox-api", 482)
+    tag(w, DARK, "mossgate-web", 131)
+    check_now(w)
+    w.wait(lambda: "✓ready" in w.pane(RETRY)["title"], 15, "PR #482 to be ready")
+    w.wait(lambda: "CI✗" in w.pane(DARK)["title"], 15, "PR #131 to fail")
+    alt_r()
+    screen = w.wait_screen("2 ready PRs · esc all")
+    for want in ["PR #482 CI✓ ✓ready", "PR #57 CI✓ ✓ready"]:
+        check(want in screen, f"{want!r} is not in the popup:\n{screen}")
+    check("PR #131" not in screen, f"a PR that is not ready shows:\n{screen}")
+    w.type("o")
+    w.wait(lambda: len(opened(w)) == 2, 10, "the selected PR to open")
+    check(
+        opened(w)[-1] == pr_url("copperfox-api", 482),
+        f"o opened {opened(w)[-1]}, not #482",
+    )
+    w.wait(lambda: not popup(), 10, "the popup to close once the PR opened")
