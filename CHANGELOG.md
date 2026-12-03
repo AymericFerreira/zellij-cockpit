@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.2.0...v1.2.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **tree:** answer a dialog beside Claude Code's side panel ([#55](https://github.com/AymericFerreira/zellij-cockpit/issues/55)) ([eadb9d9](https://github.com/AymericFerreira/zellij-cockpit/commit/eadb9d9b460de24531f4f7472c7ff092038277e3))
+
 ## [1.2.0](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.1.4...v1.2.0) (2026-12-03)
 
 
