@@ -165,6 +165,11 @@ When the question has 10 choices or more, a number could be read as the start of
 
 ![The tree shows an agent's permission question, and → then Enter answers it](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/answer.gif)
 
+This also works when Claude Code shows a side panel on the right, like the one `/diff` opens.
+The tree leaves the panel out of the preview, and still finds the question.
+
+![An agent with the /diff panel open asks for permission, and the tree answers it](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/answer-panel.gif)
+
 PR links and the http and https links in the preview are clickable, also when the text is cut or wrapped.
 On a PR line, the `PR #453` label is part of the same link, so you can click the number too.
 A click opens the browser of the computer you sit at, so it works from a Mac attached over SSH.
