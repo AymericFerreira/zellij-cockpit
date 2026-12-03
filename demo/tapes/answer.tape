@@ -14,7 +14,7 @@ Sleep 3.5s
 Env CAPTION "The preview shows its question"
 Env ZOOM "preview"
 Sleep 3.5s
-Env CAPTION "→ opens the question in the tree"
+Env CAPTION "The right arrow opens the question in the tree"
 Sleep 1.5s
 Right
 Wait+Screen /enter or 1-9 answer/

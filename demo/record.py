@@ -273,10 +273,32 @@ def read_clips() -> list[Clip]:
     return clips
 
 
+def missing_glyphs(clips: list[Clip]) -> list[str]:
+    """The texts the caption font cannot draw. drawtext has no fallback
+    font: it would draw an empty box, for an arrow or a check mark."""
+    path = font(SANS)
+    charset = subprocess.run(
+        ["fc-query", "-f", "%{charset}", path], capture_output=True, text=True, check=True
+    ).stdout
+    ranges = []
+    for part in charset.split():
+        first, _, last = part.partition("-")
+        ranges.append((int(first, 16), int(last or first, 16)))
+    drawn = re.compile(r'(?:Env (?:CAPTION|PHONE|BROWSER) "|# (?:Title|About): )(.*?)"?\s*$')
+    found = []
+    for text in [*INTRO, *(l for c in clips for l in c.tape.read_text().splitlines())]:
+        m = drawn.match(text)
+        text = m.group(1) if m else text if text in INTRO else ""
+        bad = sorted({ch for ch in text if not any(a <= ord(ch) <= b for a, b in ranges)})
+        if bad:
+            found.append(f"{' '.join(bad)} in: {text}")
+    return found
+
+
 def need_tools() -> None:
     missing = [
         t
-        for t in ["vhs", "ttyd", "ffmpeg", "ffprobe", "fc-match"]
+        for t in ["vhs", "ttyd", "ffmpeg", "ffprobe", "fc-match", "fc-query"]
         if not shutil.which(t)
     ]
     if missing:
@@ -876,6 +898,12 @@ def main() -> int:
     for family in [SANS, MONO]:
         font(family)
     clips = read_clips()
+    bad = missing_glyphs(clips)
+    if bad:
+        raise SystemExit(
+            f"{SANS} cannot draw these characters. Say them in words:\n  "
+            + "\n  ".join(bad)
+        )
     if args.names:
         unknown = [n for n in args.names if n not in {c.name for c in clips}]
         if unknown:

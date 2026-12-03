@@ -28,7 +28,22 @@ Type "o"
 Sleep 1s
 Env BROWSER "https://github.com/fernlight-labs/copperfox-api/pull/482"
 Sleep 4.5s
-Env CAPTION "In the tree, O opens the next ready PR, without moving to it"
-Sleep 3.5s
+Env CAPTION "In the tree, O opens a ready PR, without moving to it"
+Sleep 1s
+Alt+t
+Wait+Screen /agents · /
+Sleep 1.5s
+Env ZOOM "tree"
+Type "O"
+Wait+Screen /1 of 2 ready/
+Env BROWSER "https://github.com/fernlight-labs/copperfox-api/pull/482"
+Sleep 4s
+Env CAPTION "Press O again for the next one"
+Env ZOOM "tree"
+Sleep 1s
+Type "O"
+Wait+Screen /2 of 2 ready/
+Env BROWSER "https://github.com/fernlight-labs/driftnote-cli/pull/57"
+Sleep 4.5s
 
 Source demo/common/stop.tape

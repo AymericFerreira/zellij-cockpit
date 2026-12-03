@@ -29,12 +29,21 @@ Sleep 3.5s
 Env CAPTION "A dot: the agent waits for your answer or permission"
 Env ZOOM "tabs"
 Sleep 3.5s
-Env CAPTION "Click the tab to go to that agent"
+Env CAPTION "To go there: Ctrl t, the right arrow to that tab, then Enter"
+Env ZOOM "tabs"
+Sleep 2s
+Ctrl+t
+Sleep 1s
+Right
+Sleep 1s
+Right
+Sleep 1s
+Right
 Sleep 1.5s
-Env KEY "Click"
-Env CUE "click ashgrove-docs"
-Ctrl+]
+Enter
 Wait+Screen /mkdocs build --strict/
-Sleep 3.5s
+Sleep 3s
+Env CAPTION "A click on the tab works too"
+Sleep 3s
 
 Source demo/common/stop.tape
