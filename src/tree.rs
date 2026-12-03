@@ -696,25 +696,137 @@ fn repo_rows(
             });
         }
         for pr in &pane.prs {
-            let mut spans = vec![
-                span(&indent, Tone::Plain),
-                span("PR ", Tone::Magenta),
-                span(format!("#{}", pr.number), Tone::MagentaBold),
-            ];
-            if !pr.badges.is_empty() {
-                spans.push(span(format!(" {}", pr.badges), Tone::Plain));
-            }
-            spans.push(span("  ", Tone::Plain));
-            spans.push(Span {
-                link: crate::link::safe_url(&pr.url).map(str::to_owned),
-                ..span(&pr.url, Tone::Dim)
-            });
             out.push(Row {
-                spans,
+                spans: pr_spans(&indent, pr),
                 target: target(Some(pr.url.clone())),
             });
         }
     }
+}
+
+/// "PR #453 CI✓ ✓ready  https://...". `PR #453` and the URL both open the
+/// PR when clicked. `✓ready` is green, so a PR you can merge stands out.
+fn pr_spans(indent: &str, pr: &Pr) -> Vec<Span> {
+    let link = crate::link::safe_url(&pr.url).map(str::to_owned);
+    let linked = |text: String, tone| Span {
+        link: link.clone(),
+        ..span(text, tone)
+    };
+    let mut spans = vec![
+        span(indent, Tone::Plain),
+        linked("PR ".to_owned(), Tone::Magenta),
+        linked(format!("#{}", pr.number), Tone::MagentaBold),
+    ];
+    for badge in pr.badges.split_whitespace() {
+        spans.push(span(" ", Tone::Plain));
+        let tone = if badge == crate::pr::READY {
+            Tone::Green
+        } else {
+            Tone::Plain
+        };
+        spans.push(span(badge, tone));
+    }
+    spans.push(span("  ", Tone::Plain));
+    spans.push(linked(pr.url.clone(), Tone::Dim));
+    spans
+}
+
+/// A PR that is ready to merge, as `O` and `--open-ready` open it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyPr {
+    pub number: u64,
+    pub url: String,
+    /// The repo of the pane the PR belongs to.
+    pub repo: String,
+    /// The PR's row.
+    pub target: Target,
+}
+
+/// Every PR ready to merge, in the order the tree shows them, the folded
+/// panes last. A PR tagged on two panes counts once.
+pub fn ready_prs(tree: &Tree) -> Vec<ReadyPr> {
+    let mut out: Vec<ReadyPr> = Vec::new();
+    for (repo, pane) in tree.panes() {
+        for pr in pane.prs.iter().filter(|pr| pr.ready()) {
+            if out.iter().any(|r| r.url == pr.url) {
+                continue;
+            }
+            out.push(ReadyPr {
+                number: pr.number,
+                url: pr.url.clone(),
+                repo: repo.name.clone(),
+                target: Target {
+                    session: pane.session.clone(),
+                    pane: pane.id,
+                    url: Some(pr.url.clone()),
+                },
+            });
+        }
+    }
+    out
+}
+
+/// Which of `ready` to open after the one at `last`: the next one, and the
+/// first again after the last one. The first one when `last` is gone from
+/// the list, or None. The list can change between two calls, so `last` is
+/// a URL, not a place in the list.
+pub fn next_ready(ready: &[ReadyPr], last: Option<&str>) -> Option<usize> {
+    if ready.is_empty() {
+        return None;
+    }
+    let after = last.and_then(|url| ready.iter().position(|r| r.url == url));
+    Some(after.map_or(0, |at| (at + 1) % ready.len()))
+}
+
+/// The tree with only the panes that have a PR ready to merge, and only
+/// those PRs on them. Folded panes come back in view: a ready PR is worth
+/// seeing, however old its pane.
+pub fn only_ready(tree: &Tree) -> Tree {
+    let mut repos: Vec<Repo> = Vec::new();
+    for (repo, pane) in tree.panes() {
+        let prs: Vec<Pr> = pane.prs.iter().filter(|pr| pr.ready()).cloned().collect();
+        if prs.is_empty() {
+            continue;
+        }
+        let pane = Pane {
+            prs,
+            ..pane.clone()
+        };
+        match repos.iter_mut().find(|r| r.path == repo.path) {
+            Some(r) => r.panes.push(pane),
+            None => repos.push(Repo {
+                panes: vec![pane],
+                ..repo.clone()
+            }),
+        }
+    }
+    Tree {
+        repos,
+        folded: Vec::new(),
+    }
+}
+
+/// Like `rows_matching`, with only the panes that have a PR ready to merge.
+/// The head still counts every pane.
+pub fn rows_ready(tree: &Tree, query: &str, many_sessions: bool, now_ms: u64) -> Vec<Row> {
+    let ready = filter(&only_ready(tree), query);
+    if ready.panes().next().is_none() {
+        let says = if query.trim().is_empty() {
+            "no PR is ready to merge".to_owned()
+        } else {
+            format!("no ready PR matches \"{}\"", query.trim())
+        };
+        return vec![
+            head(tree),
+            Row {
+                spans: vec![span("└─ ", Tone::Plain), span(says, Tone::Dim)],
+                target: None,
+            },
+        ];
+    }
+    let mut out = rows(&ready, true, many_sessions, now_ms);
+    out[0] = head(tree);
+    out
 }
 
 /// Task titles can be whole shell commands. Past this, they are cut.
@@ -1090,13 +1202,153 @@ mod tests {
                 .collect()
         };
         let url = "https://github.com/o/r/pull/9".to_owned();
-        assert_eq!(links(&sample()), vec![(url.clone(), Some(url))]);
+        // The label `PR #9` opens the PR too.
+        assert_eq!(
+            links(&sample()),
+            vec![
+                ("PR ".into(), Some(url.clone())),
+                ("#9".into(), Some(url.clone())),
+                (url.clone(), Some(url))
+            ]
+        );
         let mut repos = sample();
         repos[1].panes[0].prs[0].url = "javascript:alert(1)//https://x.io".into();
         assert_eq!(
             links(&repos),
             vec![("javascript:alert(1)//https://x.io".into(), None)]
         );
+    }
+
+    /// The sample with PR #9 ready, and pane 1 tagged with ready PR #12.
+    fn two_ready() -> Vec<Repo> {
+        let mut repos = sample();
+        repos[1].panes[0].prs[0].badges = "CI✓ ✓ready 💬1".into();
+        let mut pr = Pr::new("https://github.com/o/r/pull/12".into(), 12);
+        pr.badges = "✓ready".into();
+        repos[0].panes[1].prs.push(pr);
+        repos
+    }
+
+    #[test]
+    fn the_ready_badge_is_green_and_the_text_stays_the_same() {
+        let rows = rows(&unfolded(two_ready()), false, false, NOW);
+        let pr = rows.iter().find(|r| r.text().contains("PR #9")).unwrap();
+        assert_eq!(
+            pr.text(),
+            "         PR #9 CI✓ ✓ready 💬1  https://github.com/o/r/pull/9"
+        );
+        let tones: Vec<(&str, Tone)> = pr
+            .spans
+            .iter()
+            .filter(|s| ["CI✓", "✓ready", "💬1"].contains(&s.text.as_str()))
+            .map(|s| (s.text.as_str(), s.tone))
+            .collect();
+        assert_eq!(
+            tones,
+            vec![
+                ("CI✓", Tone::Plain),
+                ("✓ready", Tone::Green),
+                ("💬1", Tone::Plain)
+            ]
+        );
+    }
+
+    #[test]
+    fn ready_prs_come_in_tree_order_and_cycle() {
+        let mut tree = unfolded(two_ready());
+        // A PR that is only approved is not ready.
+        tree.repos[0].panes[0]
+            .prs
+            .push(Pr::new("https://github.com/o/r/pull/5".into(), 5));
+        tree.repos[0].panes[0].prs[0].badges = "CI✓ ✓approved".into();
+        let ready = ready_prs(&tree);
+        let numbers: Vec<u64> = ready.iter().map(|r| r.number).collect();
+        // zenith comes first in the tree, then probe.
+        assert_eq!(numbers, vec![12, 9]);
+        assert_eq!(ready[1].repo, "probe");
+        assert_eq!(ready[1].target.pane, 2);
+        assert_eq!(
+            ready[1].target.url.as_deref(),
+            Some("https://github.com/o/r/pull/9")
+        );
+
+        assert_eq!(next_ready(&ready, None), Some(0));
+        assert_eq!(next_ready(&ready, Some(&ready[0].url)), Some(1));
+        assert_eq!(next_ready(&ready, Some(&ready[1].url)), Some(0));
+        // The last one opened is no longer ready: start again.
+        assert_eq!(next_ready(&ready, Some("https://gone")), Some(0));
+        assert_eq!(next_ready(&[], None), None);
+    }
+
+    #[test]
+    fn a_folded_pane_and_a_pr_on_two_panes_count_once() {
+        let mut tree = unfolded(two_ready());
+        // Pane 1 folds away, and pane 3 holds PR #12 too.
+        let pane1 = tree.repos[0].panes.remove(1);
+        let shared = pane1.prs[0].clone();
+        tree.repos[0].panes[0].prs.push(shared);
+        tree.folded.push(Repo {
+            panes: vec![pane1],
+            ..tree.repos[0].clone()
+        });
+        let numbers: Vec<u64> = ready_prs(&tree).iter().map(|r| r.number).collect();
+        assert_eq!(numbers, vec![12, 9]);
+    }
+
+    #[test]
+    fn the_ready_view_shows_only_the_ready_prs() {
+        let mut tree = unfolded(two_ready());
+        // A second PR on pane 2 that is not ready stays out of the view.
+        let mut not_yet = Pr::new("https://github.com/o/r/pull/10".into(), 10);
+        not_yet.badges = "CI…".into();
+        tree.repos[1].panes[0].prs.push(not_yet);
+        let text: Vec<String> = rows_ready(&tree, "", false, NOW)
+            .iter()
+            .map(Row::text)
+            .collect();
+        assert_eq!(
+            text,
+            vec![
+                "work  3 agents · 1 needs you",
+                "├─ zenith  /w/zenith",
+                "│  └─ · tab 1  title 1",
+                "│        idle · 2m  claude",
+                "│        PR #12 ✓ready  https://github.com/o/r/pull/12",
+                "└─ probe  /w/probe",
+                "   └─ ✗ tab 2  title 2",
+                "         failed · 2m  claude",
+                "         PR #9 CI✓ ✓ready 💬1  https://github.com/o/r/pull/9",
+            ]
+        );
+        let text: Vec<String> = rows_ready(&tree, "probe", false, NOW)
+            .iter()
+            .map(Row::text)
+            .collect();
+        assert_eq!(text.len(), 5);
+        assert!(text[4].contains("PR #9 "), "{text:?}");
+        assert_eq!(
+            rows_ready(&tree, "nothing", false, NOW)[1].text(),
+            "└─ no ready PR matches \"nothing\""
+        );
+        assert_eq!(
+            rows_ready(&unfolded(sample()), "", false, NOW)[1].text(),
+            "└─ no PR is ready to merge"
+        );
+    }
+
+    #[test]
+    fn pr_ready_needs_the_whole_badge() {
+        let mut pr = Pr::new("https://github.com/o/r/pull/1".into(), 1);
+        for (badges, ready) in [
+            ("", false),
+            ("CI✓ ✓approved", false),
+            ("✓ready", true),
+            ("CI✓ ✓ready 💬2", true),
+            ("x✓ready", false),
+        ] {
+            pr.badges = badges.into();
+            assert_eq!(pr.ready(), ready, "{badges:?}");
+        }
     }
 
     #[test]

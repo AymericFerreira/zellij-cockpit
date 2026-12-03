@@ -6,8 +6,8 @@
 //! cockpit-setup --dry-run   only show the changes
 //! ```
 //!
-//! It adds the cockpit layout and theme, sets `default_layout`, `theme` and an
-//! Alt t key in the zellij config, merges the PR tag hooks into Claude Code's
+//! It adds the cockpit layout and theme, sets `default_layout`, `theme`, and the
+//! Alt t and Alt r keys in the zellij config, merges the PR tag hooks into Claude Code's
 //! settings.json, and links cockpit-tree and cockpit-restart into ~/.local/bin.
 //! Each changed file is backed up first. A second run finds nothing to do.
 
@@ -26,6 +26,7 @@ Sets up zellij and Claude Code for zellij-cockpit:
   - the cockpit layout (the top bar) and default_layout \"cockpit\"
   - the cockpit theme and theme \"cockpit\"
   - Alt t to open cockpit-tree in a floating pane
+  - Alt r to open the PR that is ready to merge
   - the Claude Code hooks of the PR tags, merged into settings.json
   - links to cockpit-tree and cockpit-restart in ~/.local/bin
 

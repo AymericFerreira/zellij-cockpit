@@ -39,6 +39,55 @@ shared_except "locked" {
 }
 "#;
 
+/// The key binding that opens the PR ready to merge, as a child of
+/// `keybinds`. One ready PR opens at once; with none or several, the tree
+/// shows in the floating pane.
+const READY_BIND: &str = r#"// Added by cockpit-setup: Alt r opens the PR that is ready to merge.
+shared_except "locked" {
+    bind "Alt r" {
+        Run "sh" "-c" "exec \"$HOME/.config/zellij/plugins/cockpit-tree\" --open-ready" {
+            name "cockpit-tree"
+            floating true
+            close_on_exit true
+            x "5%"
+            y "5%"
+            width "90%"
+            height "90%"
+        }
+    }
+}
+"#;
+
+/// A key binding that setup adds.
+struct Bind {
+    /// The key, as zellij names it: "Alt t".
+    key: &'static str,
+    /// Text that only our binding of this key holds.
+    ours: &'static str,
+    /// The block to add to `keybinds`.
+    snippet: &'static str,
+    /// What the key does: "open cockpit-tree".
+    does: &'static str,
+    /// What setup says when the key is set up already.
+    done: &'static str,
+}
+
+const TREE_KEY: Bind = Bind {
+    key: "Alt t",
+    ours: "cockpit-tree",
+    snippet: TREE_BIND,
+    does: "open cockpit-tree",
+    done: "Alt t opens cockpit-tree",
+};
+
+const READY_KEY: Bind = Bind {
+    key: "Alt r",
+    ours: "--open-ready",
+    snippet: READY_BIND,
+    does: "open the PR ready to merge",
+    done: "Alt r opens the PR ready to merge",
+};
+
 /// The result of one step on the config.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -303,6 +352,23 @@ fn key(text: &str) -> String {
 
 /// Bind Alt t to open cockpit-tree in a floating pane.
 pub fn ensure_tree_key(text: &str, doc: &KdlDocument) -> Result<Step, String> {
+    ensure_key(text, doc, &TREE_KEY)
+}
+
+/// Bind Alt r to open the PR ready to merge, see `cockpit-tree --open-ready`.
+pub fn ensure_ready_key(text: &str, doc: &KdlDocument) -> Result<Step, String> {
+    ensure_key(text, doc, &READY_KEY)
+}
+
+/// Add `bind` to the keybinds, unless its key is bound already.
+fn ensure_key(text: &str, doc: &KdlDocument, bind: &Bind) -> Result<Step, String> {
+    let Bind {
+        key: name,
+        ours,
+        snippet,
+        does,
+        done,
+    } = *bind;
     let keybinds = top(doc, "keybinds");
     let mut nodes = Vec::new();
     for (_, kb) in &keybinds {
@@ -310,7 +376,7 @@ pub fn ensure_tree_key(text: &str, doc: &KdlDocument) -> Result<Step, String> {
             walk(children, &mut nodes);
         }
     }
-    let alt_t = key("Alt t");
+    let wanted = key(name);
     let bound: Vec<&&KdlNode> = nodes
         .iter()
         .filter(|n| {
@@ -319,47 +385,42 @@ pub fn ensure_tree_key(text: &str, doc: &KdlDocument) -> Result<Step, String> {
                     .iter()
                     .filter(|e| e.name().is_none())
                     .filter_map(|e| e.value().as_string())
-                    .any(|k| key(k) == alt_t)
+                    .any(|k| key(k) == wanted)
         })
         .collect();
     if !bound.is_empty() {
-        let ours = bound.iter().any(|n| n.to_string().contains("cockpit-tree"));
-        return Ok(if ours {
-            Step::Done("Alt t opens cockpit-tree".to_string())
+        let is_ours = bound.iter().any(|n| n.to_string().contains(ours));
+        return Ok(if is_ours {
+            Step::Done(done.to_string())
         } else {
-            Step::Skipped(
-                "Alt t is already bound in your zellij config. Kept it. \
-                 To open cockpit-tree with another key, see \"Session tree\" in the README."
-                    .to_string(),
-            )
+            Step::Skipped(format!(
+                "{name} is already bound in your zellij config. Kept it. \
+                 To {does} with another key, see \"Session tree\" in the README."
+            ))
         });
     }
 
-    let bind_doc: KdlDocument = TREE_BIND.parse().expect("the key binding snippet parses");
+    let bind_doc: KdlDocument = snippet.parse().expect("the key binding snippet parses");
     match keybinds.as_slice() {
         [] => {
-            let block = format!("keybinds {{\n{}}}\n", lines(TREE_BIND, "    ", "\n"));
+            let block = format!("keybinds {{\n{}}}\n", lines(snippet, "    ", "\n"));
             let new = append(text, &block);
             let mut expected = doc.clone();
             let mut node = KdlNode::new("keybinds");
             node.set_children(bind_doc);
             expected.nodes_mut().push(node);
             verify(&new, expected)?;
-            Ok(Step::Changed(
-                new,
-                "bind Alt t to open cockpit-tree".to_string(),
-            ))
+            Ok(Step::Changed(new, format!("bind {name} to {does}")))
         }
         [(index, node)] => {
             let start = node.span().offset();
             let end = start + node.span().len();
             if !text[start..end].ends_with('}') {
                 // `keybinds` with no block: an odd shape, leave it.
-                return Ok(Step::Skipped(
-                    "The keybinds node of your zellij config has no { } block. Kept it. \
-                     See \"Session tree\" in the README to add the Alt t key."
-                        .to_string(),
-                ));
+                return Ok(Step::Skipped(format!(
+                    "The keybinds node of your zellij config has no {{ }} block. Kept it. \
+                     See \"Session tree\" in the README to add the {name} key."
+                )));
             }
             let brace = end - 1;
             let nl = newline_of(text);
@@ -370,11 +431,11 @@ pub fn ensure_tree_key(text: &str, doc: &KdlDocument) -> Result<Step, String> {
             let brace_line = line_start(brace);
             let new = if brace_line > start && text[brace_line..brace].trim().is_empty() {
                 // The closing brace is on its own line: add the block above it.
-                let block = lines(TREE_BIND, &indent, nl);
+                let block = lines(snippet, &indent, nl);
                 format!("{}{block}{}", &text[..brace_line], &text[brace_line..])
             } else {
                 // `keybinds { ... }` on one line: open it up.
-                let block = lines(TREE_BIND, &indent, nl);
+                let block = lines(snippet, &indent, nl);
                 format!("{}{nl}{block}{base}{}", &text[..brace], &text[brace..])
             };
             let mut expected = doc.clone();
@@ -383,16 +444,12 @@ pub fn ensure_tree_key(text: &str, doc: &KdlDocument) -> Result<Step, String> {
                 .nodes_mut()
                 .extend(bind_doc.nodes().iter().cloned());
             verify(&new, expected)?;
-            Ok(Step::Changed(
-                new,
-                "bind Alt t to open cockpit-tree".to_string(),
-            ))
+            Ok(Step::Changed(new, format!("bind {name} to {does}")))
         }
-        _ => Ok(Step::Skipped(
+        _ => Ok(Step::Skipped(format!(
             "Your zellij config has several keybinds blocks. Kept them. \
-             See \"Session tree\" in the README to add the Alt t key."
-                .to_string(),
-        )),
+             See \"Session tree\" in the README to add the {name} key."
+        ))),
     }
 }
 
@@ -459,6 +516,9 @@ pub fn plan_config(
     let doc = parse(&plan.text)?;
     let step = ensure_tree_key(&plan.text, &doc)?;
     apply(&mut plan, step);
+    let doc = parse(&plan.text)?;
+    let step = ensure_ready_key(&plan.text, &doc)?;
+    apply(&mut plan, step);
     Ok(plan)
 }
 
@@ -482,14 +542,15 @@ mod tests {
     }
 
     #[test]
-    fn empty_config_gets_all_three() {
+    fn empty_config_gets_all_four() {
         let p = plan("");
         assert_eq!(
             p.changes,
             [
                 "set default_layout \"cockpit\"",
                 "set theme \"cockpit\"",
-                "bind Alt t to open cockpit-tree"
+                "bind Alt t to open cockpit-tree",
+                "bind Alt r to open the PR ready to merge"
             ]
         );
         assert!(
@@ -506,13 +567,43 @@ mod tests {
             p.text
                 .contains("\n    shared_except \"locked\" {\n        bind \"Alt t\" {\n")
         );
+        assert!(p.text.contains(
+            "    }\n    // Added by cockpit-setup: Alt r opens the PR that is ready to merge.\n    shared_except \"locked\" {\n        bind \"Alt r\" {\n"
+        ), "{}", p.text);
+        assert!(p.text.contains("cockpit-tree\\\" --open-ready\" {\n"));
         assert!(p.text.ends_with("}\n"));
         assert!(!p.text.contains("\n\n\n"));
         // It is valid KDL, and running the plan again changes nothing.
         let again = plan(&p.text);
         assert!(again.changes.is_empty(), "{:?}", again.changes);
         assert_eq!(again.text, p.text);
-        assert_eq!(again.done.len(), 3);
+        assert_eq!(again.done.len(), 4);
+        assert!(
+            again
+                .done
+                .contains(&"Alt r opens the PR ready to merge".to_string())
+        );
+    }
+
+    #[test]
+    fn an_older_setup_gets_the_ready_key_only() {
+        let text = r#"default_layout "cockpit"
+theme "cockpit"
+keybinds {
+    shared_except "locked" {
+        bind "Alt t" {
+            Run "sh" "-c" "exec \"$HOME/.config/zellij/plugins/cockpit-tree\" --popup" {
+                floating true
+            }
+        }
+    }
+}
+"#;
+        let p = plan(text);
+        assert_eq!(p.changes, ["bind Alt r to open the PR ready to merge"]);
+        assert!(keeps_lines(text, &p.text));
+        assert!(p.text.contains("bind \"Alt r\""));
+        assert!(plan(&p.text).changes.is_empty());
     }
 
     #[test]
@@ -523,6 +614,11 @@ keybinds {
     shared_except "locked" {
         bind "Alt t" {
             Run "sh" "-c" "exec \"$HOME/.config/zellij/plugins/cockpit-tree\" --popup" {
+                floating true
+            }
+        }
+        bind "Alt r" {
+            Run "sh" "-c" "exec \"$HOME/.config/zellij/plugins/cockpit-tree\" --open-ready" {
                 floating true
             }
         }
@@ -539,7 +635,7 @@ keybinds {
     fn comments_and_odd_formatting_are_kept() {
         let text = "// my config\r\n/* block\r\n   comment */\r\nmouse_mode   true // trailing\r\n/-theme \"old\"\r\nkeybinds clear-defaults=true {\r\n\tnormal { bind \"Ctrl a\" { NewTab; }; }\r\n\tlocked {\r\n\t}\r\n}\r\npane_frames false";
         let p = plan(text);
-        assert_eq!(p.changes.len(), 3, "{:?}", p.changes);
+        assert_eq!(p.changes.len(), 4, "{:?}", p.changes);
         assert!(p.text.starts_with(
             "// my config\r\n/* block\r\n   comment */\r\nmouse_mode   true // trailing\r\n/-theme \"old\"\r\n"
         ));
@@ -593,7 +689,7 @@ keybinds {
 
     #[test]
     fn other_choices_are_kept_with_a_note() {
-        let text = "theme \"dracula\"\ntheme_dark \"x\"\ndefault_layout \"compact\"\nkeybinds {\n    normal {\n        bind \"alt  T\" { NewTab; }\n    }\n}\n";
+        let text = "theme \"dracula\"\ntheme_dark \"x\"\ndefault_layout \"compact\"\nkeybinds {\n    normal {\n        bind \"alt  T\" { NewTab; }\n        bind \"Alt r\" { NewPane; }\n    }\n}\n";
         let p = plan(text);
         assert!(p.changes.is_empty(), "{:?}", p.changes);
         assert_eq!(p.text, text);
@@ -602,6 +698,10 @@ keybinds {
         assert!(notes.contains("theme_dark"));
         assert!(notes.contains("default_layout \"compact\""));
         assert!(notes.contains("Alt t is already bound"));
+        assert!(notes.contains(
+            "Alt r is already bound in your zellij config. Kept it. \
+             To open the PR ready to merge with another key"
+        ));
     }
 
     #[test]

@@ -25,6 +25,7 @@ See [PR tags on pane names](#what-it-shows) for the details.
 
 To see every agent session at once, run `cockpit-tree`.
 It shows all coding-agent panes of all zellij sessions as a tree, grouped by repo, and Enter jumps to one.
+`Alt r` opens the PR that is ready to merge.
 See [Session tree](#session-tree).
 
 ## What it shows
@@ -119,6 +120,7 @@ work  7 agents · 1 needs you
 - **↳ lines** are the agent's subagents and background tasks.
   A task not updated for an hour is left out: its "working" state outlived the work.
 - **PR lines** come from the [PR tags](#what-it-shows), with the pane's own title instead of the tag.
+  `✓ready` shows in green, so a PR you can merge stands out.
 - **Panes idle for more than a day** fold into one row at the bottom, so what needs you stays on top.
   `z` shows them under that row, grouped by repo, and hides them again.
   A repo with only folded panes leaves the top part.
@@ -146,6 +148,7 @@ In the pane, the tree presses the choice's number.
 When the question has 10 choices or more, a number could be read as the start of "10", so the tree moves the pane's cursor to the choice with the arrow keys and presses Enter instead.
 
 PR links and the http and https links in the preview are clickable, also when the text is cut or wrapped.
+On a PR line, the `PR #453` label is part of the same link, so you can click the number too.
 A click opens the browser of the computer you sit at, so it works from a Mac attached over SSH.
 Your terminal must support OSC 8 hyperlinks, and decides which click opens one, often Cmd+click on a Mac or Ctrl+click on Linux.
 Inside zellij, also hold Shift: zellij takes the mouse, so the terminal sends it the plain click, and zellij does not open links.
@@ -162,6 +165,7 @@ It refreshes every 2 seconds. Keys:
 | `↑` `↓` or `k` `j` | move between panes and PRs |
 | `Enter` | jump to the pane: zellij switches to its tab, and to its session if needed |
 | `o` | open the selected PR in a browser, and copy its link: on your Mac when you are attached from it over SSH, on this computer otherwise |
+| `O` | open the next PR that is ready to merge, without moving to it, see below |
 | `y` | copy the selected PR's link |
 | `x` | close the selected pane, after you press `y` to confirm; on a PR row, its pane. This stops the agent in it. The footer says when its tab or session closes too. Any other key keeps the pane |
 | `p` | show or hide the preview |
@@ -226,6 +230,14 @@ To open PRs on your Mac this way, set it up once:
 The tree cannot show a password prompt, so the key must work on its own.
 If something is missing, the footer says what ssh said, and the link is still copied.
 
+`O` opens a PR that is ready to merge, the ones with `✓ready`, without moving to it first.
+It opens the PR where `o` does, and copies its link too.
+Each press opens the next ready PR, in the order of the tree, and the first one again after the last.
+The footer says which one it opened, for example `opened #57 driftnote-cli, 1 of 2 ready`.
+It looks at every pane: the panes idle for more than a day, and the panes a filter hides, count too.
+With no ready PR, the footer says `no PR is ready to merge`.
+A PR is ready when its last check said so: the tree reads the [PR tags](#what-it-shows), it does not ask GitHub.
+
 `/` filters the tree as you type.
 A pane stays when the text is in its repo name or folder, its session, tab, title or agent name, or one of its PRs: `#441`, `441` or the PR's link.
 `session/tab`, as the tree shows it, matches too.
@@ -256,6 +268,44 @@ On a Mac, Alt is the Option key (⌥): set your terminal to send Option as Alt, 
 ```kdl
 bind "Alt t" {
     Run "sh" "-c" "exec \"$HOME/.config/zellij/plugins/cockpit-tree\" --popup" {
+        name "cockpit-tree"
+        floating true
+        close_on_exit true
+        x "5%"
+        y "5%"
+        width "90%"
+        height "90%"
+    }
+}
+```
+
+`cockpit-setup` adds this binding for you, see [What setup does](#what-setup-does).
+
+### Open the PR that is ready to merge
+
+`cockpit-tree --open-ready` opens a PR that is ready to merge, without the tree in the way.
+`cockpit-setup` binds it to `Alt r`, in a floating pane like `Alt t`.
+What it does depends on how many PRs are ready:
+
+- **One**: it opens it in the browser, where `o` would, and the floating pane closes.
+- **Several**: the tree shows only the panes with a ready PR, and only those PRs, with the first one selected.
+  `o` opens the selected one, and the floating pane closes.
+  `O` opens the next one, and `Esc` shows the whole tree again.
+- **None**: the tree shows, and the footer says `no PR is ready to merge`. `q` closes it.
+- **The browser cannot open**: the tree stays, and the footer says why. The link is copied.
+
+It does not open every ready PR at once: with many of them, a row of new browser tabs gets in the way, and you merge them one at a time anyway.
+You still see the floating pane for a moment, even with one ready PR: zellij opens a pane for any program a key starts.
+`--open-ready` needs a terminal, so it does not work with `--once` or `--json`.
+
+`Alt r` is free in zellij's default keys.
+It also means that the programs in your panes no longer get `Alt r`, outside the locked mode.
+In bash, that is `revert-line`.
+To use another key, bind it yourself:
+
+```kdl
+bind "Alt r" {
+    Run "sh" "-c" "exec \"$HOME/.config/zellij/plugins/cockpit-tree\" --open-ready" {
         name "cockpit-tree"
         floating true
         close_on_exit true
@@ -721,12 +771,14 @@ The [PR tags](#what-it-shows) also need the [`gh`](https://cli.github.com) CLI, 
 - It adds the [`cockpit` theme](assets/themes/cockpit.kdl) as `themes/cockpit.kdl`, and sets `theme "cockpit"`.
   It is zellij's default theme, with pane frames and their titles in your terminal's own colors.
 - It binds `Alt t` to open [`cockpit-tree`](#session-tree) in a floating pane.
+- It binds `Alt r` to open the PR that is ready to merge, see [Open the PR that is ready to merge](#open-the-pr-that-is-ready-to-merge).
+  If you ran setup before this key existed, run it again: it adds only this key.
 - It merges [`assets/cockpit-hooks.json`](assets/cockpit-hooks.json) into Claude Code's `settings.json`, for the PR tags.
   It keeps every hook and setting you already have.
 - It links `cockpit-tree` and `cockpit-restart` into `~/.local/bin`, so you can run them by name.
 
 It keeps your own choices.
-When your config already sets another theme, another default layout, or another action on `Alt t`, setup leaves that line alone and says what to do by hand.
+When your config already sets another theme, another default layout, or another action on `Alt t` or `Alt r`, setup leaves that line alone and says what to do by hand.
 It does not touch a file it cannot parse.
 A second run changes nothing.
 `just setup --dry-run` only shows the changes, and `just setup --yes` applies them without asking.

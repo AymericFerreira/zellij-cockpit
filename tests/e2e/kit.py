@@ -91,7 +91,13 @@ class Build:
 def build(wasm: bool = False) -> Build:
     """Build the cockpit binaries and the fake claude once per run."""
     zellij = real_zellij()
-    bins = ["cockpit-tree", "cockpit-pr", "cockpit-helper", "cockpit-restart"]
+    bins = [
+        "cockpit-tree",
+        "cockpit-pr",
+        "cockpit-helper",
+        "cockpit-restart",
+        "cockpit-setup",
+    ]
     cmd = ["cargo", "build", "--quiet", "--features", "native"]
     for b in bins:
         cmd += ["--bin", b]
