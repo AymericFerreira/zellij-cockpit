@@ -568,7 +568,10 @@ def open_ready_key(w: World) -> None:
 
     # The badge is green, and the label `PR #57` is a link to the PR.
     colored = w.tmux("capture-pane", "-p", "-e", "-t", "main")
-    row = next(l for l in colored.splitlines() if "/pull/57" in l)
+    # The URL on screen is cut at 80 columns, after "/pull".
+    row = next(
+        (l for l in colored.splitlines() if "driftnote-cli/pull" in l), colored
+    )
     check(
         # Green as tmux writes it: 32, or 38;5;2 for color 2.
         re.search(r"\x1b\[(?:[0-9;]*;)?(?:32|38;5;2)m✓ready", row),
@@ -619,18 +622,25 @@ def open_ready_shortcut(w: World) -> None:
         w.keys("M-r")
         w.wait(popup, 10, "the popup to open")
 
+    # Setup adds Alt r in a block of its own: Alt t still works.
+    w.keys("M-t")
+    w.wait(popup, 10, "Alt t to open the tree")
+    w.type("q")
+    w.wait(lambda: not popup(), 10, "the tree popup to close")
+
     # No PR is ready: the popup shows the tree, and says so.
     alt_r()
     w.wait_screen("no PR is ready to merge")
     w.type("q")
     w.wait(lambda: not popup(), 10, "the popup to close")
 
-    # One PR is ready: it opens, and the popup closes on its own.
+    # One PR is ready: it opens, and the popup closes on its own. It can
+    # close before a check sees it, so only the open and the close count.
     w.pr_answer(57, ci="SUCCESS", review="APPROVED")
     tag(w, ENV, "driftnote-cli", 57)
     check_now(w)
     w.wait(lambda: "✓ready" in w.pane(ENV)["title"], 15, "PR #57 to be ready")
-    alt_r()
+    w.keys("M-r")
     w.wait(lambda: opened(w) == [pr_url("driftnote-cli", 57)], 10, "PR #57 to open")
     w.wait(lambda: not popup(), 10, "the popup to close once the PR opened")
 

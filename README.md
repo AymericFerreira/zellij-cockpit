@@ -290,9 +290,11 @@ What it does depends on how many PRs are ready:
 - **One**: it opens it in the browser, where `o` would, and the floating pane closes.
 - **Several**: the tree shows only the panes with a ready PR, and only those PRs, with the first one selected.
   `o` opens the selected one, and the floating pane closes.
-  `O` opens the next one, and `Esc` shows the whole tree again.
-- **None**: the tree shows, and the footer says `no PR is ready to merge`. `q` closes it.
-- **The browser cannot open**: the tree stays, and the footer says why. The link is copied.
+  `Esc` shows the whole tree again.
+- **None**: the tree shows, and the footer says `no PR is ready to merge`.
+  `q` closes it.
+- **The browser cannot open**: the tree stays, and the footer says why.
+  The link is copied.
 
 It does not open every ready PR at once: with many of them, a row of new browser tabs gets in the way, and you merge them one at a time anyway.
 You still see the floating pane for a moment, even with one ready PR: zellij opens a pane for any program a key starts.
@@ -880,7 +882,7 @@ The parts worth knowing about:
 ### End-to-end tests
 
 ```bash
-just e2e                          # every scenario, about 25 seconds
+just e2e                          # every scenario, about 30 seconds
 just e2e close_pane               # one scenario
 just e2e --list                   # what each scenario checks
 just e2e answer_dialog --keep     # keep the folder of a failed scenario
