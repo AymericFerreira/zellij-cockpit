@@ -88,7 +88,7 @@ def tree_groups_by_repo(w: World) -> None:
     screen = w.wait_screen("5 agents · 1 needs you")
     for repo in ["copperfox-api", "mossgate-web", "driftnote-cli", "ashgrove-docs"]:
         check(
-            re.search(rf"─ {repo}  {re.escape(str(w.code / repo))}", screen),
+            re.search(rf"─ {repo}  ~/code/{repo}", screen),
             f"no repo line for {repo}",
         )
     # Repos that need you come first, and each pane sits under its repo.
@@ -587,16 +587,14 @@ def open_ready_key(w: World) -> None:
         ]
     ):
         w.type("O")
-        w.wait(lambda: len(opened(w)) == n + 1, 10, f"open number {n + 1}")
+        w.wait(lambda n=n: len(opened(w)) == n + 1, 10, f"open number {n + 1}")
         check(opened(w)[-1] == url, f"O opened {opened(w)[-1]}, not {url}")
         w.wait_screen(says)
 
     # The badge is green, and the label `PR #57` is a link to the PR.
     colored = w.tmux("capture-pane", "-p", "-e", "-t", "main")
     # The URL on screen is cut at 80 columns, after "/pull".
-    row = next(
-        (l for l in colored.splitlines() if "driftnote-cli/pull" in l), colored
-    )
+    row = next((l for l in colored.splitlines() if "driftnote-cli/pull" in l), colored)
     check(
         # Green as tmux writes it: 32, or 38;5;2 for color 2.
         re.search(r"\x1b\[(?:[0-9;]*;)?(?:32|38;5;2)m✓ready", row),

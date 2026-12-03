@@ -1,0 +1,20 @@
+# The clips of the feature video, in order: one tape name from demo/tapes/
+# per line. The title and everything else of a clip is in its tape.
+# To add a feature, add demo/tapes/<name>.tape and one line here.
+# To remove one, delete both.
+basics
+attention
+usage
+pr-tags
+pr-tags-many
+ready
+notify
+restart
+tree
+filter
+answer
+close
+new
+resume
+json
+setup

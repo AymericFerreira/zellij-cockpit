@@ -1,0 +1,109 @@
+name: Demo video
+
+# Records every clip of demo/clips.txt with vhs, and joins them into one
+# video. See the "Feature video" part of the README.
+#
+# ci.yml calls it on pull requests: it only records, so a change that
+# breaks a clip fails the PR.
+# release.yml calls it with the new tag: it then attaches the video to the
+# release, and replaces the media branch, where the README GIFs live.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The release tag. Empty on a pull request, to only record.
+        type: string
+        default: ""
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    steps:
+      # An empty ref checks out what started the workflow.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      # The fonts of demo/common/settings.tape and of the captions, so a clip
+      # recorded here looks like one recorded on a desktop.
+      - name: Install tmux, ffmpeg, jq and the fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux ffmpeg jq \
+            fonts-jetbrains-mono fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji
+
+      - uses: ./.github/actions/zellij
+
+      # vhs drives a headless Chrome. The runner has one.
+      - name: Install ttyd 1.7.7 and vhs 0.12.1
+        run: |
+          curl -fsSL -o /tmp/ttyd \
+            https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.x86_64
+          echo "8a217c968aba172e0dbf3f34447218dc015bc4d5e59bf51db2f2cd12b7be4f55  /tmp/ttyd" | sha256sum -c -
+          curl -fsSL -o /tmp/vhs.tar.gz \
+            https://github.com/charmbracelet/vhs/releases/download/v0.12.1/vhs_0.12.1_Linux_x86_64.tar.gz
+          echo "eb33787a5b1cebf91fe0b18bd231e2d71d36c1ff4babd99ddac1a6ab411efd10  /tmp/vhs.tar.gz" | sha256sum -c -
+          sudo mkdir -p /opt/vhs
+          sudo tar -xzf /tmp/vhs.tar.gz -C /opt/vhs --strip-components=1 vhs_0.12.1_Linux_x86_64/vhs
+          sudo install -m 0755 /tmp/ttyd /opt/vhs/ttyd
+          echo /opt/vhs >> "$GITHUB_PATH"
+
+      - name: Record the clips and the video
+        env:
+          ZELLIJ_BIN: /opt/zellij/zellij
+          # Chrome's sandbox needs user namespaces, which the runner limits.
+          VHS_NO_SANDBOX: "true"
+        run: just video
+
+      # To look at a clip that failed, or at the video of a PR.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: demo-video
+          path: |
+            demo/out/clips/
+            demo/out/zellij-cockpit-features.mp4
+          if-no-files-found: ignore
+
+      - name: Attach the video to the release
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: >-
+          gh release upload "$TAG" --clobber --repo "$GITHUB_REPOSITORY"
+          demo/out/zellij-cockpit-features.mp4
+
+      # The README shows the GIFs from the media branch. The branch holds one
+      # commit, replaced on each release, so old GIFs never pile up in the
+      # history of the repo.
+      - name: Replace the media branch
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          media="$(mktemp -d)"
+          cp demo/out/clips/*.gif demo/out/zellij-cockpit-features.mp4 "$media/"
+          cp demo/media-branch.md "$media/README.md"
+          cd "$media"
+          git init -q -b media
+          git add .
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "chore(demo): clips of $TAG"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:media
