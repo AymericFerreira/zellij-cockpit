@@ -7,8 +7,10 @@
 //   - plays a scene: a title, a state for zellij (OSC 7501), subagents,
 //     some lines of text, and maybe a permission dialog,
 //   - on SIGUSR1, plays a cue: $FAKE_CLAUDE_CUES/<session>, a short scene
-//     with only state, kind, msg and line keys. Its lines go under the
-//     ones on screen. The demo uses it to change an agent's state live,
+//     with state, kind, msg and line keys. Its lines go under the ones on
+//     screen. With dialog, body, question, choice or panel keys, the cue
+//     draws the whole screen again, with a dialog a digit answers. The demo
+//     uses cues to change an agent's state live,
 //   - waits until it gets a signal, then removes its registry file.
 //
 // The scene comes from `--fake-scene <file>`. Without one, it shows a short
@@ -28,7 +30,7 @@
 //   choice <text>       one numbered choice
 //   panel <text>        a side panel on the right, like the one `/diff`
 //                       opens: a `│` at the end of every row, and this
-//                       text after it on the last row of the dialog
+//                       text after it on the first row
 // A dialog is drawn last. A digit key answers it.
 #include <errno.h>
 #include <signal.h>
@@ -51,9 +53,18 @@ static const char *log_path;
 #define PANEL_COLUMN 90
 static char panel[MAX_TEXT];
 
+// The scene on screen. A cue with a dialog changes it, then draws it again.
+static char lines[MAX_LINES][MAX_TEXT], choices[16][MAX_TEXT], body[16][MAX_TEXT];
+static char state[32] = "idle", kind[32] = "", msg[MAX_TEXT] = "", dialog[MAX_TEXT] = "",
+            question[MAX_TEXT] = "";
+static int nlines = 0, nchoices = 0, nbody = 0;
+
+// Rows drawn since the top of the screen.
+static int drawn = 0;
+
 // Print one row of the screen. With a side panel, pad it to the panel's
-// column and draw the divider, then `side` after it.
-static void row(const char *side, const char *fmt, ...) {
+// column and draw the divider, then the panel's text on the first row.
+static void row(const char *fmt, ...) {
     char text[MAX_TEXT * 2];
     va_list ap;
     va_start(ap, fmt);
@@ -65,9 +76,10 @@ static void row(const char *side, const char *fmt, ...) {
         int width = 0;
         for (const char *c = text; *c; c++) width += (*c & 0xC0) != 0x80;
         for (; width < PANEL_COLUMN; width++) putchar(' ');
-        printf("\xe2\x94\x82%s", side);
+        printf("\xe2\x94\x82%s", drawn == 0 ? panel : "");
     }
     fputs("\r\n", stdout);
+    drawn++;
 }
 
 static void cleanup(void) {
@@ -119,6 +131,57 @@ static void report(const char *state, const char *kind, const char *msg, const c
     }
     printf("\033\\");
     fflush(stdout);
+}
+
+static void draw_dialog(void);
+
+// Draw the scene on a clean screen: its lines, then its dialog, and tell
+// zellij its state.
+static void draw(void) {
+    // Back to the top, then erase down. A full clear would move the old
+    // screen to the scrollback, and zellij would show a scroll count.
+    printf("\033[H\033[J");
+    drawn = 0;
+    for (int i = 0; i < nlines; i++) row("%s", lines[i]);
+    if (dialog[0]) draw_dialog();
+    // Like Claude Code's, the side panel goes down to the bottom of the pane.
+    struct winsize ws;
+    if (panel[0] && ioctl(1, TIOCGWINSZ, &ws) == 0)
+        while (drawn < ws.ws_row - 1) row("");
+    if (dialog[0])
+        report("blocked", kind[0] ? kind : "permission", msg[0] ? msg : "permission prompt",
+               NULL, NULL);
+    else
+        report(state, kind, msg, NULL, NULL);
+    fflush(stdout);
+}
+
+// Draw the dialog under the lines.
+static void draw_dialog(void) {
+    row("");
+    // The rule, made of U+2500, across the whole pane like Claude Code's,
+    // or up to the side panel. A short rule over an empty line reads as
+    // an underline.
+    if (panel[0]) {
+        char rule[PANEL_COLUMN * 3 + 1] = "";
+        for (int i = 0; i < PANEL_COLUMN; i++) strcat(rule, "\xe2\x94\x80");
+        row("%s", rule);
+    } else {
+        struct winsize ws;
+        int width = ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 ? ws.ws_col : 60;
+        for (int i = 0; i < width; i++) printf("\xe2\x94\x80");
+        printf("\r\n");
+        drawn++;
+    }
+    row(" %s", dialog);
+    row("");
+    for (int i = 0; i < nbody; i++) row("   %s", body[i]);
+    if (nbody) row("");
+    if (question[0]) row(" %s", question);
+    for (int i = 0; i < nchoices; i++)
+        row(" %s %d. %s", i ? " " : "\xe2\x9d\xaf", i + 1, choices[i]);
+    row("");
+    row(" Esc to cancel");
 }
 
 static void logf_line(const char *fmt, const char *a, const char *b) {
@@ -173,7 +236,9 @@ static void register_session(const char *sid, const char *cwd) {
 static void play_cue(const char *sid) {
     const char *dir = getenv("FAKE_CLAUDE_CUES");
     char path[2048], buf[MAX_TEXT + 32];
-    char state[32] = "", kind[32] = "", msg[MAX_TEXT] = "";
+    char cue_state[32] = "", cue_kind[32] = "", cue_msg[MAX_TEXT] = "";
+    static char cue_lines[MAX_LINES][MAX_TEXT];
+    int ncue_lines = 0, redraw = 0;
     if (!dir || !*dir || !*sid) return;
     snprintf(path, sizeof path, "%s/%s", dir, sid);
     FILE *f = fopen(path, "r");
@@ -183,16 +248,42 @@ static void play_cue(const char *sid) {
         if (buf[0] == '#' || !buf[0]) continue;
         char *val = strchr(buf, ' ');
         if (val) *val++ = 0; else val = "";
-        if (!strcmp(buf, "state")) snprintf(state, sizeof state, "%s", val);
-        else if (!strcmp(buf, "kind")) snprintf(kind, sizeof kind, "%s", val);
-        else if (!strcmp(buf, "msg")) snprintf(msg, sizeof msg, "%s", val);
-        else if (!strcmp(buf, "line")) printf("%s\r\n", val);
+        if (!strcmp(buf, "state")) snprintf(cue_state, sizeof cue_state, "%s", val);
+        else if (!strcmp(buf, "kind")) snprintf(cue_kind, sizeof cue_kind, "%s", val);
+        else if (!strcmp(buf, "msg")) snprintf(cue_msg, sizeof cue_msg, "%s", val);
+        else if (!strcmp(buf, "line") && ncue_lines < MAX_LINES)
+            snprintf(cue_lines[ncue_lines++], MAX_TEXT, "%s", val);
+        else if (!strcmp(buf, "panel")) {
+            snprintf(panel, sizeof panel, "%s", val);
+            redraw = 1;
+        } else if (!strcmp(buf, "dialog")) {
+            snprintf(dialog, sizeof dialog, "%s", val);
+            question[0] = 0;
+            nbody = nchoices = 0;
+            redraw = 1;
+        } else if (!strcmp(buf, "question")) snprintf(question, sizeof question, "%s", val);
+        else if (!strcmp(buf, "body") && nbody < 16) snprintf(body[nbody++], MAX_TEXT, "%s", val);
+        else if (!strcmp(buf, "choice") && nchoices < 16)
+            snprintf(choices[nchoices++], MAX_TEXT, "%s", val);
     }
     fclose(f);
     unlink(path);
-    if (state[0]) report(state, kind, msg, NULL, NULL);
-    fflush(stdout);
-    logf_line("cue %s %s", sid, state);
+    // The cue's lines become part of the scene, for a later redraw.
+    for (int i = 0; i < ncue_lines && nlines < MAX_LINES; i++)
+        memcpy(lines[nlines++], cue_lines[i], MAX_TEXT);
+    if (cue_state[0]) {
+        snprintf(state, sizeof state, "%s", cue_state);
+        snprintf(kind, sizeof kind, "%s", cue_kind);
+        snprintf(msg, sizeof msg, "%s", cue_msg);
+    }
+    if (redraw) {
+        draw();
+    } else {
+        for (int i = 0; i < ncue_lines; i++) row("%s", cue_lines[i]);
+        if (cue_state[0]) report(state, kind, msg, NULL, NULL);
+        fflush(stdout);
+    }
+    logf_line("cue %s %s", sid, cue_state);
 }
 
 int main(int argc, char **argv) {
@@ -221,11 +312,9 @@ int main(int argc, char **argv) {
     }
     logf_line("start cwd=%s argv=%s", cwd, args);
 
-    static char lines[MAX_LINES][MAX_TEXT], choices[16][MAX_TEXT], body[16][MAX_TEXT];
     static char tasks[16][2][MAX_TEXT];
-    char sid[256] = "", title[MAX_TEXT] = "", state[32] = "idle", kind[32] = "",
-         msg[MAX_TEXT] = "", dialog[MAX_TEXT] = "", question[MAX_TEXT] = "";
-    int nlines = 0, nchoices = 0, nbody = 0, ntasks = 0;
+    char sid[256] = "", title[MAX_TEXT] = "";
+    int ntasks = 0;
 
     if (scene) {
         FILE *f = fopen(scene, "r");
@@ -276,38 +365,8 @@ int main(int argc, char **argv) {
     // clip shows no stray block under its text.
     printf("\033[?25l");
     if (title[0]) printf("\033]0;%s\007", title);
-    for (int i = 0; i < nlines; i++) row("", "%s", lines[i]);
     for (int i = 0; i < ntasks; i++) report("working", NULL, NULL, tasks[i][0], tasks[i][1]);
-    if (dialog[0]) {
-        row("", "");
-        // The rule, made of U+2500, across the whole pane like Claude Code's,
-        // or up to the side panel. A short rule over an empty line reads as
-        // an underline.
-        if (panel[0]) {
-            char rule[PANEL_COLUMN * 3 + 1] = "";
-            for (int i = 0; i < PANEL_COLUMN; i++) strcat(rule, "\xe2\x94\x80");
-            row("", "%s", rule);
-        } else {
-            struct winsize ws;
-            int width = ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 ? ws.ws_col : 60;
-            for (int i = 0; i < width; i++) printf("\xe2\x94\x80");
-            printf("\r\n");
-        }
-        row("", " %s", dialog);
-        row("", "");
-        for (int i = 0; i < nbody; i++) row("", "   %s", body[i]);
-        if (nbody) row("", "");
-        if (question[0]) row("", " %s", question);
-        for (int i = 0; i < nchoices; i++)
-            row("", " %s %d. %s", i ? " " : "\xe2\x9d\xaf", i + 1, choices[i]);
-        row(panel, "");
-        row("", " Esc to cancel");
-        report("blocked", kind[0] ? kind : "permission", msg[0] ? msg : "permission prompt", NULL,
-               NULL);
-    } else {
-        report(state, kind, msg, NULL, NULL);
-    }
-    fflush(stdout);
+    draw();
 
     // Raw keys, so one digit answers the dialog without Enter.
     struct termios old, raw;
@@ -342,12 +401,15 @@ int main(int argc, char **argv) {
             char number[8];
             snprintf(number, sizeof number, "%d", k + 1);
             logf_line("answered %s %s", number, choices[k]);
-            // Clear the screen, so the dialog is gone from it.
-            printf("\033[2J\033[H");
-            for (int i = 0; i < nlines; i++) row("", "%s", lines[i]);
-            printf("\r\n  \xe2\x8e\xbf  %s\r\n\r\n \xe2\x97\x8f Working\xe2\x80\xa6\r\n", choices[k]);
+            // Draw the screen again, without the dialog.
             dialog[0] = 0;
-            report("working", NULL, "Running the command", NULL, NULL);
+            const char *after[] = {"", "  \xe2\x8e\xbf  ", "", " \xe2\x97\x8f Working\xe2\x80\xa6"};
+            for (int i = 0; i < 4 && nlines < MAX_LINES; i++)
+                snprintf(lines[nlines++], MAX_TEXT, "%s%s", after[i], i == 1 ? choices[k] : "");
+            snprintf(state, sizeof state, "working");
+            kind[0] = 0;
+            snprintf(msg, sizeof msg, "Running the command");
+            draw();
         }
     }
 }
