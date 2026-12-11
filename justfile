@@ -128,12 +128,21 @@ autosave session="cockpit":
     [ -x "{{plugins_dir}}/cockpit-restart" ] || { echo "Run 'just install' first."; exit 1; }
     units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     mkdir -p "$units"
-    # A timer runs without your shell's PATH. Write this one in, so zellij is
-    # found. Run `just autosave` again after zellij moves.
-    path=${PATH//\\/\\\\}
-    path=${path//&/\\&}
-    path=${path//|/\\|}
-    sed "s|@PATH@|$path|" assets/systemd/cockpit-autosave@.service > "$units/cockpit-autosave@.service"
+    # A timer runs without the variables of your shell. Write in the ones
+    # cockpit-restart needs, to find zellij, its session and the records.
+    # Run `just autosave` again after one of them changes.
+    environment=""
+    for name in PATH XDG_STATE_HOME ZELLIJ_SOCKET_DIR; do
+        value=${!name-}
+        [ -n "$value" ] || continue
+        # systemd reads \, " and % in a quoted value.
+        value=${value//\\/\\\\}
+        value=${value//\"/\\\"}
+        value=${value//%/%%}
+        environment+="Environment=\"$name=$value\""$'\n'
+    done
+    unit=$(<assets/systemd/cockpit-autosave@.service)
+    printf '%s\n' "${unit/@ENVIRONMENT@/"${environment%$'\n'}"}" > "$units/cockpit-autosave@.service"
     cp assets/systemd/cockpit-autosave@.timer "$units/"
     systemctl --user daemon-reload
     systemctl --user enable --now "cockpit-autosave@{{session}}.timer"
@@ -144,13 +153,27 @@ autosave session="cockpit":
     echo "Autosave is on for '{{session}}'. Next run:"
     systemctl --user list-timers "cockpit-autosave@{{session}}.timer" --no-pager | sed -n 2p
 
+# Stop every autosave timer and remove the unit files. The records stay.
+[private]
+autosave-uninstall:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    [ -e "$units/cockpit-autosave@.timer" ] || exit 0
+    for timer in "$units"/timers.target.wants/cockpit-autosave@*.timer; do
+        [ -L "$timer" ] || continue
+        systemctl --user disable --now "$(basename "$timer")"
+    done
+    rm -f "$units/cockpit-autosave@.service" "$units/cockpit-autosave@.timer"
+    systemctl --user daemon-reload
+
 # Stop saving records of a zellij session. The records stay.
 [group("install")]
 autosave-off session="cockpit":
     systemctl --user disable --now "cockpit-autosave@{{session}}.timer"
 
 [group("install")]
-uninstall:
+uninstall: autosave-uninstall
     rm -f "{{themes_dir}}/cockpit.kdl"
     rm -f "{{plugins_dir}}/zellij-cockpit.wasm" "{{plugins_dir}}/cockpit-helper" "{{plugins_dir}}/cockpit-shell.sh" "{{plugins_dir}}/cockpit-pr" "{{plugins_dir}}/cockpit-tree" "{{plugins_dir}}/cockpit-restart" "{{plugins_dir}}/cockpit-setup"
 

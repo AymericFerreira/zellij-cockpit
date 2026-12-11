@@ -109,7 +109,32 @@ fn main() {
         println!("\nNothing changed. Run again with --go to restart.");
         return;
     }
+    // Without --from or --before-boot, `record` is the session as it is now.
+    if from.is_some() {
+        save_current(&record.session);
+    }
     go(&record, &saved);
+}
+
+/// Save the session as it is now, before another record replaces it. The
+/// restart goes on when this fails: the session can be what is broken.
+fn save_current(session: &str) {
+    let saved = match is_running(session) {
+        Ok(false) => return,
+        Ok(true) => read_session(session).and_then(|now| {
+            if now.tabs.is_empty() {
+                Ok(None)
+            } else {
+                save(&now).map(Some)
+            }
+        }),
+        Err(e) => Err(e),
+    };
+    match saved {
+        Ok(None) => {}
+        Ok(Some(path)) => println!("\nThe session as it is now is saved to {}", path.display()),
+        Err(e) => eprintln!("cockpit-restart: cannot save the session as it is now: {e}"),
+    }
 }
 
 fn fail(message: &str) -> ! {
@@ -183,21 +208,9 @@ fn json_files(dir: &Path) -> Vec<(PathBuf, i64)> {
 /// one, then delete the oldest so `AUTO_KEEP` stay. It says why when it
 /// saves nothing, and fails only when zellij cannot be asked.
 fn autosave(session: &str) {
-    match process::run(
-        "zellij",
-        &["list-sessions", "--no-formatting"],
-        ZELLIJ_TIMEOUT,
-    ) {
-        Ok(out) if restart::is_running(&out, session) => {}
-        Ok(_) => {
-            println!("'{session}' is not running, nothing saved.");
-            return;
-        }
-        Err(e) if e.contains("No active zellij sessions found") => {
-            println!("'{session}' is not running, nothing saved.");
-            return;
-        }
-        Err(e) => fail(&format!("cannot list the zellij sessions: {e}")),
+    if !is_running(session).unwrap_or_else(|e| fail(&e)) {
+        println!("'{session}' is not running, nothing saved.");
+        return;
     }
     let record = read_session(session).unwrap_or_else(|e| fail(&e));
     if record.tabs.is_empty() {
@@ -259,7 +272,9 @@ fn before_boot(session: &str) -> PathBuf {
     let saved: Vec<restart::Saved> = files
         .into_iter()
         .filter_map(|(path, written)| {
-            let record = try_load(&path).ok()?;
+            let record = try_load(&path)
+                .inspect_err(|e| eprintln!("cockpit-restart: skipped a record: {e}"))
+                .ok()?;
             // Old records have no saved_at: the file time stands in.
             let time = chrono::DateTime::parse_from_rfc3339(&record.saved_at)
                 .map(|t| t.timestamp())
@@ -295,8 +310,24 @@ fn save_in(dir: &Path, record: &Record) -> Result<PathBuf, String> {
     record.saved_at = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
     let text = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())? + "\n";
     let base = format!("{}-{}", record.session, stamp());
-    // Never write over a record: a timer save and a save by hand can come
-    // in the same second.
+    // Write the whole file under another name first, so a crash or a full
+    // disk never leaves a record cut short.
+    let temp = dir.join(format!(".{base}.{}.tmp", std::process::id()));
+    let result = fs::File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(|e| format!("cannot write {}: {e}", temp.display()))
+        .and_then(|()| publish(&temp, dir, &base));
+    let _ = fs::remove_file(&temp);
+    result
+}
+
+/// Give the finished file `temp` its name in `dir`. It never replaces a
+/// record: a timer save and a save by hand can come in the same second, and
+/// unlike a rename, a hard link fails when the name is taken.
+fn publish(temp: &Path, dir: &Path, base: &str) -> Result<PathBuf, String> {
     for n in 0..100 {
         let name = if n == 0 {
             format!("{base}.json")
@@ -304,16 +335,8 @@ fn save_in(dir: &Path, record: &Record) -> Result<PathBuf, String> {
             format!("{base}-{n}.json")
         };
         let path = dir.join(name);
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                file.write_all(text.as_bytes())
-                    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-                return Ok(path);
-            }
+        match fs::hard_link(temp, &path) {
+            Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("cannot write {}: {e}", path.display())),
         }
@@ -328,6 +351,20 @@ fn zellij(session: &str, action: &[String]) -> Result<String, String> {
     let mut args = vec!["--session", session, "action"];
     args.extend(action.iter().map(String::as_str));
     process::run("zellij", &args, ZELLIJ_TIMEOUT)
+}
+
+/// True when `session` runs now. An exited session does not count.
+fn is_running(session: &str) -> Result<bool, String> {
+    match process::run(
+        "zellij",
+        &["list-sessions", "--no-formatting"],
+        ZELLIJ_TIMEOUT,
+    ) {
+        Ok(out) => Ok(restart::is_running(&out, session)),
+        // zellij fails to list when there is no session at all.
+        Err(e) if e.contains("No active zellij sessions found") => Ok(false),
+        Err(e) => Err(format!("cannot list the zellij sessions: {e}")),
+    }
 }
 
 /// The record of `session`: its panes, and the Claude Code processes in it.

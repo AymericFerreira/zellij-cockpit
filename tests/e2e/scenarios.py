@@ -773,4 +773,19 @@ def autosave_and_restore_before_boot(w: World) -> None:
             return []
 
     w.wait(lambda: tabs() == want, 30, f"the tabs {want}")
-    check("renamed after boot" not in tabs(), "the record from after the boot was used")
+
+    # Each chat is back in its own tab: a new record has the same places.
+    def places(r: dict) -> list:
+        return [(t["name"], [(p["id"], p["cwd"]) for p in t["panes"]]) for t in r["tabs"]]
+
+    def restored() -> bool:
+        w.run([restart, "--save", w.session])
+        newest = max(auto.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+        return places(json.loads(newest.read_text())) == places(record)
+
+    w.wait(restored, 30, "each conversation in its own tab")
+
+    # The session that the restore replaced was saved first.
+    by_hand = [json.loads(p.read_text()) for p in auto.parents[1].glob("*.json")]
+    check(len(by_hand) == 1, f"{len(by_hand)} records of the replaced session, not 1")
+    check(by_hand[0]["tabs"][0]["name"] == "renamed after boot", f"wrong record: {by_hand}")
