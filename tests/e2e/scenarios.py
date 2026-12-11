@@ -50,6 +50,10 @@ def guard(w: World) -> None:
         (["delete-all-sessions", "--yes"], {}),
         (["attach", "cockpit"], {}),
         (["kill-session", "cockpit"], {}),
+        (["attach", "--create", "cockpit"], {}),
+        (["attach", "--create", w.session, "cockpit"], {}),
+        (["delete-session", "--force", "cockpit"], {}),
+        (["delete-session", "--force", w.session, "cockpit"], {}),
         (["--session", "cockpit", "action", "close-pane"], {}),
         (["--session", w.session, "kill-all-sessions"], {}),
         (["action", "switch-session", "cockpit"], {"ZELLIJ_SESSION_NAME": w.session}),
@@ -789,3 +793,25 @@ def autosave_and_restore_before_boot(w: World) -> None:
     by_hand = [json.loads(p.read_text()) for p in auto.parents[1].glob("*.json")]
     check(len(by_hand) == 1, f"{len(by_hand)} records of the replaced session, not 1")
     check(by_hand[0]["tabs"][0]["name"] == "renamed after boot", f"wrong record: {by_hand}")
+
+    # After a real reboot the session is dead: restore again from there.
+    # The sleep keeps tmux alive once the zellij client is gone.
+    w.tmux("new-window", "-d", "-t", "main", "sleep 120")
+    w.run(["zellij", "kill-session", w.session])
+
+    def dead() -> bool:
+        listed = w.run(["zellij", "list-sessions", "--no-formatting"]).stdout
+        return all("EXITED" in l for l in listed.splitlines() if w.session in l)
+
+    w.wait(dead, 10, "the session to end")
+    count = len(w.claude_starts())
+    w.tmux("new-window", "-t", "main", f"{restart} --go --before-boot {w.session}")
+    w.wait(lambda: len(w.claude_starts()) == count + len(ids), 60, "the chats to resume again")
+    again = w.claude_starts()[count:]
+    check(
+        all(any(f"[--resume] [{i}]" in l for l in again) for i in ids),
+        f"not the same chats: {again}",
+    )
+    w.wait(lambda: tabs() == want, 30, f"the tabs {want} again")
+    by_hand = list(auto.parents[1].glob("*.json"))
+    check(len(by_hand) == 1, f"a dead session was saved: {by_hand}")

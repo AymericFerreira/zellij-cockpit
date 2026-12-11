@@ -277,8 +277,8 @@ fn before_boot(session: &str) -> PathBuf {
                 .ok()?;
             // Old records have no saved_at: the file time stands in.
             let time = chrono::DateTime::parse_from_rfc3339(&record.saved_at)
-                .map(|t| t.timestamp())
-                .unwrap_or(written / 1000);
+                .map(|t| t.timestamp_millis())
+                .unwrap_or(written);
             Some(restart::Saved {
                 path,
                 session: record.session,
@@ -287,7 +287,7 @@ fn before_boot(session: &str) -> PathBuf {
             })
         })
         .collect();
-    match restart::newest_before(&saved, session, boot) {
+    match restart::newest_before(&saved, session, boot * 1000) {
         Some(found) => {
             println!(
                 "The last record of '{session}' before the boot at {when}: {}\n",

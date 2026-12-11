@@ -448,13 +448,13 @@ pub fn boot_time(proc_stat: &str) -> Option<i64> {
 pub struct Saved {
     pub path: PathBuf,
     pub session: String,
-    /// When it was saved, in seconds since 1970.
+    /// When it was saved, in milliseconds since 1970.
     pub time: i64,
     pub tabs: usize,
 }
 
 /// The newest record of `session` with at least one tab, saved before
-/// `boot`.
+/// `boot`, in milliseconds since 1970.
 pub fn newest_before<'a>(saved: &'a [Saved], session: &str, boot: i64) -> Option<&'a Saved> {
     saved
         .iter()
