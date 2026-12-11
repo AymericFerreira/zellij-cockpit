@@ -1,0 +1,9 @@
+# Save a cockpit-restart record of the zellij session %i, if it changed.
+# `just autosave` installs it, and fills in PATH so zellij is found.
+[Unit]
+Description=Save a cockpit-restart record of the zellij session %i
+
+[Service]
+Type=oneshot
+Environment=PATH=@PATH@
+ExecStart=%h/.config/zellij/plugins/cockpit-restart --save %i

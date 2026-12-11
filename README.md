@@ -595,6 +595,8 @@ cockpit-restart                     # show the plan for the session "cockpit", c
 cockpit-restart work                # the same, for the session "work"
 cockpit-restart --go                # restart "cockpit" and reopen its conversations
 cockpit-restart --go --from FILE    # reopen the tabs saved in FILE, if a restart went wrong
+cockpit-restart --go --before-boot  # after a reboot: reopen the last record saved before it
+cockpit-restart --save              # save a record only if the session changed, for a timer
 ```
 
 ![cockpit-restart shows its plan: each tab, each pane, and the conversation it resumes](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/restart.gif)
@@ -619,6 +621,28 @@ What it cannot keep:
   The plan lists each one with the command to resume it.
 - The exact pane sizes.
   zellij splits a tab with two panes in its own way.
+
+### Saving a record every 5 minutes
+
+A record only helps if it was saved before things went wrong.
+On Linux, `just autosave` installs a systemd user timer that runs `cockpit-restart --save` every 5 minutes.
+`just autosave work` does the same for the session "work", and `just autosave-off` stops it.
+
+`--save` writes a record only when the tabs or their conversations changed.
+It skips a session that is not running, or that has no Claude Code pane.
+Its records go to `~/.local/state/cockpit-restart/auto/<session>/`, and it keeps the newest 100 there.
+Records saved by hand stay where they are, and it never deletes them.
+
+After a reboot, zellij brings back an exited session, but each Claude Code pane starts a new conversation.
+Run this from a plain terminal, outside the session:
+
+```bash
+cockpit-restart --before-boot       # show the last record saved before the boot
+cockpit-restart --go --before-boot  # restart the session with it
+```
+
+The timer gets the PATH of the shell that ran `just autosave`, so it finds zellij.
+If zellij moves, run `just autosave` again.
 
 How it works:
 

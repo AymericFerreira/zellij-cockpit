@@ -1,0 +1,10 @@
+# Run cockpit-autosave@%i.service every 5 minutes.
+[Unit]
+Description=Save a cockpit-restart record of the zellij session %i every 5 minutes
+
+[Timer]
+OnCalendar=*:0/5
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

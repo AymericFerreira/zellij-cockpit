@@ -118,6 +118,37 @@ install: build-all
 setup *args:
     "{{plugins_dir}}/cockpit-setup" {{args}}
 
+# After a reboot, `cockpit-restart --go --before-boot` reopens the tabs. Linux only.
+# Save a record of a zellij session every 5 minutes, with a systemd user timer.
+[group("install")]
+autosave session="cockpit":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    command -v systemctl >/dev/null || { echo "autosave needs systemd, so Linux."; exit 1; }
+    [ -x "{{plugins_dir}}/cockpit-restart" ] || { echo "Run 'just install' first."; exit 1; }
+    units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    mkdir -p "$units"
+    # A timer runs without your shell's PATH. Write this one in, so zellij is
+    # found. Run `just autosave` again after zellij moves.
+    path=${PATH//\\/\\\\}
+    path=${path//&/\\&}
+    path=${path//|/\\|}
+    sed "s|@PATH@|$path|" assets/systemd/cockpit-autosave@.service > "$units/cockpit-autosave@.service"
+    cp assets/systemd/cockpit-autosave@.timer "$units/"
+    systemctl --user daemon-reload
+    systemctl --user enable --now "cockpit-autosave@{{session}}.timer"
+    # Save once now, and show what it said.
+    systemctl --user start "cockpit-autosave@{{session}}.service"
+    journalctl --user -u "cockpit-autosave@{{session}}.service" _COMM=cockpit-restart -n 1 -o cat --no-pager
+    echo ""
+    echo "Autosave is on for '{{session}}'. Next run:"
+    systemctl --user list-timers "cockpit-autosave@{{session}}.timer" --no-pager | sed -n 2p
+
+# Stop saving records of a zellij session. The records stay.
+[group("install")]
+autosave-off session="cockpit":
+    systemctl --user disable --now "cockpit-autosave@{{session}}.timer"
+
 [group("install")]
 uninstall:
     rm -f "{{themes_dir}}/cockpit.kdl"
