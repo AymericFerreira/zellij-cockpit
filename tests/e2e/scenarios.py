@@ -9,9 +9,12 @@ fake team; `w.start()` starts the session.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
 
 from fixture import DARK, ENV, GUIDE, RATE, RETRY, office, pr_url, tag
 from kit import Failure, World, flock, kdl
@@ -47,6 +50,10 @@ def guard(w: World) -> None:
         (["delete-all-sessions", "--yes"], {}),
         (["attach", "cockpit"], {}),
         (["kill-session", "cockpit"], {}),
+        (["attach", "--create", "cockpit"], {}),
+        (["attach", "--create", w.session, "cockpit"], {}),
+        (["delete-session", "--force", "cockpit"], {}),
+        (["delete-session", "--force", w.session, "cockpit"], {}),
         (["--session", "cockpit", "action", "close-pane"], {}),
         (["--session", w.session, "kill-all-sessions"], {}),
         (["action", "switch-session", "cockpit"], {"ZELLIJ_SESSION_NAME": w.session}),
@@ -687,3 +694,142 @@ def open_ready_shortcut(w: World) -> None:
         f"o opened {opened(w)[-1]}, not #482",
     )
     w.wait(lambda: not popup(), 10, "the popup to close once the PR opened")
+
+
+def boot_time() -> int:
+    """When this computer booted, in seconds since 1970."""
+    for line in Path("/proc/stat").read_text().splitlines():
+        if line.startswith("btime "):
+            return int(line.split()[1])
+    raise Failure("no btime in /proc/stat")
+
+
+@scenario
+def autosave_and_restore_before_boot(w: World) -> None:
+    """`--save` saves on change and keeps the newest; `--before-boot` reopens the pre-boot one."""
+    office(w)
+    # As in a real config: a session that ended stays listed as EXITED.
+    config = w.config / "zellij" / "config.kdl"
+    text = config.read_text()
+    off = "session_serialization false\n"
+    check(off in text, "the kit no longer turns session_serialization off")
+    on = "session_serialization true\nserialization_interval 1\n"
+    config.write_text(text.replace(off, on))
+    w.start()
+    restart = str(w.bin / "cockpit-restart")
+    auto = w.root / "state" / "cockpit-restart" / "auto" / w.session
+
+    def save() -> str:
+        out = w.run([restart, "--save", w.session])
+        check(out.returncode == 0, f"--save failed: {out.stdout}{out.stderr}")
+        return out.stdout
+
+    first = save()
+    check("saved 4 tabs" in first, f"the first save: {first}")
+    files = list(auto.glob("*.json"))
+    check(len(files) == 1, f"not one record: {files}")
+    again = save()
+    check("did not change" in again, f"the second save: {again}")
+    check(len(list(auto.glob("*.json"))) == 1, "an unchanged session was saved again")
+
+    # Make that record look saved a minute before this computer booted.
+    boot = boot_time()
+    record = json.loads(files[0].read_text())
+    when = boot - 60
+    record["saved_at"] = (
+        datetime.fromtimestamp(when).astimezone().isoformat(timespec="seconds")
+    )
+    files[0].write_text(json.dumps(record))
+    os.utime(files[0], (when, when))
+    # 100 older records with no tab: one too many once the next one is saved.
+    for i in range(100):
+        old = auto / f"old-{i:03}.json"
+        old.write_text(json.dumps({**record, "saved_at": "", "tabs": []}))
+        t = when - 3600 - i
+        os.utime(old, (t, t))
+
+    # A change after the boot is saved, and the oldest record goes.
+    first_tab = record["tabs"][0]["name"]
+    w.zellij("go-to-tab-name", first_tab)
+    w.zellij("rename-tab", "renamed after boot")
+    third = save()
+    check("saved 4 tabs" in third, f"the save after a change: {third}")
+    check("deleted" in third and "old-099.json" in third, f"no old record deleted: {third}")
+    left = list(auto.glob("*.json"))
+    check(len(left) == 100, f"{len(left)} records left, not 100")
+    check(files[0].exists(), "the pre-boot record was deleted")
+
+    # Without --go it only shows the plan of the pre-boot record.
+    plan = w.run([restart, "--before-boot", w.session])
+    check(plan.returncode == 0, f"--before-boot failed: {plan.stdout}{plan.stderr}")
+    check(files[0].name in plan.stdout, f"not the pre-boot record: {plan.stdout}")
+    check("renamed after boot" not in plan.stdout, f"the plan has the new tab: {plan.stdout}")
+
+    # Restore from a terminal outside the session, as after a reboot.
+    w.tmux("new-window", "-t", "main", f"{restart} --go --before-boot {w.session}")
+    ids = [p["id"] for t in record["tabs"] for p in t["panes"]]
+    check(len(ids) == 5, f"the record has {len(ids)} panes, not 5: {ids}")
+
+    def resumed() -> bool:
+        starts = "\n".join(w.claude_starts())
+        return all(f"[--resume] [{i}]" in starts for i in ids)
+
+    w.wait(resumed, 60, "every conversation of the pre-boot record to resume")
+    want = [t["name"] for t in record["tabs"]]
+
+    def tabs() -> list[str]:
+        try:
+            return w.zellij("query-tab-names").splitlines()
+        except Failure:
+            return []
+
+    w.wait(lambda: tabs() == want, 30, f"the tabs {want}")
+
+    # Each chat is back in its own tab: a new record has the same places.
+    def places(r: dict) -> list:
+        return [(t["name"], [(p["id"], p["cwd"]) for p in t["panes"]]) for t in r["tabs"]]
+
+    def restored() -> bool:
+        w.run([restart, "--save", w.session])
+        newest = max(auto.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+        return places(json.loads(newest.read_text())) == places(record)
+
+    w.wait(restored, 30, "each conversation in its own tab")
+
+    # The session that the restore replaced was saved first.
+    by_hand = [json.loads(p.read_text()) for p in auto.parents[1].glob("*.json")]
+    check(len(by_hand) == 1, f"{len(by_hand)} records of the replaced session, not 1")
+    check(by_hand[0]["tabs"][0]["name"] == "renamed after boot", f"wrong record: {by_hand}")
+
+    # A newer record saved by hand does not hide that the session went back
+    # to what the timer saved before: the timer saves it again.
+    w.zellij("go-to-tab-name", first_tab)
+    w.zellij("rename-tab", "only for a moment")
+    out = w.run([restart, w.session])
+    check("only for a moment" in out.stdout, f"the save by hand: {out.stdout}{out.stderr}")
+    w.zellij("rename-tab", first_tab)
+    back = save()
+    check("saved 4 tabs" in back, f"the save after a save by hand: {back}")
+
+    # After a real reboot the session is dead: restore again from there.
+    # The sleep keeps tmux alive once the zellij client is gone.
+    w.tmux("new-window", "-d", "-t", "main", "sleep 120")
+    w.run(["zellij", "kill-session", w.session])
+
+    def dead() -> bool:
+        listed = w.run(["zellij", "list-sessions", "--no-formatting"]).stdout
+        return any(w.session in l and "EXITED" in l for l in listed.splitlines())
+
+    w.wait(dead, 10, "the session to be listed as EXITED")
+    by_hand = list(auto.parents[1].glob("*.json"))
+    count = len(w.claude_starts())
+    w.tmux("new-window", "-t", "main", f"{restart} --go --before-boot {w.session}")
+    w.wait(lambda: len(w.claude_starts()) == count + len(ids), 60, "the chats to resume again")
+    again = w.claude_starts()[count:]
+    check(
+        all(any(f"[--resume] [{i}]" in l for l in again) for i in ids),
+        f"not the same chats: {again}",
+    )
+    w.wait(lambda: tabs() == want, 30, f"the tabs {want} again")
+    after = list(auto.parents[1].glob("*.json"))
+    check(len(after) == len(by_hand), f"a dead session was saved: {after}")

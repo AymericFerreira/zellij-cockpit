@@ -20,6 +20,10 @@ use serde_json::Value;
 /// The program to run when the one a pane ran is gone.
 pub const DEFAULT_PROGRAM: &str = "claude";
 
+/// `--save` keeps this many records per session, and deletes older ones.
+/// It saves only when the session changed, so this covers days of work.
+pub const AUTO_KEEP: usize = 100;
+
 /// What gets saved, and what `--from` reads back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record {
@@ -415,6 +419,59 @@ pub fn is_listed(list_sessions: &str, session: &str) -> bool {
         .any(|l| l == session || l.starts_with(&format!("{session} ")))
 }
 
+/// True when `zellij list-sessions --no-formatting` lists `session` as
+/// running. An exited session waits to be resurrected: it has no panes to
+/// read.
+pub fn is_running(list_sessions: &str, session: &str) -> bool {
+    list_sessions
+        .lines()
+        .any(|l| (l == session || l.starts_with(&format!("{session} "))) && !l.contains("EXITED"))
+}
+
+/// True when two records reopen the same tabs. The time they were saved
+/// does not count.
+pub fn same_content(a: &Record, b: &Record) -> bool {
+    a.session == b.session && a.tabs == b.tabs && a.background == b.background
+}
+
+/// When the computer booted, in seconds since 1970, from the `btime` line
+/// of `/proc/stat`.
+pub fn boot_time(proc_stat: &str) -> Option<i64> {
+    proc_stat
+        .lines()
+        .find_map(|l| l.strip_prefix("btime "))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// A saved record, as `--before-boot` sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Saved {
+    pub path: PathBuf,
+    pub session: String,
+    /// When it was saved, in milliseconds since 1970.
+    pub time: i64,
+    pub tabs: usize,
+}
+
+/// The newest record of `session` with at least one tab, saved before
+/// `boot`, in milliseconds since 1970.
+pub fn newest_before<'a>(saved: &'a [Saved], session: &str, boot: i64) -> Option<&'a Saved> {
+    saved
+        .iter()
+        .filter(|s| s.session == session && s.time < boot && s.tabs > 0)
+        .max_by_key(|s| s.time)
+}
+
+/// The files to delete so only the `keep` newest stay. Each file comes with
+/// the time it was written, in any unit.
+pub fn to_prune(files: &[(PathBuf, i64)], keep: usize) -> Vec<PathBuf> {
+    let mut sorted: Vec<&(PathBuf, i64)> = files.iter().collect();
+    // Newest first. The name breaks a tie, so the result never depends on
+    // the order of the folder listing.
+    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    sorted.into_iter().skip(keep).map(|f| f.0.clone()).collect()
+}
+
 /// True when `zellij action list-clients` shows a client. Its output is a
 /// header line, then one line per client.
 pub fn has_client(list_clients: &str) -> bool {
@@ -475,6 +532,11 @@ pub struct Cli {
     /// Internal: wait for a client, then open the tabs of `from`. The
     /// restart starts itself again with this flag, in the background.
     pub reopen: bool,
+    /// Save a record if the session changed, delete old saved records, and
+    /// do nothing else. A timer runs this.
+    pub save: bool,
+    /// Use the newest record saved before this computer booted.
+    pub before_boot: bool,
     pub help: bool,
 }
 
@@ -486,6 +548,8 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
         match a.as_str() {
             "--go" => cli.go = true,
             "--reopen" => cli.reopen = true,
+            "--save" => cli.save = true,
+            "--before-boot" => cli.before_boot = true,
             "-h" | "--help" => cli.help = true,
             "--from" => {
                 let file = it.next().ok_or("--from needs a file")?;
@@ -498,6 +562,12 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     }
     if cli.reopen && (cli.from.is_none() || cli.session.is_none()) {
         return Err("--reopen needs --from FILE and a session".into());
+    }
+    if cli.save && (cli.go || cli.from.is_some() || cli.before_boot || cli.reopen) {
+        return Err("--save takes only a session".into());
+    }
+    if cli.before_boot && cli.from.is_some() {
+        return Err("use --before-boot or --from FILE, not both".into());
     }
     Ok(cli)
 }
@@ -847,6 +917,82 @@ mod tests {
     }
 
     #[test]
+    fn an_exited_session_is_not_running() {
+        let out = "cockpit [Created 9days ago] (current)\n\
+                   work [Created 1h ago] (EXITED - attach to resurrect)\n";
+        assert!(is_running(out, "cockpit"));
+        assert!(!is_running(out, "work"));
+        assert!(!is_running(out, "cock"));
+        assert!(!is_running("", "cockpit"));
+    }
+
+    #[test]
+    fn same_content_ignores_when_it_was_saved() {
+        let a = Record {
+            version: 2,
+            session: "cockpit".into(),
+            saved_at: "2026-12-09T19:20:00-05:00".into(),
+            tabs: vec![Tab {
+                name: "API".into(),
+                panes: vec![agent("c-1", "/w")],
+            }],
+            background: vec![],
+        };
+        let mut b = a.clone();
+        b.saved_at = "2026-12-09T19:25:00-05:00".into();
+        assert!(same_content(&a, &b));
+        b.tabs[0].name = "API v2".into();
+        assert!(!same_content(&a, &b));
+        let mut c = a.clone();
+        c.tabs[0].panes[0].id = "c-2".into();
+        assert!(!same_content(&a, &c));
+    }
+
+    #[test]
+    fn boot_time_reads_btime() {
+        let stat = "cpu  1 2 3\nintr 9\nbtime 1765327440\nprocesses 12\n";
+        assert_eq!(boot_time(stat), Some(1765327440));
+        assert_eq!(boot_time("cpu  1 2 3\n"), None);
+    }
+
+    #[test]
+    fn newest_before_boot_skips_later_empty_and_other_sessions() {
+        let s = |p: &str, session: &str, time: i64, tabs: usize| Saved {
+            path: PathBuf::from(p),
+            session: session.into(),
+            time,
+            tabs,
+        };
+        let saved = [
+            s("/old", "cockpit", 100, 3),
+            s("/last", "cockpit", 190, 5),
+            s("/empty", "cockpit", 195, 0),
+            s("/other", "work", 199, 2),
+            s("/after", "cockpit", 210, 5),
+        ];
+        let boot = 200;
+        assert_eq!(
+            newest_before(&saved, "cockpit", boot).map(|s| &s.path),
+            Some(&PathBuf::from("/last"))
+        );
+        assert_eq!(newest_before(&saved, "cockpit", 50), None);
+        assert_eq!(newest_before(&saved, "nosuch", boot), None);
+    }
+
+    #[test]
+    fn to_prune_keeps_the_newest() {
+        let f = |p: &str, t: i64| (PathBuf::from(p), t);
+        let files = [f("/b", 20), f("/d", 40), f("/a", 10), f("/c", 30)];
+        assert_eq!(
+            to_prune(&files, 2),
+            [PathBuf::from("/b"), PathBuf::from("/a")]
+        );
+        assert!(to_prune(&files, 4).is_empty());
+        assert!(to_prune(&files, 10).is_empty());
+        assert_eq!(to_prune(&files, 0).len(), 4);
+    }
+
+    #[test]
     fn zellij_outputs() {
         assert_eq!(parse_tab_id("12\n"), Some(12));
         assert_eq!(parse_tab_id(""), None);
@@ -938,6 +1084,19 @@ mod tests {
         assert!(parse(&["a", "b"]).is_err());
         assert!(parse(&["--reopen", "work"]).is_err());
         assert!(parse(&["--reopen", "--from", "/r.json", "work"]).is_ok());
+        assert_eq!(
+            parse(&["--save", "work"]).unwrap(),
+            Cli {
+                session: Some("work".into()),
+                save: true,
+                ..Cli::default()
+            }
+        );
+        assert!(parse(&["--save", "--go"]).is_err());
+        assert!(parse(&["--save", "--from", "/r.json"]).is_err());
+        assert!(parse(&["--save", "--before-boot"]).is_err());
+        assert!(parse(&["--go", "--before-boot"]).unwrap().before_boot);
+        assert!(parse(&["--before-boot", "--from", "/r.json"]).is_err());
     }
 
     #[test]

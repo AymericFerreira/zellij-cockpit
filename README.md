@@ -595,6 +595,8 @@ cockpit-restart                     # show the plan for the session "cockpit", c
 cockpit-restart work                # the same, for the session "work"
 cockpit-restart --go                # restart "cockpit" and reopen its conversations
 cockpit-restart --go --from FILE    # reopen the tabs saved in FILE, if a restart went wrong
+cockpit-restart --go --before-boot  # after a reboot: reopen the last record saved before it
+cockpit-restart --save              # save a record only if the session changed, for a timer
 ```
 
 ![cockpit-restart shows its plan: each tab, each pane, and the conversation it resumes](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/restart.gif)
@@ -663,6 +665,31 @@ Each one is named `<session>-<date>-<time>.json` and looks like this:
 `tabs` is in order, and the `panes` of a tab go top to bottom, then left to right.
 `id` is the conversation id, `name` is the conversation name, and `program` is the Claude Code binary the pane ran.
 You can edit a record before you pass it to `--from`, for example to leave out a tab.
+
+### Saving a record every 5 minutes
+
+A record only helps if it was saved before things went wrong.
+On Linux, `just autosave` installs a systemd user timer that runs `cockpit-restart --save` every 5 minutes.
+`just autosave work` does the same for the session "work", and `just autosave-off` stops it.
+Run these in a clone of this repo: the release tarball does not have the timer.
+
+`--save` writes a record only when the tabs or their conversations changed.
+It skips a session that is not running, or that has no Claude Code pane.
+Its records go to `~/.local/state/cockpit-restart/auto/<session>/`, and it keeps the newest 100 there.
+Records saved by hand stay where they are, and it never deletes them.
+
+After a reboot, zellij can bring back the session, but a pane you started with a plain `claude` gets a new conversation.
+Run this from a plain terminal, outside the session:
+
+```bash
+cockpit-restart --before-boot       # show the last record saved before the boot
+cockpit-restart --go --before-boot  # restart the session with it
+```
+
+If the session already runs again, `--go` saves it as it is now before it replaces it.
+
+The timer gets `PATH`, `XDG_STATE_HOME` and `ZELLIJ_SOCKET_DIR` from the shell that ran `just autosave`.
+If one of them changes, or zellij moves, run `just autosave` again.
 
 ## How it works
 
