@@ -218,16 +218,16 @@ fn autosave(session: &str) {
         return;
     }
     let dir = auto_dir(session).unwrap_or_else(|e| fail(&e));
-    let newest = json_files(&dir)
-        .into_iter()
-        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    if let Some((path, _)) = newest
-        && let Ok(last) = try_load(&path)
+    // Compare with the records saved by hand too: `--before-boot` takes the
+    // newest of them all, so that one must match the session as it is now.
+    let saved = all_saved();
+    if let Some(newest) = restart::newest_before(&saved, session, i64::MAX)
+        && let Ok(last) = try_load(&newest.path)
         && restart::same_content(&last, &record)
     {
         println!(
             "'{session}' did not change since {}, nothing saved.",
-            path.display()
+            newest.path.display()
         );
         return;
     }
@@ -243,6 +243,36 @@ fn autosave(session: &str) {
             Err(e) => eprintln!("cockpit-restart: cannot delete {}: {e}", old.display()),
         }
     }
+}
+
+/// Every record there is: the ones saved by hand and the ones `--save`
+/// wrote, of all sessions.
+fn all_saved() -> Vec<restart::Saved> {
+    let dir = state_dir().unwrap_or_else(|e| fail(&e));
+    let mut files = json_files(&dir);
+    if let Ok(entries) = fs::read_dir(dir.join("auto")) {
+        for entry in entries.flatten() {
+            files.extend(json_files(&entry.path()));
+        }
+    }
+    files
+        .into_iter()
+        .filter_map(|(path, written)| {
+            let record = try_load(&path)
+                .inspect_err(|e| eprintln!("cockpit-restart: skipped a record: {e}"))
+                .ok()?;
+            // Old records have no saved_at: the file time stands in.
+            let time = chrono::DateTime::parse_from_rfc3339(&record.saved_at)
+                .map(|t| t.timestamp_millis())
+                .unwrap_or(written);
+            Some(restart::Saved {
+                path,
+                session: record.session,
+                time,
+                tabs: record.tabs.len(),
+            })
+        })
+        .collect()
 }
 
 /// The newest record of `session` saved before this computer booted, from
@@ -262,31 +292,7 @@ fn before_boot(session: &str) -> PathBuf {
                 .to_string()
         })
         .unwrap_or_else(|| boot.to_string());
-    let dir = state_dir().unwrap_or_else(|e| fail(&e));
-    let mut files = json_files(&dir);
-    if let Ok(entries) = fs::read_dir(dir.join("auto")) {
-        for entry in entries.flatten() {
-            files.extend(json_files(&entry.path()));
-        }
-    }
-    let saved: Vec<restart::Saved> = files
-        .into_iter()
-        .filter_map(|(path, written)| {
-            let record = try_load(&path)
-                .inspect_err(|e| eprintln!("cockpit-restart: skipped a record: {e}"))
-                .ok()?;
-            // Old records have no saved_at: the file time stands in.
-            let time = chrono::DateTime::parse_from_rfc3339(&record.saved_at)
-                .map(|t| t.timestamp_millis())
-                .unwrap_or(written);
-            Some(restart::Saved {
-                path,
-                session: record.session,
-                time,
-                tabs: record.tabs.len(),
-            })
-        })
-        .collect();
+    let saved = all_saved();
     match restart::newest_before(&saved, session, boot * 1000) {
         Some(found) => {
             println!(
@@ -296,8 +302,7 @@ fn before_boot(session: &str) -> PathBuf {
             found.path.clone()
         }
         None => fail(&format!(
-            "no record of '{session}' was saved before the boot at {when}, in {}.",
-            dir.display()
+            "no record of '{session}' was saved before the boot at {when}."
         )),
     }
 }

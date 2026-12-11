@@ -708,6 +708,13 @@ def boot_time() -> int:
 def autosave_and_restore_before_boot(w: World) -> None:
     """`--save` saves on change and keeps the newest; `--before-boot` reopens the pre-boot one."""
     office(w)
+    # As in a real config: a session that ended stays listed as EXITED.
+    config = w.config / "zellij" / "config.kdl"
+    text = config.read_text()
+    off = "session_serialization false\n"
+    check(off in text, "the kit no longer turns session_serialization off")
+    on = "session_serialization true\nserialization_interval 1\n"
+    config.write_text(text.replace(off, on))
     w.start()
     restart = str(w.bin / "cockpit-restart")
     auto = w.root / "state" / "cockpit-restart" / "auto" / w.session
@@ -794,6 +801,16 @@ def autosave_and_restore_before_boot(w: World) -> None:
     check(len(by_hand) == 1, f"{len(by_hand)} records of the replaced session, not 1")
     check(by_hand[0]["tabs"][0]["name"] == "renamed after boot", f"wrong record: {by_hand}")
 
+    # A newer record saved by hand does not hide that the session went back
+    # to what the timer saved before: the timer saves it again.
+    w.zellij("go-to-tab-name", first_tab)
+    w.zellij("rename-tab", "only for a moment")
+    out = w.run([restart, w.session])
+    check("only for a moment" in out.stdout, f"the save by hand: {out.stdout}{out.stderr}")
+    w.zellij("rename-tab", first_tab)
+    back = save()
+    check("saved 4 tabs" in back, f"the save after a save by hand: {back}")
+
     # After a real reboot the session is dead: restore again from there.
     # The sleep keeps tmux alive once the zellij client is gone.
     w.tmux("new-window", "-d", "-t", "main", "sleep 120")
@@ -801,9 +818,10 @@ def autosave_and_restore_before_boot(w: World) -> None:
 
     def dead() -> bool:
         listed = w.run(["zellij", "list-sessions", "--no-formatting"]).stdout
-        return all("EXITED" in l for l in listed.splitlines() if w.session in l)
+        return any(w.session in l and "EXITED" in l for l in listed.splitlines())
 
-    w.wait(dead, 10, "the session to end")
+    w.wait(dead, 10, "the session to be listed as EXITED")
+    by_hand = list(auto.parents[1].glob("*.json"))
     count = len(w.claude_starts())
     w.tmux("new-window", "-t", "main", f"{restart} --go --before-boot {w.session}")
     w.wait(lambda: len(w.claude_starts()) == count + len(ids), 60, "the chats to resume again")
@@ -813,5 +831,5 @@ def autosave_and_restore_before_boot(w: World) -> None:
         f"not the same chats: {again}",
     )
     w.wait(lambda: tabs() == want, 30, f"the tabs {want} again")
-    by_hand = list(auto.parents[1].glob("*.json"))
-    check(len(by_hand) == 1, f"a dead session was saved: {by_hand}")
+    after = list(auto.parents[1].glob("*.json"))
+    check(len(after) == len(by_hand), f"a dead session was saved: {after}")
