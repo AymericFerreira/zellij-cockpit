@@ -11,8 +11,9 @@
 # - `--session <test> action ...`, or `action ...` inside the test session,
 #   but `switch-session` only to the test session,
 # - read-only calls: list-sessions, and list-panes or dump-screen,
-# - kill-session or delete-session of the test session only.
-# It refuses everything else, like kill-all-sessions or attach.
+# - kill-session or delete-session (also with --force) of the test session,
+# - attach (also with --create) to the test session, as cockpit-restart does.
+# It refuses everything else, like kill-all-sessions or attach elsewhere.
 REAL='@REAL@'
 SESSION='@SESSION@'
 SOCK='@SOCK@'
@@ -27,10 +28,10 @@ block() {
   exit 1
 }
 
-# Sets: named (the --session value), sub (the subcommand), first and
-# second (the two words after it), version (1 for --version alone).
+# Sets: named (the --session value), sub (the subcommand), first, second
+# and third (the words after it), version (1 for --version alone).
 parse() {
-  named='' sub='' first='' second='' version=''
+  named='' sub='' first='' second='' third='' version=''
   while [ $# -gt 0 ]; do
     case "$1" in
       # zellij also reads these forms. Refuse them rather than parse them.
@@ -47,6 +48,7 @@ parse() {
         sub=$1
         first=${2-}
         second=${3-}
+        third=${4-}
         return 0 ;;
     esac
   done
@@ -79,6 +81,13 @@ case "$sub" in
     block ;;
   kill-session | k | delete-session | d)
     [ "$first" = "$SESSION" ] && [ -z "$second" ] && allow "$@"
+    [ "$first" = "--force" ] && [ "$second" = "$SESSION" ] && [ -z "$third" ] && allow "$@"
+    block ;;
+  attach | a)
+    [ "$first" = "$SESSION" ] && [ -z "$second" ] && allow "$@"
+    case "$first" in
+      --create | -c) [ "$second" = "$SESSION" ] && [ -z "$third" ] && allow "$@" ;;
+    esac
     block ;;
   *) block ;;
 esac

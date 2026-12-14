@@ -9,12 +9,15 @@ fake team; `w.start()` starts the session.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
 
 from fixture import DARK, ENV, GUIDE, RATE, RETRY, office, pr_url, tag
-from kit import Failure, World, flock, kdl
+from kit import REPO, Failure, World, flock, kdl
 
 SCENARIOS: dict[str, Callable[[World], None]] = {}
 
@@ -47,6 +50,10 @@ def guard(w: World) -> None:
         (["delete-all-sessions", "--yes"], {}),
         (["attach", "cockpit"], {}),
         (["kill-session", "cockpit"], {}),
+        (["attach", "--create", "cockpit"], {}),
+        (["attach", "--create", w.session, "cockpit"], {}),
+        (["delete-session", "--force", "cockpit"], {}),
+        (["delete-session", "--force", w.session, "cockpit"], {}),
         (["--session", "cockpit", "action", "close-pane"], {}),
         (["--session", w.session, "kill-all-sessions"], {}),
         (["action", "switch-session", "cockpit"], {"ZELLIJ_SESSION_NAME": w.session}),
@@ -687,3 +694,302 @@ def open_ready_shortcut(w: World) -> None:
         f"o opened {opened(w)[-1]}, not #482",
     )
     w.wait(lambda: not popup(), 10, "the popup to close once the PR opened")
+
+
+def boot_time() -> int:
+    """When this computer booted, in seconds since 1970."""
+    for line in Path("/proc/stat").read_text().splitlines():
+        if line.startswith("btime "):
+            return int(line.split()[1])
+    raise Failure("no btime in /proc/stat")
+
+
+@scenario
+def autosave_and_restore_before_boot(w: World) -> None:
+    """`--save` saves on change and keeps the newest; `--before-boot` reopens the pre-boot one."""
+    office(w)
+    # As in a real config: a session that ended stays listed as EXITED.
+    config = w.config / "zellij" / "config.kdl"
+    text = config.read_text()
+    off = "session_serialization false\n"
+    check(off in text, "the kit no longer turns session_serialization off")
+    on = "session_serialization true\nserialization_interval 1\n"
+    config.write_text(text.replace(off, on))
+    w.start()
+    restart = str(w.bin / "cockpit-restart")
+    auto = w.root / "state" / "cockpit-restart" / "auto" / w.session
+
+    def save() -> str:
+        out = w.run([restart, "--save", w.session])
+        check(out.returncode == 0, f"--save failed: {out.stdout}{out.stderr}")
+        return out.stdout
+
+    first = save()
+    check("saved 4 tabs" in first, f"the first save: {first}")
+    files = list(auto.glob("*.json"))
+    check(len(files) == 1, f"not one record: {files}")
+    again = save()
+    check("did not change" in again, f"the second save: {again}")
+    check(len(list(auto.glob("*.json"))) == 1, "an unchanged session was saved again")
+
+    # Make that record look saved a minute before this computer booted.
+    boot = boot_time()
+    record = json.loads(files[0].read_text())
+    when = boot - 60
+    record["saved_at"] = (
+        datetime.fromtimestamp(when).astimezone().isoformat(timespec="seconds")
+    )
+    files[0].write_text(json.dumps(record))
+    os.utime(files[0], (when, when))
+    # 100 older records with no tab: one too many once the next one is saved.
+    for i in range(100):
+        old = auto / f"old-{i:03}.json"
+        old.write_text(json.dumps({**record, "saved_at": "", "tabs": []}))
+        t = when - 3600 - i
+        os.utime(old, (t, t))
+
+    # A change after the boot is saved, and the oldest record goes.
+    first_tab = record["tabs"][0]["name"]
+    w.zellij("go-to-tab-name", first_tab)
+    w.zellij("rename-tab", "renamed after boot")
+    third = save()
+    check("saved 4 tabs" in third, f"the save after a change: {third}")
+    check("deleted" in third and "old-099.json" in third, f"no old record deleted: {third}")
+    left = list(auto.glob("*.json"))
+    check(len(left) == 100, f"{len(left)} records left, not 100")
+    check(files[0].exists(), "the pre-boot record was deleted")
+
+    # Without --go it only shows the plan of the pre-boot record.
+    plan = w.run([restart, "--before-boot", w.session])
+    check(plan.returncode == 0, f"--before-boot failed: {plan.stdout}{plan.stderr}")
+    check(files[0].name in plan.stdout, f"not the pre-boot record: {plan.stdout}")
+    check("renamed after boot" not in plan.stdout, f"the plan has the new tab: {plan.stdout}")
+
+    # Restore from a terminal outside the session, as after a reboot.
+    w.tmux("new-window", "-t", "main", f"{restart} --go --before-boot {w.session}")
+    ids = [p["id"] for t in record["tabs"] for p in t["panes"]]
+    check(len(ids) == 5, f"the record has {len(ids)} panes, not 5: {ids}")
+
+    def resumed() -> bool:
+        starts = "\n".join(w.claude_starts())
+        return all(f"[--resume] [{i}]" in starts for i in ids)
+
+    w.wait(resumed, 60, "every conversation of the pre-boot record to resume")
+    want = [t["name"] for t in record["tabs"]]
+
+    def tabs() -> list[str]:
+        try:
+            return w.zellij("query-tab-names").splitlines()
+        except Failure:
+            return []
+
+    w.wait(lambda: tabs() == want, 30, f"the tabs {want}")
+
+    # Each chat is back in its own tab: a new record has the same places.
+    def places(r: dict) -> list:
+        return [(t["name"], [(p["id"], p["cwd"]) for p in t["panes"]]) for t in r["tabs"]]
+
+    def restored() -> bool:
+        w.run([restart, "--save", w.session])
+        newest = max(auto.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+        return places(json.loads(newest.read_text())) == places(record)
+
+    w.wait(restored, 30, "each conversation in its own tab")
+
+    # The session that the restore replaced was saved first.
+    by_hand = [json.loads(p.read_text()) for p in auto.parents[1].glob("*.json")]
+    check(len(by_hand) == 1, f"{len(by_hand)} records of the replaced session, not 1")
+    check(by_hand[0]["tabs"][0]["name"] == "renamed after boot", f"wrong record: {by_hand}")
+
+    # A newer record saved by hand does not hide that the session went back
+    # to what the timer saved before: the timer saves it again.
+    w.zellij("go-to-tab-name", first_tab)
+    w.zellij("rename-tab", "only for a moment")
+    out = w.run([restart, w.session])
+    check("only for a moment" in out.stdout, f"the save by hand: {out.stdout}{out.stderr}")
+    w.zellij("rename-tab", first_tab)
+    back = save()
+    check("saved 4 tabs" in back, f"the save after a save by hand: {back}")
+
+    # After a real reboot the session is dead: restore again from there.
+    # The sleep keeps tmux alive once the zellij client is gone.
+    w.tmux("new-window", "-d", "-t", "main", "sleep 120")
+    w.run(["zellij", "kill-session", w.session])
+
+    def dead() -> bool:
+        listed = w.run(["zellij", "list-sessions", "--no-formatting"]).stdout
+        return any(w.session in l and "EXITED" in l for l in listed.splitlines())
+
+    w.wait(dead, 10, "the session to be listed as EXITED")
+    by_hand = list(auto.parents[1].glob("*.json"))
+    count = len(w.claude_starts())
+    w.tmux("new-window", "-t", "main", f"{restart} --go --before-boot {w.session}")
+    w.wait(lambda: len(w.claude_starts()) == count + len(ids), 60, "the chats to resume again")
+    again = w.claude_starts()[count:]
+    check(
+        all(any(f"[--resume] [{i}]" in l for l in again) for i in ids),
+        f"not the same chats: {again}",
+    )
+    w.wait(lambda: tabs() == want, 30, f"the tabs {want} again")
+    after = list(auto.parents[1].glob("*.json"))
+    check(len(after) == len(by_hand), f"a dead session was saved: {after}")
+
+
+@scenario
+def restore_fails_before_the_kill(w: World) -> None:
+    """A restore that cannot write its files leaves the session and its tabs alone."""
+    office(w)
+    w.start()
+    restart = str(w.bin / "cockpit-restart")
+    state = w.root / "state" / "cockpit-restart"
+    out = w.run([restart, w.session])
+    check(out.returncode == 0, f"the save by hand: {out.stdout}{out.stderr}")
+    record = next(state.glob("*.json"))
+    tabs = w.zellij("query-tab-names")
+    panes = sorted(p["id"] for p in w.agent_panes())
+    starts = w.claude_starts()
+
+    # A zellij that cannot read the session, as when its server is in trouble.
+    broken = w.root / "broken"
+    broken.mkdir()
+    fake = broken / "zellij"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'case " $* " in *" list-panes "*) echo "no answer" >&2; exit 1 ;; esac\n'
+        f'exec {w.bin}/zellij "$@"\n'
+    )
+    fake.chmod(0o755)
+    broken_path = f"{broken}:{w.env()['PATH']}"
+    warning = "cannot save the session as it is now: cannot read session"
+
+    def refused(why: str, **env: str) -> str:
+        """Run the restore, and check that it fails with the session intact."""
+        out = w.run([restart, "--go", "--from", str(record), w.session], **env)
+        check(out.returncode != 0, f"{why}: the restore did not fail: {out.stdout}")
+        check("Permission denied" in out.stderr, f"{why}: the message: {out.stderr}")
+        said = "nothing was restarted" in out.stderr.lower()
+        check(said, f"{why}: the message: {out.stderr}")
+        check(str(state) in out.stderr, f"{why}: no path in the message: {out.stderr}")
+        listed = w.run(["zellij", "list-sessions", "--no-formatting"]).stdout
+        check(w.session in listed, f"{why}: the session is gone: {out.stderr}")
+        check(w.zellij("query-tab-names") == tabs, f"{why}: the tabs changed")
+        now = sorted(p["id"] for p in w.agent_panes())
+        check(now == panes, f"{why}: the agent panes were {panes}, now {now}")
+        check(w.claude_starts() == starts, f"{why}: a chat started again")
+        return out.stderr
+
+    state.chmod(0o500)
+    try:
+        # The record of the session as it is now cannot be written.
+        refused("no record")
+        # No record to write here, so the log file is what fails.
+        err = refused("no log", PATH=broken_path)
+        check(warning in err, f"no warning: {err}")
+    finally:
+        state.chmod(0o700)
+
+    # A session that cannot be read is no reason to stop.
+    err_file = w.root / "restart.err"
+    w.tmux(
+        "new-window",
+        "-t",
+        "main",
+        f"PATH={broken_path} {restart} --go --from {record} {w.session} 2>{err_file}",
+    )
+    ids = [p["id"] for t in json.loads(record.read_text())["tabs"] for p in t["panes"]]
+
+    def resumed() -> bool:
+        new = "\n".join(w.claude_starts()[len(starts) :])
+        return all(f"[--resume] [{i}]" in new for i in ids)
+
+    w.wait(resumed, 60, "the chats of a session that cannot be read to resume")
+    check(warning in err_file.read_text(), f"no warning: {err_file.read_text()}")
+
+
+@scenario
+def autosave_recipes_take_any_name(w: World) -> None:
+    """`just autosave` and the recipes that stop it pass any session name safely."""
+    just = shutil.which("just")
+    check(just, "no `just` on PATH")
+    log = w.root / "systemctl.log"
+    units = w.config / "systemd" / "user"
+    wants = units / "timers.target.wants"
+    # Like the real one, it makes a link per enabled timer. This world has its
+    # own XDG_RUNTIME_DIR, so even the real one could not reach your systemd.
+    systemctl = w.bin / "systemctl"
+    systemctl.write_text(
+        "#!/bin/sh\n"
+        f"{{ printf '[%s]' \"$@\"; echo; }} >> {log}\n"
+        'case "$2" in\n'
+        f'  enable) mkdir -p {wants} && ln -s ../cockpit-autosave@.timer "{wants}/$4" ;;\n'
+        f'  disable) rm "{wants}/$4" ;;\n'
+        "esac\n"
+    )
+    journalctl = w.bin / "journalctl"
+    journalctl.write_text(f"#!/bin/sh\n{{ printf '[%s]' \"$@\"; echo; }} >> {log}\n")
+    plugins = w.home / ".config" / "zellij" / "plugins"
+    plugins.mkdir(parents=True)
+    installed = plugins / "cockpit-restart"
+    installed.write_text("#!/bin/sh\n")
+    for f in [systemctl, journalctl, installed]:
+        f.chmod(0o755)
+
+    def recipe(*args: str) -> tuple[str, list[str]]:
+        """Run a recipe. Return what it printed, and the new systemctl calls."""
+        log.write_text("")
+        out = w.run([just, "--justfile", str(REPO / "justfile"), *args])
+        said = f"{out.stdout}{out.stderr}"
+        check(out.returncode == 0, f"just {args}: {said}")
+        ran = [l for l in said.splitlines() if l.startswith("INJECTED")]
+        check(not ran, f"just {args} ran the name as shell code: {said}")
+        return said, log.read_text().splitlines()
+
+    def links() -> list[str]:
+        return sorted(p.name for p in wants.iterdir())
+
+    names = {
+        "cockpit": "cockpit",
+        "my work": r"my\x20work",
+        "my-work": r"my\x2dwork",
+        'q"; echo INJECTED; "': r"q\x22\x3b\x20echo\x20INJECTED\x3b\x20\x22",
+        "it's $(echo INJECTED)": r"it\x27s\x20\x24\x28echo\x20INJECTED\x29",
+    }
+    for name, instance in names.items():
+        unit = f"cockpit-autosave@{instance}"
+        said, calls = recipe("autosave", name)
+        check(f"Autosave is on for '{name}'" in said, f"{name}: {said}")
+        want = [
+            "[--user][daemon-reload]",
+            f"[--user][enable][--now][{unit}.timer]",
+            f"[--user][start][{unit}.service]",
+            f"[--user][-u][{unit}.service][_COMM=cockpit-restart][-n][1][-o][cat][--no-pager]",
+            f"[--user][list-timers][{unit}.timer][--no-pager]",
+        ]
+        check(calls == want, f"{name}: the calls were {calls}")
+        check(links() == [f"{unit}.timer"], f"{name}: the timers are {links()}")
+        # %I is the instance name, unescaped. %i would give `my\x20work`.
+        back = w.run(["systemd-escape", "--unescape", "--", instance]).stdout
+        check(back == f"{name}\n", f"{name}: %I gives {back}")
+        _, calls = recipe("autosave-off", name)
+        want = [f"[--user][disable][--now][{unit}.timer]"]
+        check(calls == want, f"{name}: the calls to stop were {calls}")
+        check(links() == [], f"{name}: a timer stayed: {links()}")
+    service = (units / "cockpit-autosave@.service").read_text()
+    start = "ExecStart=:%h/.config/zellij/plugins/cockpit-restart --save %I\n"
+    check(start in service, f"the unit does not pass %I as it is: {service}")
+
+    # No name is "cockpit", and uninstall stops every timer there is.
+    recipe("autosave")
+    check(links() == ["cockpit-autosave@cockpit.timer"], f"the default: {links()}")
+    recipe("autosave-off")
+    for name in names:
+        recipe("autosave", name)
+    _, calls = recipe("autosave-uninstall")
+    stopped = sorted(c for c in calls if "[disable]" in c)
+    want = sorted(
+        f"[--user][disable][--now][cockpit-autosave@{i}.timer]" for i in names.values()
+    )
+    check(stopped == want, f"uninstall stopped {stopped}")
+    check(links() == [], f"uninstall left {links()}")
+    left = list(units.glob("cockpit-autosave@*"))
+    check(not left, f"uninstall left {left}")
