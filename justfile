@@ -150,14 +150,20 @@ autosave session="cockpit":
     cp assets/systemd/cockpit-autosave@.timer "$units/"
     systemctl --user daemon-reload
     systemctl --user enable --now "$unit.timer"
-    # Save once now, and show what it said.
-    systemctl --user start "$unit.service"
-    journalctl --user -u "$unit.service" _COMM=cockpit-restart -n 1 -o cat --no-pager
+    # Save once now, and show what it said, also when it failed.
+    code=0
+    systemctl --user start "$unit.service" || code=$?
+    journalctl --user -u "$unit.service" _COMM=cockpit-restart -n 1 -o cat --no-pager || true
+    if [ "$code" -ne 0 ]; then
+        echo "The timer is on for '$session', but the first save failed." >&2
+        exit "$code"
+    fi
     echo ""
     echo "Autosave is on for '$session'. Next run:"
     systemctl --user list-timers "$unit.timer" --no-pager | sed -n 2p
 
 # Stop every autosave timer and remove the unit files. The records stay.
+# When systemctl fails, it warns and goes on, so `just uninstall` removes the rest.
 [private]
 autosave-uninstall:
     #!/usr/bin/env bash
@@ -166,10 +172,15 @@ autosave-uninstall:
     [ -e "$units/cockpit-autosave@.timer" ] || exit 0
     for timer in "$units"/timers.target.wants/cockpit-autosave@*.timer; do
         [ -L "$timer" ] || continue
-        systemctl --user disable --now "$(basename "$timer")"
+        name=$(basename "$timer")
+        systemctl --user disable --now "$name" || {
+            echo "Warning: systemctl could not stop $name. It can run until you reboot." >&2
+            rm -f "$timer"
+        }
     done
     rm -f "$units/cockpit-autosave@.service" "$units/cockpit-autosave@.timer"
-    systemctl --user daemon-reload
+    systemctl --user daemon-reload ||
+        echo "Warning: systemd did not reload. It can show the old units until you reboot." >&2
 
 # Stop saving records of a zellij session. The records stay.
 [group("install")]
