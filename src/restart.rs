@@ -411,21 +411,27 @@ pub fn tab_ids(list_tabs: &Value) -> Vec<u64> {
         .collect()
 }
 
-/// True when `zellij list-sessions --no-formatting` lists `session`. Each
-/// line is a name, then details like `[Created 2m ago]`.
-pub fn is_listed(list_sessions: &str, session: &str) -> bool {
+/// What `zellij list-sessions --no-formatting` says about `session` after
+/// its name, or None when it does not list it. Each line is a name, then
+/// ` [Created 2m ago] ` and the state. A name can hold spaces, brackets and
+/// the word EXITED, so the name ends at the last ` [Created `.
+fn details<'a>(list_sessions: &'a str, session: &str) -> Option<&'a str> {
     list_sessions
         .lines()
-        .any(|l| l == session || l.starts_with(&format!("{session} ")))
+        .map(|l| l.rsplit_once(" [Created ").unwrap_or((l, "")))
+        .find_map(|(name, details)| (name == session).then_some(details))
+}
+
+/// True when `zellij list-sessions --no-formatting` lists `session`.
+pub fn is_listed(list_sessions: &str, session: &str) -> bool {
+    details(list_sessions, session).is_some()
 }
 
 /// True when `zellij list-sessions --no-formatting` lists `session` as
 /// running. An exited session waits to be resurrected: it has no panes to
 /// read.
 pub fn is_running(list_sessions: &str, session: &str) -> bool {
-    list_sessions
-        .lines()
-        .any(|l| (l == session || l.starts_with(&format!("{session} "))) && !l.contains("EXITED"))
+    details(list_sessions, session).is_some_and(|d| !d.contains("EXITED"))
 }
 
 /// True when two records reopen the same tabs. The time they were saved
@@ -924,6 +930,30 @@ mod tests {
         assert!(!is_running(out, "work"));
         assert!(!is_running(out, "cock"));
         assert!(!is_running("", "cockpit"));
+    }
+
+    #[test]
+    fn exited_in_a_session_name_is_not_its_state() {
+        let running = "EXITED-x [Created 1s ago] \n";
+        assert!(is_listed(running, "EXITED-x"));
+        assert!(is_running(running, "EXITED-x"));
+        let exited = "EXITED-x [Created 1h ago] (EXITED - attach to resurrect)\n";
+        assert!(is_listed(exited, "EXITED-x"));
+        assert!(!is_running(exited, "EXITED-x"));
+    }
+
+    #[test]
+    fn a_session_is_not_taken_for_one_with_a_longer_name() {
+        let out = "my work [Created 1s ago] \n\
+                   a [Created b [Created 2m ago] (current)\n";
+        for name in ["my work", "a [Created b"] {
+            assert!(is_listed(out, name), "{name}");
+            assert!(is_running(out, name), "{name}");
+        }
+        for name in ["my", "work", "my work ", "a"] {
+            assert!(!is_listed(out, name), "{name}");
+            assert!(!is_running(out, name), "{name}");
+        }
     }
 
     #[test]
