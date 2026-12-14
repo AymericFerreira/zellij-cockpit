@@ -687,6 +687,7 @@ cockpit-restart --go --before-boot  # restart the session with it
 ```
 
 If the session already runs again, `--go` saves it as it is now before it replaces it.
+If it cannot write that record, it stops and leaves the session alone.
 
 The timer gets `PATH`, `XDG_STATE_HOME` and `ZELLIJ_SOCKET_DIR` from the shell that ran `just autosave`.
 If one of them changes, or zellij moves, run `just autosave` again.

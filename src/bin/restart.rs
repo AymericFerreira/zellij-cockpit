@@ -117,23 +117,24 @@ fn main() {
 }
 
 /// Save the session as it is now, before another record replaces it. The
-/// restart goes on when this fails: the session can be what is broken.
+/// restart goes on when zellij cannot list or read the session: that can be
+/// why you restart it. When the session was read but its record cannot be
+/// written, this stops the program: the restart would lose it.
 fn save_current(session: &str) {
-    let saved = match is_running(session) {
+    let now = match is_running(session) {
         Ok(false) => return,
-        Ok(true) => read_session(session).and_then(|now| {
-            if now.tabs.is_empty() {
-                Ok(None)
-            } else {
-                save(&now).map(Some)
-            }
-        }),
+        Ok(true) => read_session(session),
         Err(e) => Err(e),
     };
-    match saved {
-        Ok(None) => {}
-        Ok(Some(path)) => println!("\nThe session as it is now is saved to {}", path.display()),
+    match now {
         Err(e) => eprintln!("cockpit-restart: cannot save the session as it is now: {e}"),
+        Ok(now) if now.tabs.is_empty() => {}
+        Ok(now) => match save(&now) {
+            Ok(path) => println!("\nThe session as it is now is saved to {}", path.display()),
+            Err(e) => fail(&format!(
+                "cannot save '{session}' as it is now, so nothing was restarted: {e}"
+            )),
+        },
     }
 }
 
@@ -384,10 +385,46 @@ fn read_session(session: &str) -> Result<Record, String> {
     Ok(restart::build(session, &panes, &found))
 }
 
-/// Kill the session, start the background copy that reopens the tabs, and
-/// turn into the new client.
+/// Get the background copy that reopens the tabs ready, kill the session,
+/// start the copy, and turn into the new client.
 fn go(record: &Record, saved: &Path) -> ! {
     let session = &record.session;
+
+    // First everything that can fail while the session is still there.
+    let stop = |e: String| -> ! { fail(&format!("{e}. Nothing was restarted.")) };
+    // The background copy writes to a log: the client owns this terminal.
+    let log_path = state_dir()
+        .and_then(|dir| {
+            fs::create_dir_all(&dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            Ok(dir.join(format!("{session}-{}.log", stamp())))
+        })
+        .unwrap_or_else(|e| stop(e));
+    let log = fs::File::create(&log_path)
+        .unwrap_or_else(|e| stop(format!("cannot write {}: {e}", log_path.display())));
+    let me = std::env::current_exe().unwrap_or_else(|e| stop(format!("cannot find myself: {e}")));
+    // `sh` starts the copy in the background and exits at once. The copy then
+    // belongs to init, which reaps it when it ends. A direct child would stay
+    // a zombie under the zellij client this program turns into.
+    let mut starter = Command::new("sh");
+    starter
+        .args(["-c", r#""$0" "$@" &"#])
+        .arg(me)
+        .args(["--reopen", "--from"])
+        .arg(saved)
+        .arg(session)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap_or_else(|e| stop(e.to_string())))
+        .stderr(log);
+    // SAFETY: setsid is async-signal-safe. Its own session keeps the copy
+    // running when this terminal closes.
+    unsafe {
+        starter.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
     println!("\nRestarting '{session}'...");
     // Both fail when the session is already gone. That is fine.
     let _ = process::run("zellij", &["kill-session", session], KILL_TIMEOUT);
@@ -416,37 +453,6 @@ fn go(record: &Record, saved: &Path) -> ! {
         )),
     }
 
-    // The background copy writes to a log: the client owns this terminal.
-    let log_path = state_dir()
-        .and_then(|dir| {
-            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            Ok(dir.join(format!("{session}-{}.log", stamp())))
-        })
-        .unwrap_or_else(|e| fail(&e));
-    let log = fs::File::create(&log_path)
-        .unwrap_or_else(|e| fail(&format!("cannot write {}: {e}", log_path.display())));
-    let me = std::env::current_exe().unwrap_or_else(|e| fail(&format!("cannot find myself: {e}")));
-    // `sh` starts the copy in the background and exits at once. The copy then
-    // belongs to init, which reaps it when it ends. A direct child would stay
-    // a zombie under the zellij client this program turns into.
-    let mut starter = Command::new("sh");
-    starter
-        .args(["-c", r#""$0" "$@" &"#])
-        .arg(me)
-        .args(["--reopen", "--from"])
-        .arg(saved)
-        .arg(session)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().unwrap_or_else(|e| fail(&e.to_string())))
-        .stderr(log);
-    // SAFETY: setsid is async-signal-safe. Its own session keeps the copy
-    // running when this terminal closes.
-    unsafe {
-        starter.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
     match starter.status() {
         Ok(s) if s.success() => {}
         Ok(s) => fail(&format!("cannot start the reopen step: sh exited with {s}")),

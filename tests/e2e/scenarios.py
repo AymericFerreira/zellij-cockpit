@@ -833,3 +833,74 @@ def autosave_and_restore_before_boot(w: World) -> None:
     w.wait(lambda: tabs() == want, 30, f"the tabs {want} again")
     after = list(auto.parents[1].glob("*.json"))
     check(len(after) == len(by_hand), f"a dead session was saved: {after}")
+
+
+@scenario
+def restore_fails_before_the_kill(w: World) -> None:
+    """A restore that cannot write its files leaves the session and its tabs alone."""
+    office(w)
+    w.start()
+    restart = str(w.bin / "cockpit-restart")
+    state = w.root / "state" / "cockpit-restart"
+    out = w.run([restart, w.session])
+    check(out.returncode == 0, f"the save by hand: {out.stdout}{out.stderr}")
+    record = next(state.glob("*.json"))
+    tabs = w.zellij("query-tab-names")
+    panes = sorted(p["id"] for p in w.agent_panes())
+    starts = w.claude_starts()
+
+    # A zellij that cannot read the session, as when its server is in trouble.
+    broken = w.root / "broken"
+    broken.mkdir()
+    fake = broken / "zellij"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'case " $* " in *" list-panes "*) echo "no answer" >&2; exit 1 ;; esac\n'
+        f'exec {w.bin}/zellij "$@"\n'
+    )
+    fake.chmod(0o755)
+    broken_path = f"{broken}:{w.env()['PATH']}"
+    warning = "cannot save the session as it is now: cannot read session"
+
+    def refused(why: str, **env: str) -> str:
+        """Run the restore, and check that it fails with the session intact."""
+        out = w.run([restart, "--go", "--from", str(record), w.session], **env)
+        check(out.returncode != 0, f"{why}: the restore did not fail: {out.stdout}")
+        check("Permission denied" in out.stderr, f"{why}: the message: {out.stderr}")
+        said = "nothing was restarted" in out.stderr.lower()
+        check(said, f"{why}: the message: {out.stderr}")
+        check(str(state) in out.stderr, f"{why}: no path in the message: {out.stderr}")
+        listed = w.run(["zellij", "list-sessions", "--no-formatting"]).stdout
+        check(w.session in listed, f"{why}: the session is gone: {out.stderr}")
+        check(w.zellij("query-tab-names") == tabs, f"{why}: the tabs changed")
+        now = sorted(p["id"] for p in w.agent_panes())
+        check(now == panes, f"{why}: the agent panes were {panes}, now {now}")
+        check(w.claude_starts() == starts, f"{why}: a chat started again")
+        return out.stderr
+
+    state.chmod(0o500)
+    try:
+        # The record of the session as it is now cannot be written.
+        refused("no record")
+        # No record to write here, so the log file is what fails.
+        err = refused("no log", PATH=broken_path)
+        check(warning in err, f"no warning: {err}")
+    finally:
+        state.chmod(0o700)
+
+    # A session that cannot be read is no reason to stop.
+    err_file = w.root / "restart.err"
+    w.tmux(
+        "new-window",
+        "-t",
+        "main",
+        f"PATH={broken_path} {restart} --go --from {record} {w.session} 2>{err_file}",
+    )
+    ids = [p["id"] for t in json.loads(record.read_text())["tabs"] for p in t["panes"]]
+
+    def resumed() -> bool:
+        new = "\n".join(w.claude_starts()[len(starts) :])
+        return all(f"[--resume] [{i}]" in new for i in ids)
+
+    w.wait(resumed, 60, "the chats of a session that cannot be read to resume")
+    check(warning in err_file.read_text(), f"no warning: {err_file.read_text()}")
