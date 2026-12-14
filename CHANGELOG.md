@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.3.0](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.2.0...v1.3.0) (2026-12-14)
+
+
+### Features
+
+* **restart:** save records on a timer and restore the pre-boot one ([#58](https://github.com/AymericFerreira/zellij-cockpit/issues/58)) ([149db34](https://github.com/AymericFerreira/zellij-cockpit/commit/149db341e5c0b0751b62a77227cf7420fea3bd3b))
+
+
+### Bug Fixes
+
+* **tree:** answer a dialog beside Claude Code's side panel ([#55](https://github.com/AymericFerreira/zellij-cockpit/issues/55)) ([eadb9d9](https://github.com/AymericFerreira/zellij-cockpit/commit/eadb9d9b460de24531f4f7472c7ff092038277e3))
+
 ## [1.2.0](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.1.4...v1.2.0) (2026-12-03)
 
 
