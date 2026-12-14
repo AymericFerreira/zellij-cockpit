@@ -1065,6 +1065,16 @@ def autosave_tells_why_the_first_save_failed(w: World) -> None:
         )
         check("Autosave is on" not in said, f"it says that all is well: {said}")
         check("[list-timers]" not in "".join(calls), f"the calls were {calls}")
+        # All the lines of this run, also the ones of systemd. The last line
+        # of cockpit-restart could come from an older save that worked.
+        shown = [c for c in calls if "[-u]" in c]
+        check(
+            len(shown) == 1
+            and "[--since][@" in shown[0]
+            and "[-n]" not in shown[0]
+            and "_COMM" not in shown[0],
+            f"it can show the lines of another run: {shown}",
+        )
         timer = ["cockpit-autosave@cockpit.timer"]
         check(r.links() == timer, f"the timers are {r.links()}")
         r.run("autosave-off")

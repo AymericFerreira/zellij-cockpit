@@ -150,14 +150,18 @@ autosave session="cockpit":
     cp assets/systemd/cockpit-autosave@.timer "$units/"
     systemctl --user daemon-reload
     systemctl --user enable --now "$unit.timer"
-    # Save once now, and show what it said, also when it failed.
+    # Save once now, and show what it said.
+    since="@$(date +%s)"
     code=0
     systemctl --user start "$unit.service" || code=$?
-    journalctl --user -u "$unit.service" _COMM=cockpit-restart -n 1 -o cat --no-pager || true
     if [ "$code" -ne 0 ]; then
+        # Every line of this run: when the program did not start, only
+        # systemd says why, and the last line of the program is an old one.
+        journalctl --user -u "$unit.service" --since "$since" -o cat --no-pager || true
         echo "The timer is on for '$session', but the first save failed." >&2
         exit "$code"
     fi
+    journalctl --user -u "$unit.service" _COMM=cockpit-restart -n 1 -o cat --no-pager || true
     echo ""
     echo "Autosave is on for '$session'. Next run:"
     systemctl --user list-timers "$unit.timer" --no-pager | sed -n 2p
