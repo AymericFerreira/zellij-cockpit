@@ -1,9 +1,11 @@
-# Save a cockpit-restart record of the zellij session %i, if it changed.
+# Save a cockpit-restart record of the zellij session %I, if it changed.
 # `just autosave` installs it, and fills in the variables of your shell.
 [Unit]
-Description=Save a cockpit-restart record of the zellij session %i
+Description=Save a cockpit-restart record of the zellij session %I
 
 [Service]
 Type=oneshot
 @ENVIRONMENT@
-ExecStart=%h/.config/zellij/plugins/cockpit-restart --save %i
+# %I is the session name, also with a space in it. The ":" keeps a "$" in the
+# name as it is.
+ExecStart=:%h/.config/zellij/plugins/cockpit-restart --save %I

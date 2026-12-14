@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fixture import DARK, ENV, GUIDE, RATE, RETRY, office, pr_url, tag
-from kit import Failure, World, flock, kdl
+from kit import REPO, Failure, World, flock, kdl
 
 SCENARIOS: dict[str, Callable[[World], None]] = {}
 
@@ -904,3 +904,92 @@ def restore_fails_before_the_kill(w: World) -> None:
 
     w.wait(resumed, 60, "the chats of a session that cannot be read to resume")
     check(warning in err_file.read_text(), f"no warning: {err_file.read_text()}")
+
+
+@scenario
+def autosave_recipes_take_any_name(w: World) -> None:
+    """`just autosave` and the recipes that stop it pass any session name safely."""
+    just = shutil.which("just")
+    check(just, "no `just` on PATH")
+    log = w.root / "systemctl.log"
+    units = w.config / "systemd" / "user"
+    wants = units / "timers.target.wants"
+    # Like the real one, it makes a link per enabled timer. This world has its
+    # own XDG_RUNTIME_DIR, so even the real one could not reach your systemd.
+    systemctl = w.bin / "systemctl"
+    systemctl.write_text(
+        "#!/bin/sh\n"
+        f"{{ printf '[%s]' \"$@\"; echo; }} >> {log}\n"
+        'case "$2" in\n'
+        f'  enable) mkdir -p {wants} && ln -s ../cockpit-autosave@.timer "{wants}/$4" ;;\n'
+        f'  disable) rm "{wants}/$4" ;;\n'
+        "esac\n"
+    )
+    journalctl = w.bin / "journalctl"
+    journalctl.write_text(f"#!/bin/sh\n{{ printf '[%s]' \"$@\"; echo; }} >> {log}\n")
+    plugins = w.home / ".config" / "zellij" / "plugins"
+    plugins.mkdir(parents=True)
+    installed = plugins / "cockpit-restart"
+    installed.write_text("#!/bin/sh\n")
+    for f in [systemctl, journalctl, installed]:
+        f.chmod(0o755)
+
+    def recipe(*args: str) -> tuple[str, list[str]]:
+        """Run a recipe. Return what it printed, and the new systemctl calls."""
+        log.write_text("")
+        out = w.run([just, "--justfile", str(REPO / "justfile"), *args])
+        said = f"{out.stdout}{out.stderr}"
+        check(out.returncode == 0, f"just {args}: {said}")
+        ran = [l for l in said.splitlines() if l.startswith("INJECTED")]
+        check(not ran, f"just {args} ran the name as shell code: {said}")
+        return said, log.read_text().splitlines()
+
+    def links() -> list[str]:
+        return sorted(p.name for p in wants.iterdir())
+
+    names = {
+        "cockpit": "cockpit",
+        "my work": r"my\x20work",
+        "my-work": r"my\x2dwork",
+        'q"; echo INJECTED; "': r"q\x22\x3b\x20echo\x20INJECTED\x3b\x20\x22",
+        "it's $(echo INJECTED)": r"it\x27s\x20\x24\x28echo\x20INJECTED\x29",
+    }
+    for name, instance in names.items():
+        unit = f"cockpit-autosave@{instance}"
+        said, calls = recipe("autosave", name)
+        check(f"Autosave is on for '{name}'" in said, f"{name}: {said}")
+        want = [
+            "[--user][daemon-reload]",
+            f"[--user][enable][--now][{unit}.timer]",
+            f"[--user][start][{unit}.service]",
+            f"[--user][-u][{unit}.service][_COMM=cockpit-restart][-n][1][-o][cat][--no-pager]",
+            f"[--user][list-timers][{unit}.timer][--no-pager]",
+        ]
+        check(calls == want, f"{name}: the calls were {calls}")
+        check(links() == [f"{unit}.timer"], f"{name}: the timers are {links()}")
+        # %I is the instance name, unescaped. %i would give `my\x20work`.
+        back = w.run(["systemd-escape", "--unescape", "--", instance]).stdout
+        check(back == f"{name}\n", f"{name}: %I gives {back}")
+        _, calls = recipe("autosave-off", name)
+        want = [f"[--user][disable][--now][{unit}.timer]"]
+        check(calls == want, f"{name}: the calls to stop were {calls}")
+        check(links() == [], f"{name}: a timer stayed: {links()}")
+    service = (units / "cockpit-autosave@.service").read_text()
+    start = "ExecStart=:%h/.config/zellij/plugins/cockpit-restart --save %I\n"
+    check(start in service, f"the unit does not pass %I as it is: {service}")
+
+    # No name is "cockpit", and uninstall stops every timer there is.
+    recipe("autosave")
+    check(links() == ["cockpit-autosave@cockpit.timer"], f"the default: {links()}")
+    recipe("autosave-off")
+    for name in names:
+        recipe("autosave", name)
+    _, calls = recipe("autosave-uninstall")
+    stopped = sorted(c for c in calls if "[disable]" in c)
+    want = sorted(
+        f"[--user][disable][--now][cockpit-autosave@{i}.timer]" for i in names.values()
+    )
+    check(stopped == want, f"uninstall stopped {stopped}")
+    check(links() == [], f"uninstall left {links()}")
+    left = list(units.glob("cockpit-autosave@*"))
+    check(not left, f"uninstall left {left}")

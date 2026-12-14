@@ -125,6 +125,10 @@ autosave session="cockpit":
     #!/usr/bin/env bash
     set -euo pipefail
     command -v systemctl >/dev/null || { echo "autosave needs systemd, so Linux."; exit 1; }
+    session={{quote(session)}}
+    # The unit gets the name back with %I. A "-" would come back as a "/", and
+    # systemd refuses a space, so every instance name must go through this.
+    unit="cockpit-autosave@$(systemd-escape -- "$session")"
     [ -x "{{plugins_dir}}/cockpit-restart" ] || { echo "Run 'just install' first."; exit 1; }
     units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     mkdir -p "$units"
@@ -141,17 +145,17 @@ autosave session="cockpit":
         value=${value//%/%%}
         environment+="Environment=\"$name=$value\""$'\n'
     done
-    unit=$(<assets/systemd/cockpit-autosave@.service)
-    printf '%s\n' "${unit/@ENVIRONMENT@/"${environment%$'\n'}"}" > "$units/cockpit-autosave@.service"
+    service=$(<assets/systemd/cockpit-autosave@.service)
+    printf '%s\n' "${service/@ENVIRONMENT@/"${environment%$'\n'}"}" > "$units/cockpit-autosave@.service"
     cp assets/systemd/cockpit-autosave@.timer "$units/"
     systemctl --user daemon-reload
-    systemctl --user enable --now "cockpit-autosave@{{session}}.timer"
+    systemctl --user enable --now "$unit.timer"
     # Save once now, and show what it said.
-    systemctl --user start "cockpit-autosave@{{session}}.service"
-    journalctl --user -u "cockpit-autosave@{{session}}.service" _COMM=cockpit-restart -n 1 -o cat --no-pager
+    systemctl --user start "$unit.service"
+    journalctl --user -u "$unit.service" _COMM=cockpit-restart -n 1 -o cat --no-pager
     echo ""
-    echo "Autosave is on for '{{session}}'. Next run:"
-    systemctl --user list-timers "cockpit-autosave@{{session}}.timer" --no-pager | sed -n 2p
+    echo "Autosave is on for '$session'. Next run:"
+    systemctl --user list-timers "$unit.timer" --no-pager | sed -n 2p
 
 # Stop every autosave timer and remove the unit files. The records stay.
 [private]
@@ -170,7 +174,10 @@ autosave-uninstall:
 # Stop saving records of a zellij session. The records stay.
 [group("install")]
 autosave-off session="cockpit":
-    systemctl --user disable --now "cockpit-autosave@{{session}}.timer"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    instance=$(systemd-escape -- {{quote(session)}})
+    systemctl --user disable --now "cockpit-autosave@$instance.timer"
 
 [group("install")]
 uninstall: autosave-uninstall

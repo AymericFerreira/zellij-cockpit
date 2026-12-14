@@ -675,7 +675,8 @@ Run these in a clone of this repo: the release tarball does not have the timer.
 
 `--save` writes a record only when the tabs or their conversations changed.
 It skips a session that is not running, or that has no Claude Code pane.
-Its records go to `~/.local/state/cockpit-restart/auto/<session>/`, and it keeps the newest 100 there.
+Its records go to `$XDG_STATE_HOME/cockpit-restart/auto/<session>/`, or `~/.local/state/cockpit-restart/auto/<session>/` when that is not set.
+It keeps the newest 100 there.
 Records saved by hand stay where they are, and it never deletes them.
 
 After a reboot, zellij can bring back the session, but a pane you started with a plain `claude` gets a new conversation.
