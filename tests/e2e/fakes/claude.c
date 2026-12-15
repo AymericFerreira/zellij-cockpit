@@ -181,7 +181,8 @@ static void draw_dialog(void) {
     for (int i = 0; i < nchoices; i++)
         row(" %s %d. %s", i ? " " : "\xe2\x9d\xaf", i + 1, choices[i]);
     row("");
-    row(" Esc to cancel");
+    // Claude Code 2.1.341 and newer. Older ones start it with "Esc to cancel".
+    row(" tab to amend \xc2\xb7 ctrl+x r to report unwanted prompt \xc2\xb7 esc to cancel");
 }
 
 static void logf_line(const char *fmt, const char *a, const char *b) {
