@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -911,6 +912,9 @@ class Recipes:
 
     `FAKE_SYSTEMCTL_FAIL` names the systemctl commands that fail, or is "all".
     `FAKE_JOURNALCTL_FAIL` makes journalctl fail.
+    `FAKE_JOURNAL_NO_CURSOR` makes journalctl give no cursor.
+    The fake journal holds a line of an older run and a line of this run.
+    It hides the old line only after its cursor, or since `FAKE_NOW`.
     """
 
     def __init__(self, w: World) -> None:
@@ -945,7 +949,16 @@ class Recipes:
         journalctl.write_text(
             "#!/bin/sh\n"
             f"{{ printf '[%s]' \"$@\"; echo; }} >> {self.log}\n"
-            'echo "a line of the journal"\n'
+            'case " $* " in\n'
+            '  *" --show-cursor "*)\n'
+            '    [ -n "${FAKE_JOURNAL_NO_CURSOR-}" ] || echo "-- cursor: s=fake;i=2" ;;\n'
+            '  *" --after-cursor s=fake;i=2 "*) echo "a line of this run" ;;\n'
+            '  *" --since @"*)\n'
+            '    all="$*"; since=${all##*--since @}; since=${since%% *}\n'
+            '    [ "${since%%.*}" -ge "${FAKE_NOW:-0}" ] || echo "an old line"\n'
+            '    echo "a line of this run" ;;\n'
+            '  *) echo "an old line"; echo "a line of this run" ;;\n'
+            "esac\n"
             '[ -z "${FAKE_JOURNALCTL_FAIL-}" ] || exit 9\n'
         )
         self.plugins.mkdir(parents=True)
@@ -996,6 +1009,7 @@ def autosave_recipes_take_any_name(w: World) -> None:
         want = [
             "[--user][daemon-reload]",
             f"[--user][enable][--now][{unit}.timer]",
+            "[--user][-n][0][--show-cursor][-q]",
             f"[--user][start][{unit}.service]",
             f"[--user][-u][{unit}.service][_COMM=cockpit-restart][-n][1][-o][cat][--no-pager]",
             f"[--user][list-timers][{unit}.timer][--no-pager]",
@@ -1051,32 +1065,39 @@ def autosave_recipes_take_any_name(w: World) -> None:
 def autosave_tells_why_the_first_save_failed(w: World) -> None:
     """`just autosave` shows the reason when the first save fails, and fails too."""
     r = Recipes(w)
-    for journal in ["", "yes"]:
+    modes = [{}, {"FAKE_JOURNALCTL_FAIL": "yes"}, {"FAKE_JOURNAL_NO_CURSOR": "yes"}]
+    for mode in modes:
         said, calls = r.run(
             "autosave",
             code=7,
             FAKE_SYSTEMCTL_FAIL="start",
-            FAKE_JOURNALCTL_FAIL=journal,
+            FAKE_NOW=str(int(time.time())),
+            **mode,
         )
-        check("a line of the journal" in said, f"no journal line: {said}")
+        check("a line of this run" in said, f"{mode}: no journal line: {said}")
+        # The last line of cockpit-restart, or a line of the same second,
+        # can come from an older save that worked.
+        check("an old line" not in said, f"{mode}: a line of another run: {said}")
         check(
             "The timer is on for 'cockpit', but the first save failed." in said,
-            f"it does not say what failed: {said}",
+            f"{mode}: it does not say what failed: {said}",
         )
-        check("Autosave is on" not in said, f"it says that all is well: {said}")
-        check("[list-timers]" not in "".join(calls), f"the calls were {calls}")
-        # All the lines of this run, also the ones of systemd. The last line
-        # of cockpit-restart could come from an older save that worked.
+        check("Autosave is on" not in said, f"{mode}: it says that all is well: {said}")
+        check("[list-timers]" not in "".join(calls), f"{mode}: the calls were {calls}")
+        # All the lines of this run, also the ones of systemd.
         shown = [c for c in calls if "[-u]" in c]
+        boundary = "[--after-cursor][s=fake;i=2]"
+        if mode.get("FAKE_JOURNAL_NO_CURSOR"):
+            boundary = "[--since][@"
         check(
             len(shown) == 1
-            and "[--since][@" in shown[0]
+            and boundary in shown[0]
             and "[-n]" not in shown[0]
             and "_COMM" not in shown[0],
-            f"it can show the lines of another run: {shown}",
+            f"{mode}: it can show the lines of another run: {shown}",
         )
         timer = ["cockpit-autosave@cockpit.timer"]
-        check(r.links() == timer, f"the timers are {r.links()}")
+        check(r.links() == timer, f"{mode}: the timers are {r.links()}")
         r.run("autosave-off")
 
 
