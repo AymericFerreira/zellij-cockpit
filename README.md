@@ -952,14 +952,14 @@ The parts worth knowing about:
 ### End-to-end tests
 
 ```bash
-just e2e                          # every scenario, about 30 seconds
+just e2e                          # every scenario, about 1 minute
 just e2e close_pane               # one scenario
 just e2e --list                   # what each scenario checks
 just e2e answer_dialog --keep     # keep the folder of a failed scenario
 ```
 
 They run the real `cockpit-tree` and `cockpit-pr` in a throwaway zellij session, with fake repos and fake agents.
-They need Linux, zellij 0.46, tmux, a C compiler and Python 3.11 or newer.
+They need Linux, zellij 0.46, tmux, a C compiler, Python 3.11 or newer, `just`, and `systemd-escape` from systemd.
 Set `ZELLIJ_BIN` when the zellij on your PATH is not 0.46.
 CI runs them in the `e2e` job.
 

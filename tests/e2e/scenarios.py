@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -906,47 +907,94 @@ def restore_fails_before_the_kill(w: World) -> None:
     check(warning in err_file.read_text(), f"no warning: {err_file.read_text()}")
 
 
+class Recipes:
+    """Runs the recipes of the justfile with a fake systemd.
+
+    `FAKE_SYSTEMCTL_FAIL` names the systemctl commands that fail, or is "all".
+    `FAKE_JOURNALCTL_FAIL` makes journalctl fail.
+    `FAKE_JOURNAL_NO_CURSOR` makes journalctl give no cursor.
+    The fake journal holds a line of an older run and a line of this run.
+    It hides the old line only after its cursor, or since `FAKE_NOW`.
+    """
+
+    def __init__(self, w: World) -> None:
+        just = shutil.which("just")
+        check(just, "no `just` on PATH")
+        self.w = w
+        self.just = [just, "--justfile", str(REPO / "justfile")]
+        self.log = w.root / "systemctl.log"
+        self.units = w.config / "systemd" / "user"
+        self.wants = wants = self.units / "timers.target.wants"
+        # `just install` and `just uninstall` write to these two.
+        self.plugins = w.home / ".config" / "zellij" / "plugins"
+        self.themes = w.home / ".config" / "zellij" / "themes"
+        for name, folder in [("plugins_dir", self.plugins), ("themes_dir", self.themes)]:
+            out = w.run([*self.just, "--evaluate", name])
+            check(out.stdout == str(folder), f"{name} is not in the world: {out}")
+        # Like the real one, it makes a link per enabled timer. This world has its
+        # own XDG_RUNTIME_DIR, so even the real one could not reach your systemd.
+        systemctl = w.bin / "systemctl"
+        systemctl.write_text(
+            "#!/bin/sh\n"
+            f"{{ printf '[%s]' \"$@\"; echo; }} >> {self.log}\n"
+            'case " ${FAKE_SYSTEMCTL_FAIL-} " in\n'
+            '  *" $2 "*|" all ") echo "systemctl $2 failed" >&2; exit 7 ;;\n'
+            "esac\n"
+            'case "$2" in\n'
+            f'  enable) mkdir -p {wants} && ln -s ../cockpit-autosave@.timer "{wants}/$4" ;;\n'
+            f'  disable) rm "{wants}/$4" ;;\n'
+            "esac\n"
+        )
+        journalctl = w.bin / "journalctl"
+        journalctl.write_text(
+            "#!/bin/sh\n"
+            f"{{ printf '[%s]' \"$@\"; echo; }} >> {self.log}\n"
+            'case " $* " in\n'
+            '  *" --show-cursor "*)\n'
+            '    [ -n "${FAKE_JOURNAL_NO_CURSOR-}" ] || echo "-- cursor: s=fake;i=2" ;;\n'
+            '  *" --after-cursor s=fake;i=2 "*) echo "a line of this run" ;;\n'
+            '  *" --since @"*)\n'
+            '    all="$*"; since=${all##*--since @}; since=${since%% *}\n'
+            '    [ "${since%%.*}" -ge "${FAKE_NOW:-0}" ] || echo "an old line"\n'
+            '    echo "a line of this run" ;;\n'
+            '  *) echo "an old line"; echo "a line of this run" ;;\n'
+            "esac\n"
+            '[ -z "${FAKE_JOURNALCTL_FAIL-}" ] || exit 9\n'
+        )
+        self.plugins.mkdir(parents=True)
+        installed = self.plugins / "cockpit-restart"
+        installed.write_text("#!/bin/sh\n")
+        for f in [systemctl, journalctl, installed]:
+            f.chmod(0o755)
+
+    def run(self, *args: str, code: int = 0, **env: str) -> tuple[str, list[str]]:
+        """Run a recipe. Return what it printed, and the new systemctl calls."""
+        self.log.write_text("")
+        out = self.w.run([*self.just, *args], **env)
+        said = f"{out.stdout}{out.stderr}"
+        check(out.returncode == code, f"just {args} gave {out.returncode}: {said}")
+        ran = [l for l in said.splitlines() if l.startswith("INJECTED")]
+        check(not ran, f"just {args} ran the name as shell code: {said}")
+        return said, self.log.read_text().splitlines()
+
+    def links(self) -> list[str]:
+        return sorted(p.name for p in self.wants.iterdir())
+
+    def service(self) -> str:
+        return (self.units / "cockpit-autosave@.service").read_text()
+
+    def environment(self) -> list[str]:
+        """The `Environment=` lines of the installed service."""
+        text = self.service()
+        check("@ENVIRONMENT@" not in text, f"the unit is not filled in: {text}")
+        return [l for l in text.splitlines() if l.startswith("Environment=")]
+
+
 @scenario
 def autosave_recipes_take_any_name(w: World) -> None:
     """`just autosave` and the recipes that stop it pass any session name safely."""
-    just = shutil.which("just")
-    check(just, "no `just` on PATH")
-    log = w.root / "systemctl.log"
-    units = w.config / "systemd" / "user"
-    wants = units / "timers.target.wants"
-    # Like the real one, it makes a link per enabled timer. This world has its
-    # own XDG_RUNTIME_DIR, so even the real one could not reach your systemd.
-    systemctl = w.bin / "systemctl"
-    systemctl.write_text(
-        "#!/bin/sh\n"
-        f"{{ printf '[%s]' \"$@\"; echo; }} >> {log}\n"
-        'case "$2" in\n'
-        f'  enable) mkdir -p {wants} && ln -s ../cockpit-autosave@.timer "{wants}/$4" ;;\n'
-        f'  disable) rm "{wants}/$4" ;;\n'
-        "esac\n"
-    )
-    journalctl = w.bin / "journalctl"
-    journalctl.write_text(f"#!/bin/sh\n{{ printf '[%s]' \"$@\"; echo; }} >> {log}\n")
-    plugins = w.home / ".config" / "zellij" / "plugins"
-    plugins.mkdir(parents=True)
-    installed = plugins / "cockpit-restart"
-    installed.write_text("#!/bin/sh\n")
-    for f in [systemctl, journalctl, installed]:
-        f.chmod(0o755)
-
-    def recipe(*args: str) -> tuple[str, list[str]]:
-        """Run a recipe. Return what it printed, and the new systemctl calls."""
-        log.write_text("")
-        out = w.run([just, "--justfile", str(REPO / "justfile"), *args])
-        said = f"{out.stdout}{out.stderr}"
-        check(out.returncode == 0, f"just {args}: {said}")
-        ran = [l for l in said.splitlines() if l.startswith("INJECTED")]
-        check(not ran, f"just {args} ran the name as shell code: {said}")
-        return said, log.read_text().splitlines()
-
-    def links() -> list[str]:
-        return sorted(p.name for p in wants.iterdir())
-
+    r = Recipes(w)
+    recipe, links, units = r.run, r.links, r.units
     names = {
         "cockpit": "cockpit",
         "my work": r"my\x20work",
@@ -961,6 +1009,7 @@ def autosave_recipes_take_any_name(w: World) -> None:
         want = [
             "[--user][daemon-reload]",
             f"[--user][enable][--now][{unit}.timer]",
+            "[--user][-n][0][--show-cursor][-q]",
             f"[--user][start][{unit}.service]",
             f"[--user][-u][{unit}.service][_COMM=cockpit-restart][-n][1][-o][cat][--no-pager]",
             f"[--user][list-timers][{unit}.timer][--no-pager]",
@@ -974,9 +1023,26 @@ def autosave_recipes_take_any_name(w: World) -> None:
         want = [f"[--user][disable][--now][{unit}.timer]"]
         check(calls == want, f"{name}: the calls to stop were {calls}")
         check(links() == [], f"{name}: a timer stayed: {links()}")
-    service = (units / "cockpit-autosave@.service").read_text()
+    service = r.service()
     start = "ExecStart=:%h/.config/zellij/plugins/cockpit-restart --save %I\n"
     check(start in service, f"the unit does not pass %I as it is: {service}")
+
+    # A timer does not see the variables of the shell, so the unit has them.
+    env = w.env()
+    path, sock = env["PATH"], env["ZELLIJ_SOCKET_DIR"]
+    lines = r.environment()
+    want = [
+        f'Environment="PATH={path}"',
+        f'Environment="XDG_STATE_HOME={env["XDG_STATE_HOME"]}"',
+        f'Environment="ZELLIJ_SOCKET_DIR={sock}"',
+    ]
+    check(lines == want, f"the variables of the unit are {lines}")
+    # systemd reads a "\", a '"' and a "%" in a value, so each one is escaped.
+    recipe("autosave", XDG_STATE_HOME=r'/my %h "state" \dir')
+    lines = r.environment()
+    want[1] = r'Environment="XDG_STATE_HOME=/my %%h \"state\" \\dir"'
+    check(lines == want, f"the escaped variables of the unit are {lines}")
+    recipe("autosave-off")
 
     # No name is "cockpit", and uninstall stops every timer there is.
     recipe("autosave")
@@ -993,3 +1059,72 @@ def autosave_recipes_take_any_name(w: World) -> None:
     check(links() == [], f"uninstall left {links()}")
     left = list(units.glob("cockpit-autosave@*"))
     check(not left, f"uninstall left {left}")
+
+
+@scenario
+def autosave_tells_why_the_first_save_failed(w: World) -> None:
+    """`just autosave` shows the reason when the first save fails, and fails too."""
+    r = Recipes(w)
+    modes = [{}, {"FAKE_JOURNALCTL_FAIL": "yes"}, {"FAKE_JOURNAL_NO_CURSOR": "yes"}]
+    for mode in modes:
+        said, calls = r.run(
+            "autosave",
+            code=7,
+            FAKE_SYSTEMCTL_FAIL="start",
+            FAKE_NOW=str(int(time.time())),
+            **mode,
+        )
+        check("a line of this run" in said, f"{mode}: no journal line: {said}")
+        # The last line of cockpit-restart, or a line of the same second,
+        # can come from an older save that worked.
+        check("an old line" not in said, f"{mode}: a line of another run: {said}")
+        check(
+            "The timer is on for 'cockpit', but the first save failed." in said,
+            f"{mode}: it does not say what failed: {said}",
+        )
+        check("Autosave is on" not in said, f"{mode}: it says that all is well: {said}")
+        check("[list-timers]" not in "".join(calls), f"{mode}: the calls were {calls}")
+        # All the lines of this run, also the ones of systemd.
+        shown = [c for c in calls if "[-u]" in c]
+        boundary = r"\[--after-cursor\]\[s=fake;i=2\]"
+        if mode.get("FAKE_JOURNAL_NO_CURSOR"):
+            # The microsecond: a whole second can hold an older run.
+            boundary = r"\[--since\]\[@\d+\.\d{6}\]"
+        check(
+            len(shown) == 1
+            and re.search(boundary, shown[0])
+            and "[-n]" not in shown[0]
+            and "_COMM" not in shown[0],
+            f"{mode}: it can show the lines of another run: {shown}",
+        )
+        timer = ["cockpit-autosave@cockpit.timer"]
+        check(r.links() == timer, f"{mode}: the timers are {r.links()}")
+        r.run("autosave-off")
+
+
+@scenario
+def uninstall_goes_on_without_systemd(w: World) -> None:
+    """`just uninstall` removes every file, also when systemctl fails."""
+    r = Recipes(w)
+    theme = r.themes / "cockpit.kdl"
+    binaries = ["zellij-cockpit.wasm", "cockpit-restart", "cockpit-setup"]
+    for fail in ["all", "disable", "daemon-reload"]:
+        r.themes.mkdir(parents=True, exist_ok=True)
+        for f in [theme, *(r.plugins / name for name in binaries)]:
+            f.write_text("#!/bin/sh\n")
+            f.chmod(0o755)
+        for name in ["cockpit", "my work"]:
+            r.run("autosave", name)
+        check(len(r.links()) == 2, f"the timers are {r.links()}")
+        said, calls = r.run("uninstall", FAKE_SYSTEMCTL_FAIL=fail)
+        check("Warning: " in said, f"{fail}: no warning: {said}")
+        disabled = [c for c in calls if "[disable]" in c]
+        check(len(disabled) == 2, f"{fail}: it did not try each timer: {calls}")
+        check("[--user][daemon-reload]" in calls, f"{fail}: no reload: {calls}")
+        check(r.links() == [], f"{fail}: uninstall left {r.links()}")
+        left = [
+            *r.units.glob("cockpit-autosave@*"),
+            *r.themes.iterdir(),
+            *r.plugins.iterdir(),
+        ]
+        check(not left, f"{fail}: uninstall left {left}")
