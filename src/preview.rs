@@ -284,7 +284,7 @@ pub struct Dialog {
     pub selected: usize,
     /// Its top scrolled off the screen, with the `─` rule and the title.
     pub cut: bool,
-    /// Everything between the rule and "Esc to cancel". Two reads show the
+    /// Everything between the rule and the cancel line. Two reads show the
     /// same dialog only when this is the same.
     block: Vec<String>,
 }
@@ -292,10 +292,16 @@ pub struct Dialog {
 /// Lines of the command or the file a dialog shows, before "…".
 const DIALOG_BODY_LINES: usize = 12;
 
+/// The last line of a dialog, with the keys it takes. Claude Code starts it
+/// with "Esc to cancel", and from 2.1.341 on ends it with "esc to cancel".
+fn is_cancel_line(line: &str) -> bool {
+    line.to_lowercase().contains("esc to cancel")
+}
+
 /// The dialog at the bottom of a pane's screen, if it waits on one.
 ///
 /// A dialog is a `─` rule, a title, maybe the command or the file between
-/// `╌` rules, a question, numbered choices, then a line with "Esc to cancel".
+/// `╌` rules, a question, numbered choices, then the cancel line (see `is_cancel_line`).
 /// The command or the file can have lines that look like choices, so only
 /// the lines after the last `╌` rule count.
 pub fn dialog(dump: &str) -> Option<Dialog> {
@@ -306,7 +312,7 @@ pub fn dialog(dump: &str) -> Option<Dialog> {
     while lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
     }
-    if !lines.last()?.contains("Esc to cancel") {
+    if !is_cancel_line(lines.last()?) {
         return None;
     }
     let frame = |l: &str| l.chars().count() >= 10 && l.chars().all(|c| c == '╌');
@@ -409,14 +415,14 @@ impl Dialog {
     }
 }
 
-/// The screen ends like a dialog ("Esc to cancel"). When `dialog` finds
+/// The screen ends like a dialog, with the cancel line. When `dialog` finds
 /// none there, its top scrolled off the screen: read the scrollback too.
 pub fn ends_like_a_dialog(dump: &str) -> bool {
     main_lines(dump)
         .iter()
         .rev()
         .find(|l| !l.trim().is_empty())
-        .is_some_and(|l| l.contains("Esc to cancel"))
+        .is_some_and(|l| is_cancel_line(l))
 }
 
 /// "↑ 11 more lines" or "↓ 1 more line", which a dialog taller than the
@@ -626,6 +632,34 @@ mod tests {
                 "No"
             ]
         );
+    }
+
+    /// Claude Code 2.1.341 and newer write "esc to cancel" in lowercase, at
+    /// the end of the last line. This is a real screen of 2.1.346.
+    #[test]
+    fn reads_a_dialog_that_ends_with_esc_to_cancel_in_lowercase() {
+        let screen = include_str!("testdata/dialog-claude-2.1.346.txt");
+        assert!(ends_like_a_dialog(screen));
+        let d = dialog(screen).unwrap();
+        assert_eq!(
+            d.lines,
+            [
+                "Bash command",
+                "Create output directory path",
+                "mkdir -p /tmp/demo-project/out/2.1.346",
+                "Do you want to proceed?"
+            ]
+        );
+        assert_eq!(
+            d.choices,
+            [
+                "Yes",
+                "Yes, and always allow access to /tmp/demo-project/out from this project",
+                "Yes, and switch to auto mode · auto mode handles these prompts for you",
+                "No"
+            ]
+        );
+        assert_eq!(d.selected, 0);
     }
 
     #[test]

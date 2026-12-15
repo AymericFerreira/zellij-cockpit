@@ -20,7 +20,7 @@ Env CAPTION "Then it asks for permission"
 Sleep 1s
 Env CUE "agent c-live-e state=blocked kind=permission 'msg=permission prompt' 'dialog=Bash command' 'body=mkdocs build --strict' 'body=Build the docs site' 'question=Do you want to proceed?' 'choice=Yes' 'choice=No'"
 Ctrl+]
-Wait+Screen /Esc to cancel/
+Wait+Screen /esc to cancel/
 Sleep 3s
 Env CAPTION "Alt t opens the tree, and / finds the agent"
 Sleep 1s
