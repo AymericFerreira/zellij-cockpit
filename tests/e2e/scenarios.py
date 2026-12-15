@@ -1086,12 +1086,13 @@ def autosave_tells_why_the_first_save_failed(w: World) -> None:
         check("[list-timers]" not in "".join(calls), f"{mode}: the calls were {calls}")
         # All the lines of this run, also the ones of systemd.
         shown = [c for c in calls if "[-u]" in c]
-        boundary = "[--after-cursor][s=fake;i=2]"
+        boundary = r"\[--after-cursor\]\[s=fake;i=2\]"
         if mode.get("FAKE_JOURNAL_NO_CURSOR"):
-            boundary = "[--since][@"
+            # The microsecond: a whole second can hold an older run.
+            boundary = r"\[--since\]\[@\d+\.\d{6}\]"
         check(
             len(shown) == 1
-            and boundary in shown[0]
+            and re.search(boundary, shown[0])
             and "[-n]" not in shown[0]
             and "_COMM" not in shown[0],
             f"{mode}: it can show the lines of another run: {shown}",

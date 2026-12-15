@@ -151,9 +151,9 @@ autosave session="cockpit":
     systemctl --user daemon-reload
     systemctl --user enable --now "$unit.timer"
     # Save once now, and show what it said. The journal lines after this
-    # cursor are the ones of this run. Without a cursor, take this second.
+    # cursor are the ones of this run. Without a cursor, the ones from now.
     cursor=$(journalctl --user -n 0 --show-cursor -q 2>/dev/null | sed -n 's/^-- cursor: //p' || true)
-    after=(--since "@$(date +%s)")
+    after=(--since "@$(date +%s.%6N)")
     [ -z "$cursor" ] || after=(--after-cursor "$cursor")
     code=0
     systemctl --user start "$unit.service" || code=$?
