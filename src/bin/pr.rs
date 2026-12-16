@@ -126,43 +126,44 @@ fn opened() -> bool {
         return false;
     };
     let path = pr::tag_path(&dir, &session, pane);
-    let mut tag = match pr::load(&path) {
-        // Still showing our name: add this PR to the same tag.
-        Some(tag) if tag.applied == title => tag,
+    // Still showing our name: add this PR to the same tag.
+    let before = pr::load(&path).filter(|tag| tag.applied == title);
+    let mut tag = before.clone().unwrap_or_else(|| PaneTag {
         // No tag yet, or someone renamed the pane since: start from what it shows now.
-        _ => PaneTag {
-            session: session.clone(),
-            pane,
-            named: is_named(&session, &panes, pane, &title),
-            base: title,
-            ..Default::default()
-        },
-    };
+        session: session.clone(),
+        pane,
+        named: is_named(&session, &panes, pane, &title),
+        base: title,
+        ..Default::default()
+    });
     if !tag.add(found.clone()) {
         return false;
     }
-    let name = tag.name();
-    if !rename(&session, pane, &name) {
+    tag.applied = tag.name();
+    // Save before the rename: a tree that sees the new name on the pane must
+    // find it in the tag too, or it drops the tag.
+    if let Err(e) = pr::save(&path, &tag) {
+        log(&format!(
+            "{session}/{pane}: cannot save the tag ({e}), not tagging {}",
+            found.url
+        ));
         return false;
     }
-    tag.applied = name;
-    match pr::save(&path, &tag) {
-        Ok(()) => {
-            log(&format!(
-                "{session}/{pane}: tagged {} -> {:?}",
-                found.url, tag.applied
-            ));
-            true
+    if !rename(&session, pane, &tag.applied) {
+        // The pane kept its name: the file must say so again.
+        match before {
+            Some(before) => save(&path, &before),
+            None => {
+                let _ = fs::remove_file(&path);
+            }
         }
-        Err(e) => {
-            // Without its state, nothing would ever remove the tag. Undo it now.
-            log(&format!(
-                "{session}/{pane}: cannot save the tag ({e}), undoing the rename"
-            ));
-            restore(&tag);
-            false
-        }
+        return false;
     }
+    log(&format!(
+        "{session}/{pane}: tagged {} -> {:?}",
+        found.url, tag.applied
+    ));
+    true
 }
 
 /// Check the tags that are due. Returns the threads that run the notify hook:
@@ -284,7 +285,8 @@ fn refresh() -> Vec<JoinHandle<()>> {
 }
 
 /// Make the pane show what `tag` says, and save the tag.
-/// A failed rename keeps the old `applied`, so the next refresh tries again.
+/// The tag is saved before the rename. A failed rename puts the old
+/// `applied` back, so the next refresh tries again.
 fn update_pane(path: &Path, mut tag: PaneTag) {
     if tag.prs.is_empty() {
         if restore(&tag) {
@@ -299,8 +301,14 @@ fn update_pane(path: &Path, mut tag: PaneTag) {
         // Until then, cockpit-tree shows no PR row for the pane.
     } else {
         let name = tag.name();
-        if name != tag.applied && rename(&tag.session, tag.pane, &name) {
-            tag.applied = name;
+        if name != tag.applied {
+            // Save the new name before the rename, as `opened` does.
+            let old = std::mem::replace(&mut tag.applied, name);
+            if pr::save(path, &tag).is_ok() && rename(&tag.session, tag.pane, &tag.applied) {
+                return;
+            }
+            // Not renamed: the file must hold the old name again.
+            tag.applied = old;
         }
     }
     save(path, &tag);
@@ -598,10 +606,14 @@ fn log(msg: &str) {
     if let Ok(mut f) =
         pr::private_file(fs::OpenOptions::new().create(true).append(true)).open(&path)
     {
+        // Which command wrote the line, and its pid: a watcher and a refresh
+        // can run at the same time.
+        let command = std::env::args().nth(1).unwrap_or_default();
         let _ = writeln!(
             f,
-            "{} {msg}",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+            "{} [{command} {}] {msg}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+            std::process::id()
         );
     }
 }

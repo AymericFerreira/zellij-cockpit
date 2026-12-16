@@ -697,6 +697,28 @@ def open_ready_shortcut(w: World) -> None:
     w.wait(lambda: not popup(), 10, "the popup to close once the PR opened")
 
 
+@scenario
+def pr_tag_saved_before_rename(w: World) -> None:
+    """A tree that sees a PR's new name on the pane shows the PR too.
+
+    Each rename returns late here, as on a busy CI runner. cockpit-pr used
+    to save the tag only after the rename: for that while, the tree saw a
+    name the tag did not know, dropped the tag, and Alt r found no PR."""
+    office(w)
+    w.start()
+    (w.root / "slow-rename").write_text("1")
+    w.pr_answer(57, ci="SUCCESS", review="APPROVED")
+    # No `cockpit-pr refresh`: the watcher that `opened` starts checks the
+    # PR at once, and nothing waits for it to finish.
+    tag(w, ENV, "driftnote-cli", 57)
+    w.wait(lambda: "✓ready" in w.pane(ENV)["title"], 15, "PR #57 to be ready")
+    out = w.run(["cockpit-tree", "--once"])
+    check(
+        "PR #57 CI✓ ✓ready" in out.stdout,
+        f"the pane shows ✓ready, but the tree has no ready PR #57:\n{out.stdout}",
+    )
+
+
 def boot_time() -> int:
     """When this computer booted, in seconds since 1970."""
     for line in Path("/proc/stat").read_text().splitlines():

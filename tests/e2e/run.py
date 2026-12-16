@@ -62,6 +62,13 @@ def tail(path: Path, n: int = 15) -> str:
     return "\n".join(lines[-n:]) or "(empty)"
 
 
+def fake_gh_calls(w: kit.World) -> str:
+    """The last calls to the fake gh, and the PR answers it has now."""
+    answers = sorted(p.name for p in w.gh_dir.glob("pr-*.json"))
+    calls = tail(w.gh_dir / "calls.log", 40)
+    return f"{calls}\nanswers now: {', '.join(answers) or '(none)'}"
+
+
 def run_tests(names: list[str], keep: bool) -> int:
     unknown = [n for n in names if n not in SCENARIOS]
     if unknown:
@@ -100,6 +107,24 @@ def run_tests(names: list[str], keep: bool) -> int:
                 print(
                     f"--- {name}: zellij client errors\n{tail(w.root / 'client.err')}"
                 )
+                # What cockpit-pr did, the tags it left, and what gh answered.
+                cockpit = w.cache / "zellij-cockpit"
+                print(f"--- {name}: cockpit-pr log\n{tail(cockpit / 'pr.log', 40)}")
+                for path in sorted((cockpit / "prs").glob("*.json")):
+                    # The watcher still runs, and can remove a tag meanwhile.
+                    try:
+                        mtime = path.stat().st_mtime
+                    except OSError:
+                        print(f"--- {name}: tag {path.name} (gone)")
+                        continue
+                    saved = time.strftime("%H:%M:%S", time.localtime(mtime))
+                    ms = int(mtime * 1000) % 1000
+                    print(f"--- {name}: tag {path.name}, saved {saved}.{ms:03}")
+                    print(tail(path, 40))
+                # The tail above is mostly reads: the renames tell more.
+                renames = [l for l in tail(w.guard_log, 10**6).splitlines() if "rename" in l]
+                print(f"--- {name}: renames\n" + "\n".join(renames or ["(none)"]))
+                print(f"--- {name}: fake gh calls\n{fake_gh_calls(w)}")
                 if keep:
                     print(f"--- kept {w.root}")
             log = w.guard_log.read_text().splitlines()

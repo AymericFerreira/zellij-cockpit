@@ -19,9 +19,20 @@ SESSION='@SESSION@'
 SOCK='@SOCK@'
 LOG='@LOG@'
 
-log() { printf '%s %s %s\n' "$(date +%H:%M:%S)" "$1" "$ALL" >> "$LOG"; }
+log() { printf '%s %s %s\n' "$(date +%H:%M:%S.%3N)" "$1" "$ALL" >> "$LOG"; }
 ALL="$*"
 allow() { log ALLOW; exec "$REAL" "$@"; }
+# A scenario can make each rename-pane return late, as on a busy computer:
+# zellij shows the new name at once, but the caller goes on only after the
+# number of seconds in this file.
+slow=${LOG%/*}/slow-rename
+allow_slow() {
+  log ALLOW
+  "$REAL" "$@"
+  status=$?
+  sleep "$(cat "$slow")"
+  exit "$status"
+}
 block() {
   log BLOCKED
   echo "e2e guard: blocked: zellij $ALL" >&2
@@ -71,6 +82,7 @@ case "$sub" in
     if [ "$target" = "$SESSION" ]; then
       case "$first" in
         switch-session) [ "$second" = "$SESSION" ] && allow "$@" ;;
+        rename-pane) [ -f "$slow" ] && allow_slow "$@"; allow "$@" ;;
         *) allow "$@" ;;
       esac
       block
