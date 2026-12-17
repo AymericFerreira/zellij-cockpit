@@ -30,6 +30,10 @@ pub mod codex;
 #[cfg(feature = "native")]
 pub mod pr;
 
+/// Usage alerts for the notify hook: a level passed, a limit reset.
+#[cfg(feature = "native")]
+pub mod alert;
+
 #[cfg(feature = "native")]
 pub mod process;
 

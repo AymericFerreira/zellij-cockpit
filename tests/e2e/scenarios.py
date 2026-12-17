@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fixture import DARK, ENV, GUIDE, RATE, RETRY, office, pr_url, tag
-from kit import REPO, Failure, World, flock, kdl
+from kit import REPO, Agent, Failure, Scene, World, flock, kdl
 
 SCENARIOS: dict[str, Callable[[World], None]] = {}
 
@@ -1439,3 +1439,161 @@ def uninstall_goes_on_without_systemd(w: World) -> None:
             *r.plugins.iterdir(),
         ]
         check(not left, f"{fail}: uninstall left {left}")
+
+
+# ------------------------------------------------------------ usage alerts
+
+LIMIT_LINE = "  ⎿  You've hit your 5-hour limit · resets 3:20pm (America/Toronto)"
+
+
+def seed_usage(w: World, used: float, resets_at: int) -> None:
+    """Fake usage data: a fresh Claude quota in the helper's cache, as if the
+    helper had just fetched it. The helper then reads no logs and asks no
+    server. A new file renamed over the old one, like the helper writes it."""
+    now = int(time.time())
+    path = w.cache / "zellij-cockpit" / "usage.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "logs_at": now,
+        "live_used_frac": used,
+        "live_resets_at": resets_at,
+        "live_at": now,
+        # Never ask the real server, also once the window reset.
+        "live_retry_at": now + 86400,
+    }
+    tmp = path.with_name(".usage.json.seed")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+
+def tick(w: World, *args: str) -> None:
+    """One run of cockpit-helper, as the bar runs it every few seconds,
+    with the default `usage_alerts` setting."""
+    out = w.run(["cockpit-helper", "--alerts=80,95", *args])
+    check(out.returncode == 0, f"cockpit-helper failed: {out.stderr.strip()}")
+
+
+def usage_events(w: World) -> list[dict]:
+    return [e for e in events(w) if e["event"].startswith("usage_")]
+
+
+@scenario
+def usage_alert_levels(w: World) -> None:
+    """Claude usage passing 80% then 95% sends two events, never again."""
+    resets_at = int(time.time()) + 3600
+    seed_usage(w, 0.5, resets_at)
+    tick(w)
+    seed_usage(w, 0.85, resets_at)
+    # Without the setting, as when you run the helper by hand: no alert.
+    out = w.run(["cockpit-helper"])
+    check(out.returncode == 0, f"cockpit-helper failed: {out.stderr.strip()}")
+    for _ in range(4):
+        tick(w)
+    w.wait(lambda: len(usage_events(w)) >= 1, 15, "the 80% event")
+    seed_usage(w, 0.96, resets_at)
+    tick(w)
+    w.wait(lambda: len(usage_events(w)) >= 2, 15, "the 95% event")
+    got = usage_events(w)
+    check(len(got) == 2, f"not 2 events: {got}")
+    first, second = got
+    check(
+        (first["level"], first["used_percent"]) == (80, 85),
+        f"wrong first event: {first}",
+    )
+    check(
+        (second["level"], second["used_percent"]) == (95, 96),
+        f"wrong second event: {second}",
+    )
+    for e in got:
+        check(
+            e["event"] == "usage_warning"
+            and e["provider"] == "claude"
+            and e["resets_at"] == resets_at
+            and e["window_minutes"] == 300
+            and e["message"].startswith("Claude: "),
+            f"wrong event: {e}",
+        )
+
+    # More runs in the same window send nothing more. A new window starts
+    # over, so its 80% event is the next one.
+    for _ in range(3):
+        tick(w)
+    later = resets_at + 5 * 3600
+    seed_usage(w, 0.81, later)
+    tick(w)
+    w.wait(lambda: len(usage_events(w)) >= 3, 15, "the 80% event of the new window")
+    got = usage_events(w)
+    check(len(got) == 3, f"an event came twice: {got}")
+    check(
+        (got[2]["level"], got[2]["resets_at"]) == (80, later),
+        f"wrong event for the new window: {got[2]}",
+    )
+
+
+@scenario
+def usage_reset_lists_stopped_panes(w: World) -> None:
+    """At the reset of a Claude limit, one event lists the panes it stopped."""
+    stopped = Scene(
+        title="Fix the flaky upload test",
+        lines=["> Fix the flaky upload test", "", LIMIT_LINE],
+    )
+    w.tab(
+        "limits",
+        Agent("copperfox-api", stopped),
+        # Idle, but not stopped by the limit.
+        Agent("mossgate-web", Scene(title="Dark mode", lines=["● Done."])),
+        # Went on after the limit: it works again.
+        Agent(
+            "driftnote-cli",
+            Scene(title="Read env vars", state="working", lines=[LIMIT_LINE]),
+        ),
+        # Stopped by the weekly limit, which this reset does not clear.
+        Agent(
+            "ashgrove-docs",
+            Scene(
+                title="Install guide",
+                lines=["  ⎿  You've hit your weekly limit · resets Dec 7, 5am"],
+            ),
+        ),
+    )
+    w.start(tree=False)
+    w.wait(lambda: len(w.agent_panes()) == 4, 20, "the four agents")
+    pane = w.pane("Fix the flaky upload test")["id"]
+
+    # One window that reaches 90%, then 100%, and resets a few seconds later.
+    resets_at = int(time.time()) + 8
+    seed_usage(w, 0.9, resets_at)
+    tick(w)
+    w.wait(lambda: len(usage_events(w)) == 1, 15, "the 80% event")
+    seed_usage(w, 1.0, resets_at)
+    tick(w)
+
+    def reset_sent() -> bool:
+        tick(w)
+        return any(e["event"] == "usage_reset" for e in usage_events(w))
+
+    w.wait(reset_sent, 30, "the reset event")
+    resets = [e for e in usage_events(w) if e["event"] == "usage_reset"]
+    check(len(resets) == 1, f"not one reset event: {resets}")
+    reset = resets[0]
+    check(
+        reset["provider"] == "claude" and reset["resets_at"] == resets_at,
+        f"wrong reset event: {reset}",
+    )
+    want = [
+        {
+            "session": w.session,
+            "tab": "limits",
+            "pane_id": pane,
+            "pane_title": "Fix the flaky upload test",
+            "folder": str(w.repo("copperfox-api")),
+        }
+    ]
+    check(reset["panes"] == want, f"wrong panes: {reset['panes']}")
+    check(
+        reset["message"] == "Claude limit reset: 1 pane can go on",
+        f"message: {reset['message']!r}",
+    )
+    # Nothing was typed into the stopped pane.
+    check("continue" not in w.claude_log.read_text(), "a pane got an answer")
+    check(w.blocked() == [], f"the guard blocked: {w.blocked()}")

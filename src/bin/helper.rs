@@ -1,9 +1,14 @@
 //! cockpit-helper: collect system + per-provider usage and print one JSON line.
 //!
-//! Invoked by the plugin on a timer. Short-lived (no daemon, no lock files).
+//! Invoked by the plugin on a timer. Short-lived, no daemon.
 //! CPU needs two `sysinfo` reads ~300ms apart; everything more expensive than
 //! that is cached to `~/.cache/zellij-cockpit/usage.json` so each tick stays
 //! cheap - the log scans, and Claude's real rate-limit window.
+//!
+//! Each tick also checks the usage alerts (see `zellij_cockpit::alert`).
+//! It saves what it sends in `usage-alerts.json`, under a lock, then starts a
+//! detached `cockpit-helper notify` that runs the notify hook. So the bar
+//! never waits on the hook, and two helpers never send the same event.
 //!
 //! The two caches have different clocks on purpose. Log scans are local and only
 //! cost disk, so they refresh every 30s. The live rate-limit lookup is a network
@@ -18,9 +23,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
 
+use zellij_cockpit::alert::{self, Pending, Provider};
 use zellij_cockpit::system::{CpuUsage, MemUsage};
 use zellij_cockpit::types::{Metrics, ProviderUsage};
-use zellij_cockpit::{claude, codex};
+use zellij_cockpit::{claude, codex, config, pr, process, tree};
 
 /// How long a local log scan stays fresh.
 const LOGS_TTL: i64 = 30;
@@ -112,8 +118,19 @@ fn main() {
     if args.iter().any(|a| a == "doctor") {
         std::process::exit(run_doctor());
     }
+    if args.first().map(String::as_str) == Some("notify") {
+        send_alert(args.get(1).map(String::as_str).unwrap_or(""));
+        return;
+    }
     // Opt out of the one thing here that touches the network or credentials.
     let live = !args.iter().any(|a| a == "--no-live");
+    // `--alerts=80,95`: the plugin passes the `usage_alerts` setting this
+    // way. Without it, or empty, no alert: a hand run never sends one.
+    let levels = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--alerts="))
+        .map(config::parse_alert_levels)
+        .unwrap_or_default();
 
     let mut sys = System::new();
 
@@ -126,6 +143,7 @@ fn main() {
     mem.update(&mut sys);
 
     let usage = cached_usage(live);
+    check_alerts(&usage, &levels);
 
     let metrics = Metrics {
         cpu: cpu.total,
@@ -429,16 +447,26 @@ fn cache_path() -> PathBuf {
 /// atomic within a filesystem, so a reader sees either the old file or the new
 /// one. The temp name carries the pid so two writers cannot collide.
 fn write_cache_atomically(path: &Path, cache: &CachedUsage) {
-    let Some(dir) = path.parent() else { return };
+    write_atomically(path, cache);
+}
+
+/// Write `value` as JSON through a temp file and a rename. True on success.
+fn write_atomically(path: &Path, value: &impl Serialize) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
     let _ = fs::create_dir_all(dir);
 
-    let Ok(serialized) = serde_json::to_string(cache) else {
-        return;
+    let Ok(serialized) = serde_json::to_string(value) else {
+        return false;
     };
-    let tmp = dir.join(format!("usage.json.{}.tmp", std::process::id()));
-    if fs::write(&tmp, serialized).is_ok() && fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(&tmp);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    if fs::write(&tmp, serialized).is_ok() && fs::rename(&tmp, path).is_ok() {
+        return true;
     }
+    let _ = fs::remove_file(&tmp);
+    false
 }
 
 /// Provider usage for this tick: refresh whichever half of the cache is stale,
@@ -513,6 +541,217 @@ fn cached_usage(live: bool) -> CachedUsage {
     }
 
     cache
+}
+
+/// Take this tick's quota into the alert state, and start a sender for each
+/// event that is due. The state is read, changed and saved under a lock, and
+/// saved before anything is sent: an event is never sent twice, even by two
+/// helpers at once. A busy lock means another helper is on it: skip.
+fn check_alerts(usage: &CachedUsage, levels: &[u32]) {
+    if levels.is_empty() {
+        return;
+    }
+    let Some(dir) = pr::cache_dir() else { return };
+    if pr::create_private_dir(&dir).is_err() {
+        return;
+    }
+    let Ok(Some(lock)) = pr::Lock::try_acquire(&dir.join("usage-alerts.lock")) else {
+        return;
+    };
+    let path = dir.join("usage-alerts.json");
+    let before: alert::State = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut state = before.clone();
+    let now = now_epoch();
+    let mut pending = Vec::new();
+    for provider in Provider::ALL {
+        let usage = match provider {
+            Provider::Claude => &usage.claude,
+            Provider::Codex => &usage.codex,
+        };
+        let reading = alert::Reading::from_usage(usage, now);
+        for due in alert::step(state.window_mut(provider), reading, levels, now) {
+            pending.push(Pending { provider, due });
+        }
+    }
+    if state != before && !write_atomically(&path, &state) {
+        alert_log("cannot save usage-alerts.json, sending nothing");
+        return;
+    }
+    drop(lock);
+    for p in pending {
+        start_sender(&p);
+    }
+}
+
+/// Start `cockpit-helper notify <json>` on its own: its own process group,
+/// no stdin, stdout or stderr. The bar waits for this helper to exit and
+/// reads its output, so the sender must hold none of it.
+fn start_sender(pending: &Pending) {
+    let Ok(json) = serde_json::to_string(pending) else {
+        return;
+    };
+    let Ok(me) = std::env::current_exe() else {
+        return;
+    };
+    let mut command = std::process::Command::new(me);
+    command
+        .arg("notify")
+        .arg(json)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    if let Err(e) = command.spawn() {
+        alert_log(&format!("cannot start the sender: {e}"));
+    }
+}
+
+/// `cockpit-helper notify <json>`: build the event of a `Pending` and run the
+/// notify hook with it. For a reset, list the panes the limit stopped first.
+fn send_alert(json: &str) {
+    let Ok(pending) = serde_json::from_str::<Pending>(json) else {
+        alert_log(&format!("notify: not an alert: {json}"));
+        return;
+    };
+    let panes = match pending.due {
+        alert::Due::Reset { .. } => stopped_panes(pending.provider),
+        alert::Due::Level { .. } => Vec::new(),
+    };
+    let clock = |t: i64| {
+        chrono::DateTime::from_timestamp(t, 0)
+            .map(|t| t.with_timezone(&chrono::Local))
+            .map(|t| {
+                if t.date_naive() == chrono::Local::now().date_naive() {
+                    t.format("%H:%M").to_string()
+                } else {
+                    t.format("%b %-d %H:%M").to_string()
+                }
+            })
+            .unwrap_or_default()
+    };
+    let Some(notice) = alert::notice(&pending, panes, clock) else {
+        alert_log(&format!(
+            "{} limit reset, no pane stopped by it: nothing sent",
+            pending.provider.name()
+        ));
+        return;
+    };
+    let Ok(text) = serde_json::to_string(&notice) else {
+        return;
+    };
+    alert_log(&format!("{}: {}", notice.event, notice.message));
+    match pr::ready_notify_hook() {
+        Ok(Some(hook)) => {
+            if let Err(e) = pr::run_notify_hook(&hook, text) {
+                alert_log(&format!("notify hook failed for {}: {e}", notice.event));
+            }
+        }
+        Ok(None) => {}
+        Err(e) => alert_log(&e),
+    }
+}
+
+/// The agent panes of `provider`, in every zellij session, that show the
+/// line the limit printed. A pane that works again went on by itself: it is
+/// left out. Only the visible screen is read, not the scrollback.
+fn stopped_panes(provider: Provider) -> Vec<alert::StoppedPane> {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let Ok(sessions) = process::run(
+        "zellij",
+        &["list-sessions", "--short", "--no-formatting"],
+        TIMEOUT,
+    ) else {
+        return Vec::new();
+    };
+    let now_ms = (now_epoch() as u64).saturating_mul(1000);
+    // With the PR tags, a tagged pane's title comes without its tag.
+    let tags = pr_tags();
+    let mut stopped = Vec::new();
+    for session in sessions.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(list) = process::run(
+            "zellij",
+            &[
+                "--session",
+                session,
+                "action",
+                "list-panes",
+                "--json",
+                "--all",
+            ],
+            TIMEOUT,
+        )
+        .ok()
+        .and_then(|out| serde_json::from_str(&out).ok()) else {
+            continue;
+        };
+        for pane in tree::panes(session, &list, &tags, now_ms) {
+            if pane.app != provider.name() || pane.status == tree::Status::Working {
+                continue;
+            }
+            let id = format!("terminal_{}", pane.id);
+            let Ok(screen) = process::run(
+                "zellij",
+                &[
+                    "--session",
+                    session,
+                    "action",
+                    "dump-screen",
+                    "--pane-id",
+                    &id,
+                ],
+                TIMEOUT,
+            ) else {
+                continue;
+            };
+            if alert::shows_limit(provider, &screen) {
+                let some = |s: String| (!s.is_empty()).then_some(s);
+                stopped.push(alert::StoppedPane {
+                    session: pane.session,
+                    tab: some(pane.tab),
+                    pane_id: pane.id,
+                    pane_title: some(pane.title),
+                    folder: some(pane.cwd),
+                });
+            }
+        }
+    }
+    stopped
+}
+
+/// Every PR tag of `cockpit-pr`, as `cockpit-tree` reads them.
+fn pr_tags() -> Vec<pr::PaneTag> {
+    let Some(Ok(entries)) = pr::cache_dir().map(|d| fs::read_dir(d.join("prs"))) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .filter_map(|p| pr::load(&p))
+        .collect()
+}
+
+/// One line in `~/.cache/zellij-cockpit/alerts.log`.
+fn alert_log(msg: &str) {
+    use std::io::Write;
+    let Some(dir) = pr::cache_dir() else { return };
+    if pr::create_private_dir(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut f) = pr::private_file(fs::OpenOptions::new().create(true).append(true))
+        .open(dir.join("alerts.log"))
+    {
+        let _ = writeln!(
+            f,
+            "{} [{}] {msg}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            std::process::id()
+        );
+    }
 }
 
 #[cfg(test)]

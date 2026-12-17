@@ -479,10 +479,11 @@ work/api: Fix the login page - Do you want to proceed?
 
 The [PR tags](#what-it-shows) change while you are away from the screen.
 A notify hook tells you, for example on your phone.
-It works like a git hook: you write a small program, and `cockpit-pr` runs it.
+It works like a git hook: you write a small program, and cockpit runs it.
 
 Put an executable file at `~/.config/zellij-cockpit/notify` (or `$XDG_CONFIG_HOME/zellij-cockpit/notify`).
 Each time a PR changes in a way worth knowing about, `cockpit-pr` runs it once, with the event as one JSON object on its stdin.
+The same hook also hears about your [usage limits](#usage-alerts).
 With no file there, nothing happens.
 
 ![A notify hook script, then a phone notification when CI fails and when a PR is merged](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/notify.gif)
@@ -550,11 +551,96 @@ The JSON:
 New fields may come later.
 Event names and the fields above stay.
 
+### Usage alerts
+
+The Claude or Codex limit can stop every agent at the same moment, with no warning.
+So the hook also gets two usage events:
+
+| `event` | When |
+|---------|------|
+| `usage_warning` | the used share of a rate-limit window passes a level: 80% and 95% by default |
+| `usage_reset` | a window that reached 100%, or stopped a pane, resets. It lists the panes its limit stopped |
+
+Each level fires once per window.
+A new window starts over.
+If one reading jumps over two levels, only the highest one fires.
+What was sent is saved in `~/.cache/zellij-cockpit/usage-alerts.json`, so a restart of zellij or of the bar does not send it again.
+
+`usage_warning`:
+
+```json
+{
+  "event": "usage_warning",
+  "message": "Claude: 85% of the 5-hour limit used, resets at 15:20",
+  "provider": "claude",
+  "level": 80,
+  "used_percent": 85,
+  "resets_at": 1796637600,
+  "window_minutes": 300
+}
+```
+
+`usage_reset`:
+
+```json
+{
+  "event": "usage_reset",
+  "message": "Claude limit reset: 1 pane can go on",
+  "provider": "claude",
+  "resets_at": 1796637600,
+  "window_minutes": 300,
+  "panes": [
+    { "session": "work", "tab": "Zenith", "pane_id": 7, "pane_title": "Fix camera timeout", "folder": "/home/you/code/Zenith" }
+  ]
+}
+```
+
+- `provider` is `claude` or `codex`.
+- `level` is the level it passed.
+  `used_percent` is the share used now.
+  Both are only in `usage_warning`.
+- `resets_at` is when the window resets, as Unix time.
+  `window_minutes` is its length.
+- `panes` lists the agent panes of that provider that show the limit line, in every zellij session.
+  For Claude, the line is "You've hit your 5-hour limit".
+  For Codex, it is "You've hit your usage limit".
+  A pane that works again is left out.
+  Each entry has `session`, `tab`, `pane_id`, `pane_title` and `folder`, the pane's folder.
+  `pane_title` is the pane's own title, without the PR tag.
+  `tab`, `pane_title` and `folder` are null when zellij did not say.
+- `usage_reset` is sent only for a window that reached a level.
+  At its reset, it is sent when the window reached 100%, or when at least one pane shows the limit line.
+  It lists the panes.
+  It does not type anything into them.
+
+The levels are the `usage_alerts` key of the plugin block, in `assets/layout.kdl`:
+
+```kdl
+usage_alerts "80,95"   // the default
+usage_alerts "50,90"   // other levels
+usage_alerts ""        // no usage events
+```
+
+The bar passes the levels to `cockpit-helper` as `--alerts=80,95`.
+A `cockpit-helper` you run by hand, without that flag, sends no usage event.
+
+The numbers are the real quota, as the bar shows it (see [Rate-limit window](#rate-limit-window)).
+So with `live "false"`, Claude sends no usage event: the bar then only has an estimate.
+The Claude quota is read every 10 minutes, so a warning can come up to 10 minutes late, or later while the server rate limits the reads.
+Codex writes its quota in its own logs, which the helper reads every 30 seconds.
+Only the 5-hour Claude window is watched, not the weekly one.
+The events come from `cockpit-helper`, which the bar runs every few seconds.
+So they need at least one zellij session with the cockpit bar.
+A reset found more than an hour late, for example after the computer slept, sends nothing.
+
+### How the hook runs
+
 The hook runs in the background, outside any pane.
-`cockpit-pr` closes its stdin after the JSON and ignores what it prints.
-It kills the hook, and everything the hook started, after 10 seconds.
-If the hook fails, `cockpit-pr` writes one line to `~/.cache/zellij-cockpit/pr.log`, and the tags carry on as usual.
-Each event runs the hook in its own process, at the same time as the other events of the same refresh.
+It gets its stdin closed after the JSON, and what it prints is ignored.
+It is killed, with everything it started, after 10 seconds.
+If the hook fails, one line goes to `~/.cache/zellij-cockpit/pr.log` for PR events, or to `~/.cache/zellij-cockpit/alerts.log` for usage events.
+The tags and the bar carry on as usual.
+Each event runs the hook in its own process, at the same time as the other events.
 
 Three small examples. They use [`jq`](https://jqlang.org) to read the JSON.
 
@@ -714,11 +800,15 @@ Four pieces:
 ```
 
 - **`cockpit-helper`** (native binary) reads CPU/MEM via `sysinfo` and computes per-agent
-  usage by scanning each agent's local logs against a built-in price table:
+  usage by scanning each agent's local logs against a built-in price table.
+  It also sends the [usage alerts](#usage-alerts) to your notify hook:
   - Claude — `~/.claude/projects/**/*.jsonl`
   - Codex — `~/.codex/sessions/**/rollout-*.jsonl` (also reads Codex's real `rate_limits`)
 
   It's short-lived — the plugin runs it on a timer; the log scans are cached for ~30s.
+  When an alert is due, it saves that in `usage-alerts.json` under a file lock, then starts
+  `cockpit-helper notify` on its own, which runs the hook. So the bar never waits on the hook,
+  and two helpers never send the same event.
   The today/window aggregation is shared (`src/usage.rs`); each agent just parses its own logs.
 - **`zellij-cockpit.wasm`** (the plugin) renders the row, polls the helper, and reads the
   attention and command state that zellij keeps for every pane.
@@ -945,6 +1035,8 @@ The parts worth knowing about:
   assert the exact text, so " edit ▶  build " is checked the way you read it.
 - **`src/pr.rs`** turns badge changes into [notify hook](#pr-notifications) events, and builds the JSON the hook gets.
   Tests check each event, the changes that send nothing, the first check of a PR, and the exact JSON.
+- **`src/alert.rs`** decides when a [usage alert](#usage-alerts) is due.
+  Tests check each level, once per window, a new window, a reset, the setting, and the exact JSON.
 - **`src/export.rs`** builds the JSON of [`cockpit-tree --json`](#json-for-scripts).
   A test checks the whole JSON of a fixed tree.
   Another reads back the badges that `pr::summarize` makes, so the two cannot drift apart.
@@ -1124,6 +1216,7 @@ Any explicit toggle overrides the preset:
 | `activity` | show the running-command marker on tabs (default `true`) |
 | `pane_title` | show the focused pane's title between the tabs and the metrics (default `true`). zellij 0.46 draws no title row above a tab's only pane, so this keeps its name and PR tag in view. It is cut to fit, and left out when the metrics need the room |
 | `live` | fetch the real rate-limit quota (default `true`). `false` keeps the helper offline: no credentials read, no network, window falls back to an estimate. See [Rate-limit window](#rate-limit-window) |
+| `usage_alerts` | the used shares, in percent, that send a [usage alert](#usage-alerts) to the notify hook (default `"80,95"`). `""` turns them off |
 
 The SWAP segment is hidden on systems with no swap configured.
 Where memory pressure is unavailable (everything but macOS), MEM falls back to being colored
@@ -1209,6 +1302,8 @@ minutes.
 Set `live "false"` to switch all of this off: no credentials are read, no request is made, and the
 window falls back to the estimate. `just doctor` reports which one you are getting.
 
+The same numbers drive the [usage alerts](#usage-alerts).
+
 ## Pricing
 
 Model prices live in the per-agent `pricing.rs` files
@@ -1233,6 +1328,7 @@ them there when prices change.
   The PR tags need `zellij` 0.46+ (for `rename-pane --pane-id`) and `gh` on PATH inside Claude Code.
 - **The notify hook never runs**: check that it is executable (`chmod +x`), then read `~/.cache/zellij-cockpit/pr.log`.
   It logs a line when the hook is not executable, fails, or runs past 10 seconds.
+  For usage alerts, read `~/.cache/zellij-cockpit/alerts.log`: it has one line per event sent.
 - **Permission errors** — reload the plugin and accept the RunCommands and
   ReadApplicationState prompts.
 
