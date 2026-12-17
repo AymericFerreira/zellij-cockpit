@@ -120,8 +120,9 @@ pub fn panes(session: &str, json: &Value, tags: &[PaneTag], now_ms: u64) -> Vec<
                 })
                 .collect();
             // The tag still holds while the pane has the name cockpit-pr gave
-            // it. Renamed by hand, the pane drops the tag, like cockpit-pr does.
-            let tag = tag.filter(|t| p["title"].as_str() == Some(t.applied.as_str()));
+            // it, or the one before, while cockpit-pr renames it. Renamed by
+            // hand, the pane drops the tag, like cockpit-pr does.
+            let tag = tag.filter(|t| p["title"].as_str().is_some_and(|title| t.holds(title)));
             let title = match tag {
                 Some(t) => t.base.clone(),
                 None => p["title"].as_str().unwrap_or("").to_owned(),
@@ -1088,6 +1089,37 @@ mod tests {
         let renamed = &panes("s", &json!([p]), &[tag], NOW)[0];
         assert_eq!(renamed.title, "my own name");
         assert!(renamed.prs.is_empty());
+    }
+
+    #[test]
+    fn a_tag_holds_on_its_name_and_the_one_before() {
+        let mut tag = PaneTag {
+            session: "s".into(),
+            pane: 3,
+            base: "Fix camera".into(),
+            applied: "#438 | #441 · Fix camera".into(),
+            previous: Some("#438 · Fix camera".into()),
+            ..Default::default()
+        };
+        tag.add(Pr::new("https://github.com/o/r/pull/438".into(), 438));
+        tag.add(Pr::new("https://github.com/o/r/pull/441".into(), 441));
+        let prs_on = |title: Value, tag: &PaneTag| {
+            let mut p = pane_json(3, "/w/a", "Idle", "");
+            p["title"] = title;
+            panes("s", &json!([p]), std::slice::from_ref(tag), NOW)[0]
+                .prs
+                .len()
+        };
+        // The new name, or the old one while cockpit-pr renames the pane.
+        assert_eq!(prs_on(json!("#438 | #441 · Fix camera"), &tag), 2);
+        assert_eq!(prs_on(json!("#438 · Fix camera"), &tag), 2);
+        // Neither: renamed by hand.
+        assert_eq!(prs_on(json!("my own name"), &tag), 0);
+        // No `previous`: an empty title, or none at all, is not a match.
+        tag.previous = None;
+        assert_eq!(prs_on(json!(""), &tag), 0);
+        assert_eq!(prs_on(Value::Null, &tag), 0);
+        assert_eq!(prs_on(json!("#438 · Fix camera"), &tag), 0);
     }
 
     #[test]

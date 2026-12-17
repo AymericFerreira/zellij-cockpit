@@ -19,9 +19,35 @@ SESSION='@SESSION@'
 SOCK='@SOCK@'
 LOG='@LOG@'
 
-log() { printf '%s %s %s\n' "$(date +%H:%M:%S)" "$1" "$ALL" >> "$LOG"; }
+log() { printf '%s %s %s\n' "$(date +%H:%M:%S.%3N)" "$1" "$ALL" >> "$LOG"; }
 ALL="$*"
 allow() { log ALLOW; exec "$REAL" "$@"; }
+# A scenario can make each rename-pane return late, as on a busy computer:
+# zellij shows the new name at once, but the caller goes on only after the
+# number of seconds in this file.
+slow=${LOG%/*}/slow-rename
+allow_slow() {
+  log ALLOW
+  "$REAL" "$@"
+  status=$?
+  sleep "$(cat "$slow")"
+  exit "$status"
+}
+# A scenario can also make each rename-pane wait before zellij gets it, for
+# the number of seconds in this file, so a test can act between cockpit-pr's
+# save and its rename.
+rename_wait=${LOG%/*}/rename-wait
+# And make list-panes wait before zellij gets it, for $ZC_E2E_LIST_PANES_WAIT
+# seconds, only in the process that sets it: a test can change the panes and
+# tags while one reader lists them.
+# Both log a WAIT line first, so a test can wait for it.
+# With a rename-fails file, rename-pane renames the pane but exits 1, as a
+# zellij that fails after it did the work.
+rename_fails=${LOG%/*}/rename-fails
+wait_first() {
+  log WAIT
+  sleep "$1"
+}
 block() {
   log BLOCKED
   echo "e2e guard: blocked: zellij $ALL" >&2
@@ -71,6 +97,18 @@ case "$sub" in
     if [ "$target" = "$SESSION" ]; then
       case "$first" in
         switch-session) [ "$second" = "$SESSION" ] && allow "$@" ;;
+        rename-pane)
+          [ -f "$rename_wait" ] && wait_first "$(cat "$rename_wait")"
+          [ -f "$slow" ] && allow_slow "$@"
+          if [ -f "$rename_fails" ]; then
+            log ALLOW
+            "$REAL" "$@"
+            exit 1
+          fi
+          allow "$@" ;;
+        list-panes)
+          [ -n "${ZC_E2E_LIST_PANES_WAIT-}" ] && wait_first "$ZC_E2E_LIST_PANES_WAIT"
+          allow "$@" ;;
         *) allow "$@" ;;
       esac
       block
