@@ -482,6 +482,23 @@ pub fn notify_hook_in(
     config_home: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
+    Some(config_dir_in(config_home, home)?.join("notify"))
+}
+
+/// cockpit's own config folder: `$XDG_CONFIG_HOME/zellij-cockpit`, else
+/// `$HOME/.config/zellij-cockpit`. None when neither is set.
+pub fn config_dir() -> Option<PathBuf> {
+    config_dir_in(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// `config_dir` with the two variables passed in, so tests need not set them.
+pub fn config_dir_in(
+    config_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
     let base = config_home
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -489,7 +506,7 @@ pub fn notify_hook_in(
             home.filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".config"))
         })?;
-    Some(base.join("zellij-cockpit").join("notify"))
+    Some(base.join("zellij-cockpit"))
 }
 
 /// True if a shell command runs `gh pr create`.

@@ -7,11 +7,12 @@
 //! panes idle for more than a day, / filters the panes by what you type,
 //! q quits. `n` opens a new tab with Claude Code in the selected pane's
 //! repo, and `R` lists the repo's past conversations to resume one. `O`
-//! opens the next PR that is ready to merge, without moving to it. PR links
-//! and the URLs in the preview are clickable. With `--once`, or when its
-//! output is not a terminal, it prints the tree once. With `--popup`, a jump
-//! or a new tab also quits, so a floating pane opened by a shortcut closes
-//! once it has done its job.
+//! opens the next PR that is ready to merge, without moving to it. `m`
+//! opens the PR's map page, when `map_url` is set: see `zellij_cockpit::map`.
+//! PR links and the URLs in the preview are clickable. With `--once`, or
+//! when its output is not a terminal, it prints the tree once. With
+//! `--popup`, a jump or a new tab also quits, so a floating pane opened by a
+//! shortcut closes once it has done its job.
 //!
 //! With `--open-ready`, it starts as a popup that opens the PR ready to
 //! merge: see `App::start_ready`.
@@ -44,6 +45,7 @@ use zellij_cockpit::bar::{self, MUTED};
 use zellij_cockpit::close::{self, Closing};
 use zellij_cockpit::conversations::{self, Conversation};
 use zellij_cockpit::link;
+use zellij_cockpit::map::{self, Map};
 use zellij_cockpit::opener::{self, Opener};
 use zellij_cockpit::pr::{self, PaneTag};
 use zellij_cockpit::preview;
@@ -92,12 +94,20 @@ fn main() {
         }
         return;
     }
+    // A wrong config.kdl shows in the footer, and `m` stays off.
+    let (map, message) = match map::config_file().map(|path| map::load(&path)) {
+        Some(Ok(map)) => (map, None),
+        Some(Err(e)) => (None, Some(format!("config.kdl: {e}"))),
+        None => (None, None),
+    };
     let terminal = ratatui::init();
     let app = App {
         popup,
         ready_at_start: open_ready,
         close_on_open: open_ready,
         preview_on: true,
+        map,
+        message,
         ..App::default()
     };
     let result = app.run(terminal);
@@ -445,6 +455,9 @@ struct App {
     ready_at_start: bool,
     /// `--open-ready`: quit once a PR opens, so the popup closes.
     close_on_open: bool,
+    /// `map_url` from config.kdl: `m` opens the PR's map page. None: `m`
+    /// does nothing, and the footer leaves it out.
+    map: Option<Map>,
 }
 
 /// A repo, as `n` and `R` use it.
@@ -496,6 +509,8 @@ enum Done {
         worked: bool,
         message: String,
     },
+    /// A PR's map page opened in a browser, or why not.
+    Map(String),
     Answer(String),
     /// A new tab opened, or why not.
     Tab {
@@ -644,6 +659,8 @@ impl App {
                         }
                         self.message = Some(message);
                     }
+                    // The popup stays: you may still want to open the PR.
+                    Done::Map(message) => self.message = Some(message),
                     Done::Answer(message) => {
                         // Answered or not, the question you saw is gone or
                         // out of date: read the pane again now, and show it.
@@ -753,6 +770,7 @@ impl App {
                     KeyCode::Char('n') => self.new_conversation(&done),
                     KeyCode::Char('R') => self.list_past(&done),
                     KeyCode::Char('o') => self.open_pr(&done),
+                    KeyCode::Char('m') if self.map.is_some() => self.open_map(&done),
                     KeyCode::Char('O') => self.open_next_ready(&done),
                     KeyCode::Char('y') => self.copy_link(),
                     KeyCode::Char('x') => self.ask_close(),
@@ -1200,6 +1218,31 @@ impl App {
         });
     }
 
+    /// `m`: open the selected PR's map page, where `o` opens the PR. The
+    /// link comes from `map_url`, see `map`. Only the browser gets it:
+    /// cockpit never fetches it.
+    fn open_map(&mut self, done: &mpsc::Sender<Done>) {
+        let Some(map) = &self.map else {
+            return;
+        };
+        let url = match self.pr_url().and_then(|pr| map.url(&pr)) {
+            Ok(url) => url,
+            Err(e) => {
+                self.message = Some(e);
+                return;
+            }
+        };
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let message = match open_here_or_there(&url) {
+                Ok(None) => format!("opened {url}"),
+                Ok(Some(ip)) => format!("opened {url} on {ip}"),
+                Err(e) => format!("map: {e}"),
+            };
+            let _ = done.send(Done::Map(message));
+        });
+    }
+
     /// `O`: open the next PR that is ready to merge, without moving to it.
     /// Each press opens the next one in tree order, and the first again
     /// after the last. It looks at the whole tree: folded panes, and panes
@@ -1385,8 +1428,12 @@ impl App {
         } else if failing.is_some() {
             // No pane to act on: only these keys do something.
             &["r try now · q quit"]
+        } else if self.ready_only && self.map.is_some() {
+            READY_HELPS_MAP
         } else if self.ready_only {
             READY_HELPS
+        } else if self.map.is_some() {
+            TREE_HELPS_MAP
         } else {
             TREE_HELPS
         };
@@ -1527,11 +1574,25 @@ const TREE_HELPS: &[&str] = &[
     "↑↓ move · enter jump · / filter · q quit",
 ];
 
+/// `TREE_HELPS` with `m`, when `map_url` is set.
+const TREE_HELPS_MAP: &[&str] = &[
+    "↑↓ move · enter jump · → answer · n new Claude · R resume · o open PR · m map · O next ready · y copy link · x close · p preview · z folded · / filter · r refresh · q quit",
+    "↑↓ move · enter jump · → answer · n new · R resume · o open · m map · O ready · y copy · x close · / filter · q quit",
+    "↑↓ move · enter · → answer · n new · R resume · x close · / filter · q quit",
+    "↑↓ move · enter jump · / filter · q quit",
+];
+
 /// The keys of the view with only the ready PRs. `esc` goes back to the
 /// whole tree.
 const READY_HELPS: &[&str] = &[
     "↑↓ move · o open PR · O next ready · y copy · enter jump · / filter · q quit",
     "↑↓ move · o open · O next · enter jump · q quit",
+];
+
+/// `READY_HELPS` with `m`, when `map_url` is set.
+const READY_HELPS_MAP: &[&str] = &[
+    "↑↓ move · o open PR · m map · O next ready · y copy · enter jump · / filter · q quit",
+    "↑↓ move · o open · m map · O next · enter jump · q quit",
 ];
 
 /// "2 ready PRs · esc all", in the footer of the view with only the ready
@@ -2116,13 +2177,13 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{READY_HELPS, TREE_HELPS, fit_help};
+    use super::{READY_HELPS, READY_HELPS_MAP, TREE_HELPS, TREE_HELPS_MAP, fit_help};
     use ratatui::text::Line;
 
     #[test]
     fn a_short_help_fits_a_popup_in_80_columns() {
         // The popup takes 90% of 80 columns, less its frame.
-        for helps in [TREE_HELPS, READY_HELPS] {
+        for helps in [TREE_HELPS, READY_HELPS, TREE_HELPS_MAP, READY_HELPS_MAP] {
             let shortest = helps.last().unwrap();
             assert!(Line::from(*shortest).width() <= 70, "{shortest}");
             assert_eq!(fit_help(helps, 70), *shortest);
@@ -2130,6 +2191,8 @@ mod tests {
         // A whole 80-column terminal shows a longer one.
         assert!(fit_help(TREE_HELPS, 80).contains("R resume"));
         assert_eq!(fit_help(READY_HELPS, 80), READY_HELPS[0]);
+        // With `m`, a whole 180-column terminal still shows the longest.
+        assert_eq!(fit_help(TREE_HELPS_MAP, 180), TREE_HELPS_MAP[0]);
     }
 
     #[test]

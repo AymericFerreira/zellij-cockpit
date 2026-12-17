@@ -65,6 +65,10 @@ pub mod conversations;
 #[cfg(feature = "native")]
 pub mod setup;
 
+/// The map page of a PR, for the `m` key of `cockpit-tree`.
+#[cfg(feature = "native")]
+pub mod map;
+
 /// The JSON report of `cockpit-tree --json`.
 #[cfg(feature = "native")]
 pub mod export;
