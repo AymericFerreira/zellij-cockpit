@@ -789,7 +789,10 @@ def tree_reads_between_save_and_rename(w: World) -> None:
     second = in_background(lambda: tag(w, ENV, "driftnote-cli", 58))
     w.wait(lambda: waited(w, "rename-pane"), 10, "the rename for PR #58 to wait")
     check("#58" not in w.pane(ENV)["title"], "the pane got the #58 name too soon")
-    tree_has_57_and_58(w.run(["cockpit-tree", "--once"]))
+    out = w.run(["cockpit-tree", "--once"])
+    # Still the old name: the tree read in the gap, so the test proves something.
+    check("#58" not in w.pane(ENV)["title"], "the rename ended before the tree read")
+    tree_has_57_and_58(out)
     second()
 
 
