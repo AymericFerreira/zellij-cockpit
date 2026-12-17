@@ -33,7 +33,9 @@
 //                       text after it on the first row
 //   name <text>         the session's name, like `claude -n` gives it:
 //                       Claude Code 2.1.346 then draws a `─` rule with the
-//                       name on its right under the dialog
+//                       name on its right under the dialog. Without a
+//                       dialog, the fake then draws the input box too, with
+//                       that rule on top
 // A dialog is drawn last. A digit key answers it.
 #include <errno.h>
 #include <signal.h>
@@ -137,6 +139,7 @@ static void report(const char *state, const char *kind, const char *msg, const c
 }
 
 static void draw_dialog(void);
+static void draw_input_box(void);
 
 // Draw the scene on a clean screen: its lines, then its dialog, and tell
 // zellij its state.
@@ -147,6 +150,7 @@ static void draw(void) {
     drawn = 0;
     for (int i = 0; i < nlines; i++) row("%s", lines[i]);
     if (dialog[0]) draw_dialog();
+    else if (name[0]) draw_input_box();
     // Like Claude Code's, the side panel goes down to the bottom of the pane.
     struct winsize ws;
     if (panel[0] && ioctl(1, TIOCGWINSZ, &ws) == 0)
@@ -159,23 +163,37 @@ static void draw(void) {
     fflush(stdout);
 }
 
+// Draw a rule of U+2500 across the whole pane like Claude Code's, or up to
+// the side panel. With `text`, the session's name, it ends with it like a
+// named session's rule: "──── name ─".
+static void draw_rule(const char *text) {
+    struct winsize ws;
+    int width = panel[0] ? PANEL_COLUMN
+                : ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 ? ws.ws_col : 60;
+    int len = 0;
+    if (text[0]) {
+        for (const char *c = text; *c; c++) len += (*c & 0xC0) != 0x80;
+        len += 3;
+    }
+    if (panel[0]) {
+        // row() pads to the panel and draws its divider.
+        char rule[PANEL_COLUMN * 3 + 1] = "";
+        for (int i = 0; i < width - len; i++) strcat(rule, "\xe2\x94\x80");
+        if (text[0]) row("%s %s \xe2\x94\x80", rule, text);
+        else row("%s", rule);
+        return;
+    }
+    for (int i = 0; i < width - len; i++) printf("\xe2\x94\x80");
+    if (text[0]) printf(" %s \xe2\x94\x80", text);
+    printf("\r\n");
+    drawn++;
+}
+
 // Draw the dialog under the lines.
 static void draw_dialog(void) {
     row("");
-    // The rule, made of U+2500, across the whole pane like Claude Code's,
-    // or up to the side panel. A short rule over an empty line reads as
-    // an underline.
-    if (panel[0]) {
-        char rule[PANEL_COLUMN * 3 + 1] = "";
-        for (int i = 0; i < PANEL_COLUMN; i++) strcat(rule, "\xe2\x94\x80");
-        row("%s", rule);
-    } else {
-        struct winsize ws;
-        int width = ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 ? ws.ws_col : 60;
-        for (int i = 0; i < width; i++) printf("\xe2\x94\x80");
-        printf("\r\n");
-        drawn++;
-    }
+    // A short rule over an empty line reads as an underline.
+    draw_rule("");
     row(" %s", dialog);
     row("");
     for (int i = 0; i < nbody; i++) row("   %s", body[i]);
@@ -186,18 +204,19 @@ static void draw_dialog(void) {
     row("");
     // Claude Code 2.1.341 and newer. Older ones start it with "Esc to cancel".
     row(" tab to amend \xc2\xb7 ctrl+x r to report unwanted prompt \xc2\xb7 esc to cancel");
-    // A named session gets a rule with its name under the dialog:
-    // "──── name ─", as wide as the rule above.
-    if (name[0]) {
-        struct winsize ws;
-        int width = panel[0] ? PANEL_COLUMN
-                    : ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 ? ws.ws_col : 60;
-        int len = 0;
-        for (const char *c = name; *c; c++) len += (*c & 0xC0) != 0x80;
-        char rule[MAX_TEXT * 4] = "";
-        for (int i = 0; i < width - len - 3 && i < 200; i++) strcat(rule, "\xe2\x94\x80");
-        row("%s %s \xe2\x94\x80", rule, name);
-    }
+    // A named session gets a rule with its name under the dialog.
+    if (name[0]) draw_rule(name);
+}
+
+// Draw the input box of a named session under the lines, like Claude Code
+// 2.1.346: the rule with the name, the prompt, a rule, then status lines.
+static void draw_input_box(void) {
+    row("");
+    draw_rule(name);
+    row("\xe2\x9d\xaf ");
+    draw_rule("");
+    row("  fake-user@fake-host: project [Fake model]");
+    row("  \xe2\x8f\xb5\xe2\x8f\xb5 fake status line");
 }
 
 static void logf_line(const char *fmt, const char *a, const char *b) {
