@@ -311,12 +311,14 @@ def answer_dialog_beside_a_panel(w: World) -> None:
     w.start()
     w.select("Rate limit")
     w.wait_match(r"copperfox-api · copperfox-api · → answer")
-    screen = w.screen()
+    # The title is on the top row and the rule near the bottom: zellij can
+    # draw the title before the rest of the preview. Wait for the rule.
+    def named_rule() -> str | None:
+        screen = w.screen()
+        return screen if re.search(r"─ Rate limiter work ─", screen) else None
+
+    screen = w.wait(named_rule, 10, "the rule with the session's name on one row")
     check("No changes this session" not in screen, "the preview shows the panel")
-    check(
-        re.search(r"─ Rate limiter work ─", screen),
-        "the rule with the session's name is not on one row",
-    )
     w.keys("Right")
     screen = w.wait_screen("↑↓ choose · enter or 1-9 answer · ← back")
     check("Do you want to proceed?" in screen, "the question is not shown")
