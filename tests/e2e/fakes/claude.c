@@ -31,6 +31,9 @@
 //   panel <text>        a side panel on the right, like the one `/diff`
 //                       opens: a `│` at the end of every row, and this
 //                       text after it on the first row
+//   name <text>         the session's name, like `claude -n` gives it:
+//                       Claude Code 2.1.346 then draws a `─` rule with the
+//                       name on its right under the dialog
 // A dialog is drawn last. A digit key answers it.
 #include <errno.h>
 #include <signal.h>
@@ -56,7 +59,7 @@ static char panel[MAX_TEXT];
 // The scene on screen. A cue with a dialog changes it, then draws it again.
 static char lines[MAX_LINES][MAX_TEXT], choices[16][MAX_TEXT], body[16][MAX_TEXT];
 static char state[32] = "idle", kind[32] = "", msg[MAX_TEXT] = "", dialog[MAX_TEXT] = "",
-            question[MAX_TEXT] = "";
+            question[MAX_TEXT] = "", name[MAX_TEXT] = "";
 static int nlines = 0, nchoices = 0, nbody = 0;
 
 // Rows drawn since the top of the screen.
@@ -183,6 +186,18 @@ static void draw_dialog(void) {
     row("");
     // Claude Code 2.1.341 and newer. Older ones start it with "Esc to cancel".
     row(" tab to amend \xc2\xb7 ctrl+x r to report unwanted prompt \xc2\xb7 esc to cancel");
+    // A named session gets a rule with its name under the dialog:
+    // "──── name ─", as wide as the rule above.
+    if (name[0]) {
+        struct winsize ws;
+        int width = panel[0] ? PANEL_COLUMN
+                    : ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 ? ws.ws_col : 60;
+        int len = 0;
+        for (const char *c = name; *c; c++) len += (*c & 0xC0) != 0x80;
+        char rule[MAX_TEXT * 4] = "";
+        for (int i = 0; i < width - len - 3 && i < 200; i++) strcat(rule, "\xe2\x94\x80");
+        row("%s %s \xe2\x94\x80", rule, name);
+    }
 }
 
 static void logf_line(const char *fmt, const char *a, const char *b) {
@@ -333,6 +348,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(buf, "dialog")) snprintf(dialog, sizeof dialog, "%s", val);
             else if (!strcmp(buf, "question")) snprintf(question, sizeof question, "%s", val);
             else if (!strcmp(buf, "panel")) snprintf(panel, sizeof panel, "%s", val);
+            else if (!strcmp(buf, "name")) snprintf(name, sizeof name, "%s", val);
             else if (!strcmp(buf, "line") && nlines < MAX_LINES)
                 snprintf(lines[nlines++], MAX_TEXT, "%s", val);
             else if (!strcmp(buf, "body") && nbody < 16)

@@ -260,8 +260,13 @@ def resume_conversation(w: World) -> None:
 
 @scenario
 def answer_dialog(w: World) -> None:
-    """`→` shows the permission question; a digit answers it in the pane."""
+    """`→` shows the permission question; a digit answers it in the pane.
+
+    The session has a name, so Claude Code draws a rule with it under the
+    dialog."""
     office(w)
+    rate = next(a for t in w.tabs for a in t.agents if a.scene.title == RATE)
+    rate.scene.name = "Rate limiter work"
     w.start()
     w.select("Rate limit")
     # The preview title says the pane waits on a question.
@@ -289,10 +294,12 @@ def answer_dialog(w: World) -> None:
 def answer_dialog_beside_a_panel(w: World) -> None:
     """`→` answers a dialog that has Claude Code's `/diff` side panel beside it.
 
-    The panel draws a `│` at the end of every row. The preview leaves it out."""
+    The panel draws a `│` at the end of every row. The preview leaves it out.
+    The rule with the session's name under the dialog stops at the panel."""
     office(w)
     rate = next(a for t in w.tabs for a in t.agents if a.scene.title == RATE)
     rate.scene.panel = "No changes this session"
+    rate.scene.name = "Rate limiter work"
     w.start()
     w.select("Rate limit")
     w.wait_match(r"copperfox-api · copperfox-api · → answer")

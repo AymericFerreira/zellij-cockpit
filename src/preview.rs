@@ -298,10 +298,50 @@ fn is_cancel_line(line: &str) -> bool {
     line.to_lowercase().contains("esc to cancel")
 }
 
+/// The keys line of a question form (AskUserQuestion). It ends with "esc to
+/// cancel" too, but its choices are not answered like a dialog's:
+/// "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel".
+/// It says "space to toggle" on a question with boxes, and "enter to submit"
+/// on "Type something else". A permission dialog says none of these.
+fn is_form_keys(line: &str) -> bool {
+    let line = line.to_lowercase();
+    [
+        "to navigate",
+        "to switch",
+        "to select",
+        "to toggle",
+        "to submit",
+    ]
+    .iter()
+    .any(|keys| line.contains(keys))
+}
+
+/// The rule with the session's name that Claude Code 2.1.346 draws under a
+/// dialog when the session has one: "──── name ─". A long name in a narrow
+/// pane leaves no `─` before it, and a side panel can cut its end.
+fn is_title_rule(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with(&"─".repeat(10)) || line.ends_with(" ─")
+}
+
+/// Where the cancel line of a dialog is. Only blank lines and rules can be
+/// under it, like the title rule. Anything else, like the input box, means
+/// the dialog is gone.
+fn cancel_line_at<S: AsRef<str>>(lines: &[S]) -> Option<usize> {
+    let at = lines.iter().rposition(|l| {
+        let l = l.as_ref().trim();
+        !(l.is_empty() || is_rule(l) || is_title_rule(l))
+    })?;
+    let line = lines[at].as_ref();
+    (is_cancel_line(line) && !is_form_keys(line)).then_some(at)
+}
+
 /// The dialog at the bottom of a pane's screen, if it waits on one.
 ///
 /// A dialog is a `─` rule, a title, maybe the command or the file between
 /// `╌` rules, a question, numbered choices, then the cancel line (see `is_cancel_line`).
+/// A named session has a rule with its name under it (see `cancel_line_at`).
+/// A question form is no dialog (see `is_form_keys`).
 /// The command or the file can have lines that look like choices, so only
 /// the lines after the last `╌` rule count.
 pub fn dialog(dump: &str) -> Option<Dialog> {
@@ -309,12 +349,7 @@ pub fn dialog(dump: &str) -> Option<Dialog> {
         .into_iter()
         .map(|line| line.trim().to_owned())
         .collect();
-    while lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    if !is_cancel_line(lines.last()?) {
-        return None;
-    }
+    lines.truncate(cancel_line_at(&lines)? + 1);
     let frame = |l: &str| l.chars().count() >= 10 && l.chars().all(|c| c == '╌');
     // A dialog taller than the pane has its top scrolled away, with the `─`
     // rule and the title. Claude Code draws on the alternate screen, so the
@@ -418,11 +453,7 @@ impl Dialog {
 /// The screen ends like a dialog, with the cancel line. When `dialog` finds
 /// none there, its top scrolled off the screen: read the scrollback too.
 pub fn ends_like_a_dialog(dump: &str) -> bool {
-    main_lines(dump)
-        .iter()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .is_some_and(|l| is_cancel_line(l))
+    cancel_line_at(&main_lines(dump)).is_some()
 }
 
 /// "↑ 11 more lines" or "↓ 1 more line", which a dialog taller than the
@@ -660,6 +691,89 @@ mod tests {
             ]
         );
         assert_eq!(d.selected, 0);
+    }
+
+    /// A session with a name (`claude -n`, `/rename`, or a fork) gets a `─`
+    /// rule with that name under the dialog. This is a real screen of 2.1.346.
+    #[test]
+    fn reads_a_dialog_with_the_session_title_under_it() {
+        let screen = include_str!("testdata/dialog-claude-2.1.346-title-rule.txt");
+        assert!(ends_like_a_dialog(screen));
+        let d = dialog(screen).unwrap();
+        assert_eq!(
+            d.lines,
+            [
+                "Bash command",
+                "Create the out/demo folder",
+                "mkdir -p out/demo",
+                "Do you want to proceed?"
+            ]
+        );
+        assert_eq!(
+            d.choices,
+            [
+                "Yes",
+                "Yes, and always allow access to /tmp/demo-project/proj/out from this project",
+                "Yes, and switch to auto mode · auto mode handles these prompts for you",
+                "No"
+            ]
+        );
+        assert_eq!(d.selected, 0);
+    }
+
+    /// A long name in a narrow pane leaves no `─` before it. A side panel
+    /// cuts the rule in the middle of the name, so no `─` ends it.
+    #[test]
+    fn reads_a_dialog_under_a_title_rule_that_is_cut() {
+        let screen = include_str!("testdata/dialog-claude-2.1.346.txt");
+        let want = dialog(screen).unwrap();
+        for title in [
+            " A very long session name that goes on and on past the width … ─",
+            "─────────────────────────────────────────── Demo ti",
+            "──────────────────── Demo title rule check (Branch) ─\n",
+        ] {
+            let screen = format!("{screen}{title}\n");
+            assert!(ends_like_a_dialog(&screen), "{title}");
+            assert_eq!(dialog(&screen).as_ref(), Some(&want), "{title}");
+        }
+    }
+
+    /// The title rule also sits above the prompt box. A dialog in the
+    /// scrollback, then the prompt box, is no dialog.
+    #[test]
+    fn a_title_rule_does_not_hide_what_comes_after_it() {
+        let title = "──────────────────────── Demo title rule check ─";
+        for after in [
+            format!("{title}\n❯ \n{RULE}\n  user@host: proj [Model]\n  ⏵⏵ auto mode on\n"),
+            format!("{title}\n● Done.\n"),
+            format!("{title}\n  ⏵⏵ auto mode on\n"),
+        ] {
+            let screen = format!("{BASH_DIALOG}{after}");
+            assert!(!ends_like_a_dialog(&screen), "{after}");
+            assert_eq!(dialog(&screen), None, "{after}");
+        }
+    }
+
+    /// A question form (AskUserQuestion) has numbered choices and ends with
+    /// "esc to cancel" too, but digits do not answer it like a dialog. These
+    /// are real screens of 2.1.346, with the title rule under them and
+    /// without it: a tab with one choice, a tab with boxes to toggle, the
+    /// cursor on "Type something else", the Submit tab, and a form with one
+    /// question.
+    #[test]
+    fn a_question_form_is_not_a_permission_dialog() {
+        for screen in [
+            include_str!("testdata/form-claude-2.1.346-title-rule.txt"),
+            include_str!("testdata/form-multi-claude-2.1.346-title-rule.txt"),
+            include_str!("testdata/form-other-claude-2.1.346-title-rule.txt"),
+            include_str!("testdata/form-submit-claude-2.1.346-title-rule.txt"),
+            include_str!("testdata/form-single-claude-2.1.346-title-rule.txt"),
+        ] {
+            let lines: Vec<&str> = screen.trim_end().lines().collect();
+            let without_title = lines[..lines.len() - 1].join("\n");
+            assert_eq!(dialog(screen), None);
+            assert_eq!(dialog(&without_title), None);
+        }
     }
 
     #[test]

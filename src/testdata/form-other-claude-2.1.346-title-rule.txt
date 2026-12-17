@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Haiku 5.5
+ ▝▝   ▝▝   /tmp/demo-project/proj
+
+
+❯ Use the AskUserQuestion tool once, with 2 questions: favorite color (single choice: red, green, blue) and pizza toppings (multi select:
+  cheese, olives, ham). Do nothing else.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Color   Toppings   Submit
+
+  What is your favorite color?
+    1. Red
+       The color red.
+    2. Green
+       The color green.
+    3. Blue
+       The color blue.
+  ❯ 4. Type something else
+
+  ↑/↓ to navigate · enter to submit · ctrl+g to edit in vim · esc to cancel
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────── Demo title rule check ─
