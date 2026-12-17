@@ -49,6 +49,9 @@ impl Map {
         let mut repos = Vec::new();
         for node in doc.nodes() {
             let key = node.name().value();
+            if node.children().is_some() {
+                return Err(format!("{key} takes no {{ }} block"));
+            }
             let values = node
                 .entries()
                 .iter()
@@ -100,14 +103,19 @@ impl Map {
     pub fn url(&self, pr_url: &str) -> Result<String, String> {
         let pr = crate::pr::parse_pr_url(pr_url).ok_or("this is not a link to a PR")?;
         // `parse_pr_url` gives back `https://<host>/<owner>/<repo>/pull/<n>`.
-        let mut parts = pr.url.trim_start_matches("https://").split('/').skip(1);
+        let mut parts = pr.url.trim_start_matches("https://").split('/');
+        let host = parts.next().unwrap_or_default();
         let owner = parts.next().unwrap_or_default();
         let repo = parts.next().unwrap_or_default();
         if [owner, repo].iter().any(|p| matches!(*p, "." | "..")) {
             return Err("this PR link has no real repo name".to_owned());
         }
         let name = format!("{owner}/{repo}");
-        if !self.repos.is_empty() && !self.repos.contains(&name.to_lowercase()) {
+        // `map_repos` names GitHub repos: the same name on another host is
+        // another repo.
+        let listed =
+            host.eq_ignore_ascii_case("github.com") && self.repos.contains(&name.to_lowercase());
+        if !self.repos.is_empty() && !listed {
             return Err(format!("no map for {}", crate::preview::printable(&name)));
         }
         let url = fill(&self.template, |key| {
@@ -235,6 +243,17 @@ mod tests {
             m.url("https://github.com/acme/bolts/pull/1"),
             Err("no map for acme/bolts".to_owned())
         );
+        // The same name on another host is another repo.
+        assert_eq!(
+            m.url("https://git.example.com/acme/widgets/pull/1"),
+            Err("no map for acme/widgets".to_owned())
+        );
+        // Without `map_repos`, any host works.
+        let any = map(r#"map_url "http://localhost:8080/map/{repo}/{number}""#);
+        assert!(
+            any.url("https://git.example.com/acme/widgets/pull/1")
+                .is_ok()
+        );
     }
 
     #[test]
@@ -291,6 +310,14 @@ mod tests {
         assert_eq!(
             wrong("map_url \"unclosed"),
             "not valid KDL: Expected valid node entry."
+        );
+        assert_eq!(
+            wrong("map_url \"http://x/{number}\" { map_repos \"a/b\"; }"),
+            "map_url takes no { } block"
+        );
+        assert_eq!(
+            wrong(&format!("{url}\nmap_repos \"a/b\" {{ }}")),
+            "map_repos takes no { } block"
         );
     }
 }

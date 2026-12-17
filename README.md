@@ -379,6 +379,7 @@ The link must be a plain http or https link.
 
 `map_repos` is optional.
 When you set it, `m` works only on the PRs of these repos, and says `no map for <owner>/<repo>` on the others.
+These are GitHub repos: a PR on another host, such as GitHub Enterprise, gets no map then.
 Without it, `m` works on every PR.
 Case does not matter.
 

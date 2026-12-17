@@ -619,8 +619,14 @@ def open_ready_shortcut(w: World) -> None:
     """Alt r, as cockpit-setup binds it, opens the PR ready to merge.
 
     None: the popup says so. One: it opens, and the popup closes. Several:
-    the popup lists only the ready PRs, and `o` opens the selected one."""
+    the popup lists only the ready PRs, and `o` opens the selected one.
+    `m` opens its map page there, and the popup stays."""
     office(w)
+    settings = w.config / "zellij-cockpit"
+    settings.mkdir(parents=True, exist_ok=True)
+    (settings / "config.kdl").write_text(
+        'map_url "http://localhost:8080/map/{repo}/{number}"\n'
+    )
     # A narrow terminal: the popup is only 72 columns wide.
     w.size = (80, 30)
     plugins = w.home / ".config" / "zellij" / "plugins"
@@ -690,8 +696,15 @@ def open_ready_shortcut(w: World) -> None:
     for want in ["PR #482 CI✓ ✓ready", "PR #57 CI✓ ✓ready"]:
         check(want in screen, f"{want!r} is not in the popup:\n{screen}")
     check("PR #131" not in screen, f"a PR that is not ready shows:\n{screen}")
+    # `m` opens the map page of the selected PR, and the popup stays.
+    w.type("m")
+    want = "http://localhost:8080/map/copperfox-api/482"
+    w.wait(lambda: len(opened(w)) == 2, 10, "the map to open")
+    check(opened(w)[-1] == want, f"m opened {opened(w)[-1]}, not {want}")
+    w.wait_screen(f"opened {want}")
+    check(popup(), "the popup closed once the map opened")
     w.type("o")
-    w.wait(lambda: len(opened(w)) == 2, 10, "the selected PR to open")
+    w.wait(lambda: len(opened(w)) == 3, 10, "the selected PR to open")
     check(
         opened(w)[-1] == pr_url("copperfox-api", 482),
         f"o opened {opened(w)[-1]}, not #482",
