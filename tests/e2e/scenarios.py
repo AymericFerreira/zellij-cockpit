@@ -819,6 +819,9 @@ def tree_lists_panes_during_a_tag_update(w: World) -> None:
         # The whole update: save the tag, then rename the pane.
         tag(w, ENV, "driftnote-cli", 58)
         check("#58" in w.pane(ENV)["title"], "the pane did not get the #58 name")
+        # The tree still waits to list the panes: the whole update happened
+        # inside its read, so the test proves something.
+        check(tree.poll() is None, "the tree ended before the tag update did")
         out, err = tree.communicate(timeout=30)
     finally:
         tree.kill()
