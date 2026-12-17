@@ -823,13 +823,11 @@ def tree_lists_panes_during_a_tag_update(w: World) -> None:
     tree_has_57_and_58(out)
 
 
-@scenario
-def refresh_finishes_a_rename(w: World) -> None:
-    """A refresh finishes a rename that never happened, and keeps the tag.
-
-    This is what `cockpit-pr opened` leaves when it dies between the save
-    and the rename: a tag with PR #58 and its new name, on a pane that
-    still shows the name before. The refresh used to drop that tag."""
+def unfinished_rename(w: World) -> tuple[Path, str, str]:
+    """Leave what `cockpit-pr opened` leaves when it dies between the save
+    and the rename: a tag with PR #57 and PR #58 and its new name, on a pane
+    that still shows the name with PR #57 only. Returns the tag file, the
+    name the pane shows, and the new name."""
     office(w)
     w.start()
     ready_57(w)
@@ -847,6 +845,17 @@ def refresh_finishes_a_rename(w: World) -> None:
         tmp.write_text(json.dumps(data))
         tmp.chmod(0o600)
         tmp.replace(path)
+    return path, shown, new_name
+
+
+@scenario
+def refresh_finishes_a_rename(w: World) -> None:
+    """A refresh finishes a rename that never happened, and keeps the tag.
+
+    This is what `cockpit-pr opened` leaves when it dies between the save
+    and the rename: a tag with PR #58 and its new name, on a pane that
+    still shows the name before. The refresh used to drop that tag."""
+    path, shown, new_name = unfinished_rename(w)
     poke(w)
     w.run(["cockpit-pr", "refresh"], timeout=60)
     w.wait(lambda: w.pane(ENV)["title"] == new_name, 15, f"the name {new_name!r}")
@@ -861,11 +870,31 @@ def refresh_finishes_a_rename(w: World) -> None:
     tree_has_57_and_58(w.run(["cockpit-tree", "--once"]))
     poke(w)
     w.run(["cockpit-pr", "refresh"], timeout=60)
-    data = json.loads(path.read_text())
-    check(
-        data["applied"] == new_name and "previous" not in data,
-        f"the tag after the next refresh: {data}",
+    # The watcher can claim the tag before our refresh does, so wait for
+    # its result instead of reading the file once.
+    w.wait(
+        lambda: "previous" not in json.loads(path.read_text()),
+        15,
+        "the next refresh to clear previous",
     )
+    data = json.loads(path.read_text())
+    check(data["applied"] == new_name, f"the tag after the next refresh: {data}")
+
+
+@scenario
+def opened_keeps_a_tag_whose_rename_never_happened(w: World) -> None:
+    """A new PR in a pane whose last rename never happened joins the tag.
+
+    The pane still shows the name before that rename, which the tag keeps
+    in `previous`. `cockpit-pr opened` used to take that for a hand rename
+    and start a new tag, so it lost the PRs already there."""
+    path, _, _ = unfinished_rename(w)
+    tag(w, ENV, "driftnote-cli", 59)
+    numbers = sorted(p["number"] for p in json.loads(path.read_text())["prs"])
+    check(numbers == [57, 58, 59], f"the tag has PRs {numbers}, not 57, 58 and 59")
+    w.wait(lambda: "#59" in w.pane(ENV)["title"], 15, "the #59 name on the pane")
+    title = w.pane(ENV)["title"]
+    check("#57" in title and "#58" in title, f"the pane shows {title!r}")
 
 
 def title_of(w: World, pane: int) -> str:
