@@ -632,6 +632,7 @@ Only the 5-hour Claude window is watched, not the weekly one.
 The events come from `cockpit-helper`, which the bar runs every few seconds.
 So they need at least one zellij session with the cockpit bar.
 A reset found more than an hour late, for example after the computer slept, sends nothing.
+A window that resets early, before the time it gave, is caught too: the first reading of the new window ends the old one.
 
 ### How the hook runs
 

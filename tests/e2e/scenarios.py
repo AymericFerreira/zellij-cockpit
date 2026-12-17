@@ -1499,8 +1499,11 @@ def usage_alert_levels(w: World) -> None:
     tick(w)
     seed_usage(w, 0.85, resets_at)
     # Without the setting, as when you run the helper by hand: no alert.
+    # Wait for any sender it started to end, then count.
     out = w.run(["cockpit-helper"])
     check(out.returncode == 0, f"cockpit-helper failed: {out.stderr.strip()}")
+    w.wait(lambda: not senders(w), 20, "the senders to end")
+    check(usage_events(w) == [], f"a run without --alerts sent: {usage_events(w)}")
     for _ in range(4):
         tick(w)
     w.wait(lambda: len(usage_events(w)) >= 1, 15, "the 80% event")

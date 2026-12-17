@@ -142,9 +142,10 @@ pub struct Pending {
 ///
 /// - Each level is sent once per window. A reading that jumps over several
 ///   levels sends one event, for the highest, and marks them all as sent.
-/// - The window is over once its reset time passed. If it reached a level
-///   or 100%, a `Reset` is due: the caller then looks for the panes the
-///   limit stopped. A new window starts with nothing sent.
+/// - The window is over once its reset time passed, or once a reading names
+///   another window, for example when the provider resets early. If it
+///   reached a level or 100%, a `Reset` is due: the caller then looks for
+///   the panes the limit stopped. A new window starts with nothing sent.
 /// - No levels: alerts are off, nothing changes.
 pub fn step(
     window: &mut Option<Window>,
@@ -179,11 +180,24 @@ pub fn step(
             w.resets_at = w.resets_at.max(r.resets_at);
             w
         }
-        _ => window.insert(Window {
-            resets_at: r.resets_at,
-            window_min: r.window_min,
-            ..Window::default()
-        }),
+        old => {
+            // Another window while this one has not reset yet: it ended
+            // early. Its stopped panes can go on now.
+            if let Some(w) = old.as_ref()
+                && (w.peak >= 1.0 || !w.sent.is_empty())
+            {
+                due.push(Due::Reset {
+                    resets_at: w.resets_at,
+                    window_min: w.window_min,
+                    hit: w.peak >= 1.0,
+                });
+            }
+            old.insert(Window {
+                resets_at: r.resets_at,
+                window_min: r.window_min,
+                ..Window::default()
+            })
+        }
     };
     w.peak = w.peak.max(r.used_frac);
     // A little slack, so 0.95 counts as 95%.
@@ -451,6 +465,32 @@ mod tests {
         ));
         assert_eq!(levels_of(&due), [80]);
         assert_eq!(w.as_ref().unwrap().resets_at, next);
+    }
+
+    #[test]
+    fn an_early_reset_ends_the_old_window() {
+        let mut w = None;
+        step(&mut w, read(1.0, RESETS), LEVELS, NOW);
+        // The provider reset early: a reading names a new window an hour
+        // before the old reset time.
+        let next = NOW + 5 * 3600;
+        let due = step(&mut w, read(0.1, next), LEVELS, RESETS - 3600);
+        assert_eq!(
+            due,
+            vec![Due::Reset {
+                resets_at: RESETS,
+                window_min: 300,
+                hit: true
+            }]
+        );
+        assert_eq!(w.as_ref().unwrap().resets_at, next);
+        // The old reset time passing later sends nothing more.
+        assert!(step(&mut w, read(0.1, next), LEVELS, RESETS + 1).is_empty());
+
+        // A quiet old window ends with no event.
+        let mut w = None;
+        step(&mut w, read(0.4, RESETS), LEVELS, NOW);
+        assert!(step(&mut w, read(0.1, next), LEVELS, NOW + 60).is_empty());
     }
 
     #[test]
