@@ -240,22 +240,57 @@ mod tests {
     #[test]
     fn says_what_is_wrong_in_the_settings() {
         let wrong = |text: &str| Map::parse(text).unwrap_err();
-        assert!(wrong("map_url").contains("map_url"));
-        assert!(wrong(r#"map_url "a" "b""#).contains("map_url"));
-        assert!(wrong(r#"map_url 8080"#).contains("map_url"));
-        assert!(wrong(r#"map_url "ftp://host/{number}""#).contains("http"));
-        assert!(wrong(r#"map_url "javascript:alert(1)""#).contains("http"));
-        assert!(wrong(r#"map_url "http://host/a b""#).contains("http"));
-        assert!(wrong(r#"map_url "http://host/{nmber}""#).contains("{nmber}"));
-        assert!(wrong(r#"map_url "http://host/{number""#).contains("{"));
+        let one = "map_url takes one link";
+        assert_eq!(wrong("map_url"), one);
+        assert_eq!(wrong(r#"map_url "a" "b""#), one);
+        assert_eq!(wrong("map_url 8080"), "map_url takes only text in quotes");
+        assert_eq!(
+            wrong(r#"map_url link="http://host/{number}""#),
+            "map_url takes only text in quotes"
+        );
+        let plain = "map_url must be a plain http or https link";
+        assert_eq!(wrong(r#"map_url "ftp://host/{number}""#), plain);
+        assert_eq!(wrong(r#"map_url "javascript:alert(1)""#), plain);
+        assert_eq!(wrong(r#"map_url "http://host/a b""#), plain);
+        assert_eq!(wrong(r#"map_url "http:///{number}""#), plain);
+        assert_eq!(
+            wrong(r#"map_url "http://host/{nmber}""#),
+            "map_url has an unknown placeholder {nmber}"
+        );
+        assert_eq!(
+            wrong(r#"map_url "http://host/{number""#),
+            "map_url has a { without its }"
+        );
         let twice = "map_url \"http://a/{number}\"\nmap_url \"http://b/{number}\"";
-        assert!(wrong(twice).contains("twice"));
-        assert!(wrong(r#"map_repos "acme/widgets""#).contains("map_url"));
+        assert_eq!(wrong(twice), "map_url is set twice");
+        assert_eq!(
+            wrong(r#"map_repos "acme/widgets""#),
+            "map_repos needs map_url"
+        );
         let url = r#"map_url "http://host/{number}""#;
-        assert!(wrong(&format!("{url}\nmap_repos")).contains("map_repos"));
-        assert!(wrong(&format!("{url}\nmap_repos \"widgets\"")).contains("owner/name"));
-        assert!(wrong(&format!("{url}\nmap_repos \"a/b/c\"")).contains("owner/name"));
-        assert!(wrong(&format!("{url}\nmap-url \"x\"")).contains("map-url"));
-        assert!(wrong("map_url \"unclosed").contains("KDL"));
+        assert_eq!(
+            wrong(&format!("{url}\nmap_repos")),
+            "map_repos takes one or more owner/name"
+        );
+        assert_eq!(
+            wrong(&format!("{url}\nmap_repos \"widgets\"")),
+            r#"map_repos takes owner/name, not "widgets""#
+        );
+        assert_eq!(
+            wrong(&format!("{url}\nmap_repos \"a/b/c\"")),
+            r#"map_repos takes owner/name, not "a/b/c""#
+        );
+        assert_eq!(
+            wrong(&format!("{url}\nmap_repos \"acme/\"")),
+            r#"map_repos takes owner/name, not "acme/""#
+        );
+        assert_eq!(
+            wrong(&format!("{url}\nmap-url \"x\"")),
+            "unknown key map-url"
+        );
+        assert_eq!(
+            wrong("map_url \"unclosed"),
+            "not valid KDL: Expected valid node entry."
+        );
     }
 }

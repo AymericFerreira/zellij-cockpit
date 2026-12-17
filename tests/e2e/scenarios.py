@@ -768,14 +768,25 @@ def map_key_off(w: World) -> None:
 
 @scenario
 def map_key_wrong_setting(w: World) -> None:
-    """A wrong `map_url` shows in the footer, and `m` stays off."""
+    """A wrong `map_url` shows in the footer, and `m` stays off. The first
+    key clears the footer, so `m` says it again."""
     office(w)
     settings = w.config / "zellij-cockpit"
     settings.mkdir(parents=True, exist_ok=True)
     (settings / "config.kdl").write_text('map_url "ftp://localhost/{number}"\n')
+    why = "config.kdl: map_url must be a plain http or https link"
     w.start()
-    screen = w.wait_screen("config.kdl: map_url must be a plain http or https link")
+    screen = w.wait_screen(why)
     check("m map" not in screen, f"the footer offers m with a wrong map_url:\n{screen}")
+    w.pr_answer(482, ci="PENDING")
+    tag(w, RETRY, "copperfox-api", 482)
+    check_now(w)
+    w.wait_screen("PR #482 CI…", 15)
+    # Selecting the PR row clears the footer.
+    select_pr(w, "Retry uploads", pr_url("copperfox-api", 482))
+    w.type("m")
+    w.wait_screen(why)
+    check(opened(w) == [], f"m opened something with a wrong map_url: {opened(w)}")
 
 
 @scenario

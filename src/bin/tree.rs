@@ -95,7 +95,7 @@ fn main() {
         return;
     }
     // A wrong config.kdl shows in the footer, and `m` stays off.
-    let (map, message) = match map::config_file().map(|path| map::load(&path)) {
+    let (map, map_error) = match map::config_file().map(|path| map::load(&path)) {
         Some(Ok(map)) => (map, None),
         Some(Err(e)) => (None, Some(format!("config.kdl: {e}"))),
         None => (None, None),
@@ -107,7 +107,8 @@ fn main() {
         close_on_open: open_ready,
         preview_on: true,
         map,
-        message,
+        message: map_error.clone(),
+        map_error,
         ..App::default()
     };
     let result = app.run(terminal);
@@ -458,6 +459,9 @@ struct App {
     /// `map_url` from config.kdl: `m` opens the PR's map page. None: `m`
     /// does nothing, and the footer leaves it out.
     map: Option<Map>,
+    /// Why config.kdl could not be read. `m` says it again, since the first
+    /// key clears the footer.
+    map_error: Option<String>,
 }
 
 /// A repo, as `n` and `R` use it.
@@ -771,6 +775,9 @@ impl App {
                     KeyCode::Char('R') => self.list_past(&done),
                     KeyCode::Char('o') => self.open_pr(&done),
                     KeyCode::Char('m') if self.map.is_some() => self.open_map(&done),
+                    KeyCode::Char('m') if self.map_error.is_some() => {
+                        self.message = self.map_error.clone();
+                    }
                     KeyCode::Char('O') => self.open_next_ready(&done),
                     KeyCode::Char('y') => self.copy_link(),
                     KeyCode::Char('x') => self.ask_close(),
@@ -1578,6 +1585,8 @@ const TREE_HELPS: &[&str] = &[
 const TREE_HELPS_MAP: &[&str] = &[
     "↑↓ move · enter jump · → answer · n new Claude · R resume · o open PR · m map · O next ready · y copy link · x close · p preview · z folded · / filter · r refresh · q quit",
     "↑↓ move · enter jump · → answer · n new · R resume · o open · m map · O ready · y copy · x close · / filter · q quit",
+    // As long as the second of `TREE_HELPS`, so `m` never costs o, O or y.
+    "↑↓ move · enter · → answer · n new · o open · m map · O ready · y copy · x close · / filter · q quit",
     "↑↓ move · enter · → answer · n new · R resume · x close · / filter · q quit",
     "↑↓ move · enter jump · / filter · q quit",
 ];
@@ -2193,6 +2202,31 @@ mod tests {
         assert_eq!(fit_help(READY_HELPS, 80), READY_HELPS[0]);
         // With `m`, a whole 180-column terminal still shows the longest.
         assert_eq!(fit_help(TREE_HELPS_MAP, 180), TREE_HELPS_MAP[0]);
+    }
+
+    #[test]
+    fn m_in_the_help_never_pushes_out_the_pr_keys() {
+        // Wherever a whole help without `m` shows `o`, the help with `m`
+        // shows `o`, `O`, `y` and `m` too. Below the shortest help, both
+        // are cut, and only keep their first keys.
+        let shows_o = |helps: &[&str], room| {
+            let help = fit_help(helps, room);
+            helps.contains(&help.as_str()) && help.contains("o open")
+        };
+        for room in 0..=200 {
+            let tree = fit_help(TREE_HELPS_MAP, room);
+            if shows_o(TREE_HELPS, room) {
+                for key in ["o open", "m map", "O ", "y copy"] {
+                    assert!(tree.contains(key), "{room} columns: {tree}");
+                }
+            }
+            let ready = fit_help(READY_HELPS_MAP, room);
+            if shows_o(READY_HELPS, room) {
+                for key in ["o open", "m map", "O next"] {
+                    assert!(ready.contains(key), "{room} columns: {ready}");
+                }
+            }
+        }
     }
 
     #[test]
