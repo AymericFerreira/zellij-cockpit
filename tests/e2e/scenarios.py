@@ -12,6 +12,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -716,6 +718,153 @@ def pr_tag_saved_before_rename(w: World) -> None:
     check(
         "PR #57 CI✓ ✓ready" in out.stdout,
         f"the pane shows ✓ready, but the tree has no ready PR #57:\n{out.stdout}",
+    )
+
+
+def waited(w: World, call: str) -> bool:
+    """True once the guard made a `call` wait, with the rename-wait file or
+    with ZC_E2E_LIST_PANES_WAIT."""
+    return any(
+        l.split(" ", 2)[1:2] == ["WAIT"] and call in l
+        for l in w.guard_log.read_text().splitlines()
+    )
+
+
+def in_background(fn: Callable[[], None]) -> Callable[[], None]:
+    """Run `fn` on a thread. Returns a function that waits for it and
+    raises what `fn` raised."""
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            fn()
+        except BaseException as e:
+            errors.append(e)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+
+    def join() -> None:
+        thread.join(30)
+        check(not thread.is_alive(), "the background step did not end in 30s")
+        if errors:
+            raise errors[0]
+
+    return join
+
+
+def tag_of(w: World, title: str) -> Path:
+    """The tag file of the pane whose title contains `title`, named as
+    pr::tag_path names it."""
+    session = w.session.encode().hex()
+    return w.cache / "zellij-cockpit" / "prs" / f"{session}__{w.pane(title)['id']}.json"
+
+
+def ready_57(w: World) -> None:
+    """Tag PR #57, ready to merge, in the ENV pane, and wait for the
+    watcher to show it. A later rename then comes only from the test."""
+    w.pr_answer(57, ci="SUCCESS", review="APPROVED")
+    tag(w, ENV, "driftnote-cli", 57)
+    w.wait(lambda: "✓ready" in w.pane(ENV)["title"], 15, "PR #57 to be ready")
+
+
+def tree_has_57_and_58(out: subprocess.CompletedProcess | str) -> None:
+    text = out if isinstance(out, str) else out.stdout
+    # PR #58 has no answer from gh, so it gets no badge and no rename later.
+    for want in ["PR #57 CI✓ ✓ready", "PR #58"]:
+        check(want in text, f"the tree has no {want!r}:\n{text}")
+
+
+@scenario
+def tree_reads_between_save_and_rename(w: World) -> None:
+    """A tree that reads after cockpit-pr saved a tag, but before it renamed
+    the pane, still shows the pane's PRs.
+
+    The tag already has the new name, and the pane still shows the old one.
+    The tree used to keep a tag only while the pane showed its new name."""
+    office(w)
+    w.start()
+    ready_57(w)
+    (w.root / "rename-wait").write_text("3")
+    second = in_background(lambda: tag(w, ENV, "driftnote-cli", 58))
+    w.wait(lambda: waited(w, "rename-pane"), 10, "the rename for PR #58 to wait")
+    check("#58" not in w.pane(ENV)["title"], "the pane got the #58 name too soon")
+    tree_has_57_and_58(w.run(["cockpit-tree", "--once"]))
+    second()
+
+
+@scenario
+def tree_lists_panes_during_a_tag_update(w: World) -> None:
+    """A tree that lists the panes while cockpit-pr saves a tag and renames
+    the pane shows the pane's PRs.
+
+    The tree used to read the tags first and list the panes second. Then it
+    held the old tag, saw the new name, and dropped the tag."""
+    office(w)
+    w.start()
+    ready_57(w)
+    tree = subprocess.Popen(
+        ["cockpit-tree", "--once"],
+        env=w.env(ZC_E2E_LIST_PANES_WAIT="3"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=w.home,
+    )
+    try:
+        w.wait(lambda: waited(w, "list-panes"), 10, "the tree to list the panes")
+        # The whole update: save the tag, then rename the pane.
+        tag(w, ENV, "driftnote-cli", 58)
+        check("#58" in w.pane(ENV)["title"], "the pane did not get the #58 name")
+        out, err = tree.communicate(timeout=30)
+    finally:
+        tree.kill()
+    check(tree.returncode == 0, f"cockpit-tree --once failed: {err}")
+    tree_has_57_and_58(out)
+
+
+@scenario
+def refresh_finishes_a_rename(w: World) -> None:
+    """A refresh finishes a rename that never happened, and keeps the tag.
+
+    This is what `cockpit-pr opened` leaves when it dies between the save
+    and the rename: a tag with PR #58 and its new name, on a pane that
+    still shows the name before. The refresh used to drop that tag."""
+    office(w)
+    w.start()
+    ready_57(w)
+    path = tag_of(w, ENV)
+    shown = w.pane(ENV)["title"]
+    prs, base = shown.split(" · ", 1)
+    new_name = f"{prs} | #58 · {base}"
+    with flock(path.parent / ".lock"):
+        data = json.loads(path.read_text())
+        data["prs"].append({"url": pr_url("driftnote-cli", 58), "number": 58})
+        data["applied"] = new_name
+        data["previous"] = shown
+        # Saved as pr::save does: a new file renamed over the old one.
+        tmp = path.with_name(f".{path.name}.test")
+        tmp.write_text(json.dumps(data))
+        tmp.chmod(0o600)
+        tmp.replace(path)
+    poke(w)
+    w.run(["cockpit-pr", "refresh"], timeout=60)
+    w.wait(lambda: w.pane(ENV)["title"] == new_name, 15, f"the name {new_name!r}")
+    check(path.exists(), "the refresh dropped the tag")
+    data = json.loads(path.read_text())
+    # `previous` is the name the pane showed until this rename, as after
+    # any rename. The next refresh clears it.
+    check(
+        data["applied"] == new_name and data.get("previous") == shown,
+        f"the tag after the refresh: {data}",
+    )
+    tree_has_57_and_58(w.run(["cockpit-tree", "--once"]))
+    poke(w)
+    w.run(["cockpit-pr", "refresh"], timeout=60)
+    data = json.loads(path.read_text())
+    check(
+        data["applied"] == new_name and "previous" not in data,
+        f"the tag after the next refresh: {data}",
     )
 
 

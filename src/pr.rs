@@ -90,6 +90,13 @@ pub struct PaneTag {
     /// The name we gave the pane. If the pane shows something else, someone
     /// renamed it (or the pane id was reused), so we leave it alone.
     pub applied: String,
+    /// What the pane showed before cockpit-pr saved a new `applied`, until a
+    /// refresh sees the new name on the pane. cockpit-pr saves the tag first
+    /// and renames second, so in between the pane still shows this name, and
+    /// the tag holds for both. If the rename never happens, the next refresh
+    /// does it. None in tag files from before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
     /// Unix seconds of the last `gh` check.
     #[serde(default)]
     pub checked_at: u64,
@@ -153,6 +160,12 @@ impl Pr {
 impl PaneTag {
     pub fn name(&self) -> String {
         pane_name(&self.base, &self.prs)
+    }
+
+    /// True when a pane that shows `title` still holds this tag: it shows the
+    /// name we gave it, or the one it had just before, while we rename it.
+    pub fn holds(&self, title: &str) -> bool {
+        title == self.applied || self.previous.as_deref() == Some(title)
     }
 
     /// Add a PR. Returns false if it was already there.

@@ -126,22 +126,27 @@ fn opened() -> bool {
         return false;
     };
     let path = pr::tag_path(&dir, &session, pane);
-    // Still showing our name: add this PR to the same tag.
-    let before = pr::load(&path).filter(|tag| tag.applied == title);
+    // Still showing our name, or the one before a rename that has not
+    // happened yet: add this PR to the same tag.
+    let before = pr::load(&path).filter(|tag| tag.holds(&title));
     let mut tag = before.clone().unwrap_or_else(|| PaneTag {
         // No tag yet, or someone renamed the pane since: start from what it shows now.
         session: session.clone(),
         pane,
         named: is_named(&session, &panes, pane, &title),
-        base: title,
+        base: title.clone(),
         ..Default::default()
     });
     if !tag.add(found.clone()) {
         return false;
     }
     tag.applied = tag.name();
+    // What the pane shows until the rename. For a pane's first PR, that is
+    // its own title, while `applied` is still empty.
+    tag.previous = Some(title);
     // Save before the rename: a tree that sees the new name on the pane must
-    // find it in the tag too, or it drops the tag.
+    // find it in the tag too, or it drops the tag. Until the rename, the tree
+    // finds the old name in `previous`.
     if let Err(e) = pr::save(&path, &tag) {
         log(&format!(
             "{session}/{pane}: cannot save the tag ({e}), not tagging {}",
@@ -225,7 +230,7 @@ fn refresh() -> Vec<JoinHandle<()>> {
     let mut places: HashMap<String, Vec<pr::Place>> = HashMap::new();
     let mut panes_by_session: HashMap<String, Option<Vec<Value>>> = HashMap::new();
     for path in tag_files(&dir) {
-        let Some(tag) = pr::load(&path) else {
+        let Some(mut tag) = pr::load(&path) else {
             continue;
         };
         if !due.contains(&path) && !tag.prs.iter().any(|p| answers.contains_key(&p.url)) {
@@ -234,9 +239,10 @@ fn refresh() -> Vec<JoinHandle<()>> {
         let panes = panes_by_session
             .entry(tag.session.clone())
             .or_insert_with(|| panes(&tag.session));
+        let title = panes.as_deref().and_then(|panes| title_in(panes, tag.pane));
         // True when zellij showed us the pane, so a rename is safe.
         let pane_seen = match panes {
-            Some(panes) if title_in(panes, tag.pane).as_deref() != Some(tag.applied.as_str()) => {
+            Some(_) if title.as_deref().is_none_or(|title| !tag.holds(title)) => {
                 log(&format!(
                     "{}/{}: pane gone or renamed, dropping the tag",
                     tag.session, tag.pane
@@ -244,7 +250,22 @@ fn refresh() -> Vec<JoinHandle<()>> {
                 let _ = fs::remove_file(&path);
                 continue;
             }
-            Some(_) => true,
+            Some(_) => {
+                // The pane shows its name before our last rename: that rename
+                // never happened, for example because cockpit-pr died between
+                // the save and the rename. Start from what the pane shows, so
+                // `update_pane` renames it. Otherwise the rename is done.
+                if let Some(previous) = tag.previous.take()
+                    && title.as_deref() == Some(previous.as_str())
+                {
+                    log(&format!(
+                        "{}/{}: the pane still shows {previous:?}, renaming it again",
+                        tag.session, tag.pane
+                    ));
+                    tag.applied = previous;
+                }
+                true
+            }
             None if !session_exists(&tag.session) => {
                 log(&format!("{}: session gone, dropping the tag", tag.session));
                 let _ = fs::remove_file(&path);
@@ -284,9 +305,11 @@ fn refresh() -> Vec<JoinHandle<()>> {
     notify(notices)
 }
 
-/// Make the pane show what `tag` says, and save the tag.
-/// The tag is saved before the rename. A failed rename puts the old
-/// `applied` back, so the next refresh tries again.
+/// Make the pane show what `tag` says, and save the tag. The pane must show
+/// `tag.applied` now.
+/// The tag is saved before the rename, with the name the pane shows now in
+/// `previous`. A failed rename puts the old tag back, so the next refresh
+/// tries again.
 fn update_pane(path: &Path, mut tag: PaneTag) {
     if tag.prs.is_empty() {
         if restore(&tag) {
@@ -303,12 +326,13 @@ fn update_pane(path: &Path, mut tag: PaneTag) {
         let name = tag.name();
         if name != tag.applied {
             // Save the new name before the rename, as `opened` does.
-            let old = std::mem::replace(&mut tag.applied, name);
+            let old = tag.clone();
+            tag.previous = Some(std::mem::replace(&mut tag.applied, name));
             if pr::save(path, &tag).is_ok() && rename(&tag.session, tag.pane, &tag.applied) {
                 return;
             }
-            // Not renamed: the file must hold the old name again.
-            tag.applied = old;
+            // Not renamed: the file must hold the old tag again.
+            tag = old;
         }
     }
     save(path, &tag);

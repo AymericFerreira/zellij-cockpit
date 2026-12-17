@@ -33,6 +33,18 @@ allow_slow() {
   sleep "$(cat "$slow")"
   exit "$status"
 }
+# A scenario can also make each rename-pane wait before zellij gets it, for
+# the number of seconds in this file, so a test can act between cockpit-pr's
+# save and its rename.
+rename_wait=${LOG%/*}/rename-wait
+# And make list-panes wait before zellij gets it, for $ZC_E2E_LIST_PANES_WAIT
+# seconds, only in the process that sets it: a test can change the panes and
+# tags while one reader lists them.
+# Both log a WAIT line first, so a test can wait for it.
+wait_first() {
+  log WAIT
+  sleep "$1"
+}
 block() {
   log BLOCKED
   echo "e2e guard: blocked: zellij $ALL" >&2
@@ -82,7 +94,13 @@ case "$sub" in
     if [ "$target" = "$SESSION" ]; then
       case "$first" in
         switch-session) [ "$second" = "$SESSION" ] && allow "$@" ;;
-        rename-pane) [ -f "$slow" ] && allow_slow "$@"; allow "$@" ;;
+        rename-pane)
+          [ -f "$rename_wait" ] && wait_first "$(cat "$rename_wait")"
+          [ -f "$slow" ] && allow_slow "$@"
+          allow "$@" ;;
+        list-panes)
+          [ -n "${ZC_E2E_LIST_PANES_WAIT-}" ] && wait_first "$ZC_E2E_LIST_PANES_WAIT"
+          allow "$@" ;;
         *) allow "$@" ;;
       esac
       block

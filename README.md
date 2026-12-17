@@ -749,6 +749,8 @@ Four pieces:
   - It only tags links to a host `gh` is logged in to, checked with `gh auth status --hostname`.
   - Each `gh` call stops after 20 seconds and each `zellij` call after 5 seconds.
   - If you rename a tagged pane by hand, it drops the tag and leaves your name alone.
+    In the first minute after a PR opens, a hand rename back to the pane's old name is taken
+    for a rename that did not finish, and the pane gets the PR name again.
   - It only sees PRs opened by a Bash call in the Claude session itself.
     A PR opened by another tool, for example inside a Codex run, is not tagged.
 - **`cockpit-tree`** (native binary) draws the [session tree](#session-tree).

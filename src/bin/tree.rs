@@ -145,13 +145,12 @@ impl Reader {
     /// Fails only when the sessions cannot be listed at all.
     fn read(&mut self) -> Result<Snapshot, String> {
         let now = now_ms();
-        let tags = tags();
         let sessions = sessions()?;
         let mut panes = Vec::new();
         let mut errors = Vec::new();
         let mut reads = Vec::new();
         for session in &sessions {
-            let read = session_panes(session, &tags, now);
+            let read = session_panes(session, now);
             reads.push(zellij_cockpit::export::SessionRead {
                 name: session.clone(),
                 error: read.as_ref().err().cloned(),
@@ -203,8 +202,13 @@ fn sessions() -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn session_panes(session: &str, tags: &[PaneTag], now: u64) -> Result<Vec<Pane>, String> {
-    Ok(tree::panes(session, &list_panes(session)?, tags, now))
+/// The panes of a session, with their PR tags.
+fn session_panes(session: &str, now: u64) -> Result<Vec<Pane>, String> {
+    let list = list_panes(session)?;
+    // Read the tags after the panes, never before: cockpit-pr saves a tag
+    // before it renames the pane, so the tag we read is never older than the
+    // title we saw. It is at most one rename ahead, and `previous` covers that.
+    Ok(tree::panes(session, &list, &tags(), now))
 }
 
 /// Every pane of a session, as `list-panes --json` gives it.
