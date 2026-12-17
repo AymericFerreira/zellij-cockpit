@@ -206,14 +206,20 @@ impl Row {
 pub fn wrap(lines: &[String], width: usize) -> Vec<Row> {
     let width = width.max(1);
     let mut out = Vec::new();
+    // Under a dialog's cancel line, the rule with the name can be cut too.
+    let mut under_cancel = false;
     for line in lines {
+        let named = is_named_rule(line) || (under_cancel && is_cut_named_rule(line));
         if is_rule(line) {
             out.push(Row::new(line.chars().take(width).collect()));
-        } else if is_named_rule(line) && str_width(line) > width {
+        } else if named && str_width(line) > width {
             out.push(Row::new(fit_named_rule(line, width)));
         } else {
             wrap_line(line, width, &mut out);
         }
+        let line = line.trim();
+        under_cancel = is_cancel_line(line)
+            || (under_cancel && (line.is_empty() || is_rule(line) || is_cut_named_rule(line)));
     }
     out
 }
@@ -356,15 +362,26 @@ fn fit_named_rule(line: &str, width: usize) -> String {
 }
 
 /// Where the cancel line of a dialog is. Only blank lines and rules can be
-/// under it, like the title rule. Anything else, like the input box, means
+/// under it, like the title rule. A question form's keys line is no cancel
+/// line (see `is_form_keys`). Anything else, like the input box, means
 /// the dialog is gone.
 fn cancel_line_at<S: AsRef<str>>(lines: &[S]) -> Option<usize> {
     let at = lines.iter().rposition(|l| {
         let l = l.as_ref().trim();
         !(l.is_empty() || is_rule(l) || is_cut_named_rule(l))
     })?;
-    let line = lines[at].as_ref();
-    (is_cancel_line(line) && !is_form_keys(line)).then_some(at)
+    // A narrow pane wraps a form's keys line, and the last line can be only
+    // "esc to cancel". So read the keys from the blank line above it, at
+    // most `KEYS_LINES` lines.
+    const KEYS_LINES: usize = 3;
+    let blank = lines[..at]
+        .iter()
+        .rposition(|l| l.as_ref().trim().is_empty());
+    let from = blank
+        .map_or(0, |b| b + 1)
+        .max((at + 1).saturating_sub(KEYS_LINES));
+    let keys: Vec<&str> = lines[from..=at].iter().map(|l| l.as_ref().trim()).collect();
+    (is_cancel_line(lines[at].as_ref()) && !is_form_keys(&keys.join(" "))).then_some(at)
 }
 
 /// The dialog at the bottom of a pane's screen, if it waits on one.
@@ -789,8 +806,9 @@ mod tests {
     /// "esc to cancel" too, but digits do not answer it like a dialog. These
     /// are real screens of 2.1.346, with the title rule under them and
     /// without it: a tab with one choice, a tab with boxes to toggle, the
-    /// cursor on "Type something else", the Submit tab, and a form with one
-    /// question.
+    /// cursor on "Type something else", the Submit tab, a form with one
+    /// question, and a 50-column pane, where the keys line wraps over two
+    /// lines and only "esc to cancel" is on the last one.
     #[test]
     fn a_question_form_is_not_a_permission_dialog() {
         for screen in [
@@ -799,6 +817,7 @@ mod tests {
             include_str!("testdata/form-other-claude-2.1.346-title-rule.txt"),
             include_str!("testdata/form-submit-claude-2.1.346-title-rule.txt"),
             include_str!("testdata/form-single-claude-2.1.346-title-rule.txt"),
+            include_str!("testdata/form-narrow-claude-2.1.346-title-rule.txt"),
         ] {
             let lines: Vec<&str> = screen.trim_end().lines().collect();
             let without_title = lines[..lines.len() - 1].join("\n");
@@ -1165,6 +1184,32 @@ mod tests {
         assert_eq!(wrapped(std::slice::from_ref(&rule), 100), vec![rule]);
         // Text that ends with ─ is not a title rule, and wraps as text.
         assert_eq!(wrapped(&lines("a b ─"), 3), lines("a b\n─"));
+    }
+
+    /// A side panel cuts the rule with the session's name in the middle of
+    /// the name. Under a dialog, it still keeps to one row.
+    #[test]
+    fn a_cut_named_rule_under_a_dialog_keeps_to_one_row() {
+        let cut = format!("{} Demo ti", "─".repeat(40));
+        let rows = wrapped(&[" esc to cancel".into(), String::new(), cut.clone()], 20);
+        assert_eq!(
+            rows,
+            vec![
+                " esc to cancel".to_owned(),
+                String::new(),
+                format!("{} Demo ti", "─".repeat(12))
+            ]
+        );
+        // Elsewhere it wraps as text.
+        assert_eq!(
+            wrapped(&["● Done.".into(), cut], 20),
+            vec![
+                "● Done.".to_owned(),
+                "─".repeat(20),
+                "─".repeat(20),
+                "Demo ti".to_owned()
+            ]
+        );
     }
 
     /// A rule with text that does not end with " ─" is not the rule with
