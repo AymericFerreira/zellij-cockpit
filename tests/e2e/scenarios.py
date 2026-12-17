@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fixture import DARK, ENV, GUIDE, RATE, RETRY, office, pr_url, tag
-from kit import REPO, Agent, Failure, Scene, World, flock, kdl
+from kit import REPO, Agent, Failure, Scene, World, flock, kdl, marked
 
 SCENARIOS: dict[str, Callable[[World], None]] = {}
 
@@ -1473,6 +1473,20 @@ def tick(w: World, *args: str) -> None:
     check(out.returncode == 0, f"cockpit-helper failed: {out.stderr.strip()}")
 
 
+def senders(w: World) -> list[int]:
+    """Pids of the detached `cockpit-helper notify` of the world."""
+    pids = []
+    for pid in marked(w.id):
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if len(cmdline) > 1 and cmdline[0].endswith(b"cockpit-helper"):
+            if cmdline[1] == b"notify":
+                pids.append(pid)
+    return pids
+
+
 def usage_events(w: World) -> list[dict]:
     return [e for e in events(w) if e["event"].startswith("usage_")]
 
@@ -1573,6 +1587,11 @@ def usage_reset_lists_stopped_panes(w: World) -> None:
         return any(e["event"] == "usage_reset" for e in usage_events(w))
 
     w.wait(reset_sent, 30, "the reset event")
+    # More ticks after the reset send no second one. Wait until no sender
+    # they might have started runs, then count.
+    for _ in range(3):
+        tick(w)
+    w.wait(lambda: not senders(w), 20, "the senders to end")
     resets = [e for e in usage_events(w) if e["event"] == "usage_reset"]
     check(len(resets) == 1, f"not one reset event: {resets}")
     reset = resets[0]
@@ -1594,6 +1613,7 @@ def usage_reset_lists_stopped_panes(w: World) -> None:
         reset["message"] == "Claude limit reset: 1 pane can go on",
         f"message: {reset['message']!r}",
     )
-    # Nothing was typed into the stopped pane.
-    check("continue" not in w.claude_log.read_text(), "a pane got an answer")
+    # Nothing was typed into any pane. The fake claude logs every key.
+    typed = [l for l in w.claude_log.read_text().splitlines() if " typed " in l]
+    check(typed == [], f"keys were typed into a pane: {typed}")
     check(w.blocked() == [], f"the guard blocked: {w.blocked()}")
