@@ -41,6 +41,9 @@ rename_wait=${LOG%/*}/rename-wait
 # seconds, only in the process that sets it: a test can change the panes and
 # tags while one reader lists them.
 # Both log a WAIT line first, so a test can wait for it.
+# With a rename-fails file, rename-pane renames the pane but exits 1, as a
+# zellij that fails after it did the work.
+rename_fails=${LOG%/*}/rename-fails
 wait_first() {
   log WAIT
   sleep "$1"
@@ -97,6 +100,11 @@ case "$sub" in
         rename-pane)
           [ -f "$rename_wait" ] && wait_first "$(cat "$rename_wait")"
           [ -f "$slow" ] && allow_slow "$@"
+          if [ -f "$rename_fails" ]; then
+            log ALLOW
+            "$REAL" "$@"
+            exit 1
+          fi
           allow "$@" ;;
         list-panes)
           [ -n "${ZC_E2E_LIST_PANES_WAIT-}" ] && wait_first "$ZC_E2E_LIST_PANES_WAIT"

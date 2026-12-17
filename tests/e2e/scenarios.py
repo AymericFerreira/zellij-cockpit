@@ -868,6 +868,111 @@ def refresh_finishes_a_rename(w: World) -> None:
     )
 
 
+def title_of(w: World, pane: int) -> str:
+    """The title of the terminal pane `pane`."""
+    return next(
+        (p["title"] for p in w.panes() if p["id"] == pane and not p["is_plugin"]), ""
+    )
+
+
+@scenario
+def refresh_keeps_a_hand_rename(w: World) -> None:
+    """A pane renamed by hand while a refresh runs keeps its new name.
+
+    A refresh reads every title first, then renames the panes one by one. A
+    hand rename after that read used to be overwritten by the refresh."""
+    office(w)
+    w.start()
+    w.pr_answer(482, ci="PENDING")
+    w.pr_answer(57, ci="PENDING")
+    tag(w, RETRY, "copperfox-api", 482)
+    tag(w, ENV, "driftnote-cli", 57)
+    check_now(w)
+    w.wait(lambda: "CI…" in w.pane(RETRY)["title"], 15, "the CI… badge of #482")
+    w.wait(lambda: "CI…" in w.pane(ENV)["title"], 15, "the CI… badge of #57")
+    panes = {w.pane(RETRY)["id"], w.pane(ENV)["id"]}
+    # Each rename returns 3 s late: the window for the hand rename.
+    (w.root / "slow-rename").write_text("3")
+    seen = len(w.guard_log.read_text().splitlines())
+    w.pr_answer(482, ci="SUCCESS")
+    w.pr_answer(57, ci="SUCCESS")
+    poke(w)
+    refreshed = in_background(lambda: w.run(["cockpit-pr", "refresh"], timeout=60))
+
+    def first_rename() -> int | None:
+        for l in w.guard_log.read_text().splitlines()[seen:]:
+            m = re.search(r" ALLOW .*rename-pane --pane-id (\d+) ", l)
+            if m and int(m.group(1)) in panes:
+                return int(m.group(1))
+        return None
+
+    # The tags are read in any order: rename the pane that is not first.
+    first = w.wait(first_rename, 15, "the refresh to rename a pane")
+    (other,) = panes - {first}
+    tag_file = next(
+        p
+        for p in (w.cache / "zellij-cockpit" / "prs").glob("*.json")
+        if p.name.endswith(f"__{other}.json")
+    )
+    w.zellij("rename-pane", "--pane-id", str(other), "my own name")
+    w.wait(lambda: "CI✓" in title_of(w, first), 15, "the first pane to get CI✓")
+    w.wait(
+        lambda: not tag_file.exists() or title_of(w, other) != "my own name",
+        15,
+        "the refresh to be done with the renamed pane",
+    )
+    refreshed()
+    check(
+        title_of(w, other) == "my own name",
+        f"the refresh took the hand name: the pane shows {title_of(w, other)!r}",
+    )
+    check(not tag_file.exists(), "the renamed pane kept its tag")
+
+
+@scenario
+def refresh_keeps_a_rename_that_said_it_failed(w: World) -> None:
+    """A rename that zellij did, but said failed, keeps the PR in the tree.
+
+    The refresh used to put the old name back in the tag. The pane showed
+    the new one, so the tree dropped the tag, and the next refresh too."""
+    office(w)
+    w.start()
+    w.pr_answer(57, ci="PENDING")
+    tag(w, ENV, "driftnote-cli", 57)
+    w.wait(lambda: "CI…" in w.pane(ENV)["title"], 15, "the CI… badge")
+    (w.root / "rename-fails").write_text("")
+    w.pr_answer(57, ci="SUCCESS", review="APPROVED")
+    poke(w)
+    w.run(["cockpit-pr", "refresh"], timeout=60)
+    w.wait(lambda: "✓ready" in w.pane(ENV)["title"], 15, "PR #57 to be ready")
+    out = w.run(["cockpit-tree", "--once"])
+    check(
+        "PR #57 CI✓ ✓ready" in out.stdout,
+        f"the pane shows ✓ready, but the tree has no ready PR #57:\n{out.stdout}",
+    )
+
+
+@scenario
+def opened_keeps_a_rename_that_said_it_failed(w: World) -> None:
+    """A first rename that zellij did, but said failed, keeps the new tag.
+
+    `cockpit-pr opened` used to remove the tag: the pane showed the PR, and
+    no tag stood behind it."""
+    office(w)
+    w.start()
+    (w.root / "rename-fails").write_text("")
+    w.pr_answer(57, ci="SUCCESS", review="APPROVED")
+    tag(w, ENV, "driftnote-cli", 57)
+    check("#57" in w.pane(ENV)["title"], "the pane did not get the #57 name")
+    check(tag_of(w, ENV).exists(), "the pane shows #57, but has no tag")
+    w.wait(lambda: "✓ready" in w.pane(ENV)["title"], 15, "PR #57 to be ready")
+    out = w.run(["cockpit-tree", "--once"])
+    check(
+        "PR #57 CI✓ ✓ready" in out.stdout,
+        f"the pane shows ✓ready, but the tree has no ready PR #57:\n{out.stdout}",
+    )
+
+
 def boot_time() -> int:
     """When this computer booted, in seconds since 1970."""
     for line in Path("/proc/stat").read_text().splitlines():
