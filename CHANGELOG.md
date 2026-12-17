@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.3.1](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.3.0...v1.3.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **autosave:** say why the first save failed, and let uninstall finish ([#59](https://github.com/AymericFerreira/zellij-cockpit/issues/59)) ([7cb3bf5](https://github.com/AymericFerreira/zellij-cockpit/commit/7cb3bf52bfe6da0158ae2ad6d805e12525a4581b))
+* **pr:** save the PR tag before renaming the pane ([#62](https://github.com/AymericFerreira/zellij-cockpit/issues/62)) ([c73e0a1](https://github.com/AymericFerreira/zellij-cockpit/commit/c73e0a184286bb3e73afa8858132b7e2f9da4d48))
+* **tree:** find the question when the dialog ends with "esc to cancel" ([#60](https://github.com/AymericFerreira/zellij-cockpit/issues/60)) ([4583299](https://github.com/AymericFerreira/zellij-cockpit/commit/45832994020c070b325c34b845e07dd8ac26fbd2))
+
 ## [1.3.0](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.2.0...v1.3.0) (2026-12-14)
 
 
