@@ -262,11 +262,8 @@ def resume_conversation(w: World) -> None:
 def answer_dialog(w: World) -> None:
     """`→` shows the permission question; a digit answers it in the pane.
 
-    The session has a name, so Claude Code draws a rule with it under the
-    dialog, and over the input box once the dialog is gone."""
+    The session has no name, so the cancel line is the last line."""
     office(w)
-    rate = next(a for t in w.tabs for a in t.agents if a.scene.title == RATE)
-    rate.scene.name = "Rate limiter work"
     w.start()
     w.select("Rate limit")
     # The preview title says the pane waits on a question.
@@ -288,7 +285,6 @@ def answer_dialog(w: World) -> None:
         10,
         "the pane to work again",
     )
-    input_box_is_cut(w)
 
 
 def input_box_is_cut(w: World) -> None:
@@ -305,7 +301,8 @@ def answer_dialog_beside_a_panel(w: World) -> None:
     """`→` answers a dialog that has Claude Code's `/diff` side panel beside it.
 
     The panel draws a `│` at the end of every row. The preview leaves it out.
-    The rule with the session's name under the dialog stops at the panel.
+    The session has a name, so a rule with it sits under the dialog, and
+    over the input box once the dialog is gone. The rule stops at the panel.
     It is wider than the preview, and keeps to one row there."""
     office(w)
     rate = next(a for t in w.tabs for a in t.agents if a.scene.title == RATE)

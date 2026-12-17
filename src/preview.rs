@@ -128,7 +128,7 @@ fn before_column(line: &str, column: usize) -> String {
 }
 
 /// Where Claude Code's input box starts. The box is a rule (or the rule
-/// with the session's name, see `is_title_rule`), a line that starts with
+/// with the session's name, see `is_named_rule`), a line that starts with
 /// the `❯` prompt, maybe more lines of typed text, then another
 /// rule. Asking for both rules keeps other programs' output whole. A numbered
 /// choice in a dialog (`❯ 1. Yes`, `❯ 10. Yes`) is not the prompt.
@@ -147,7 +147,7 @@ fn input_box_start(lines: &[String]) -> Option<usize> {
         .rev()
         .find(|&i| {
             let above = &lines[i - 1];
-            prompt(&lines[i]) && (is_rule(above) || is_title_rule(above)) && closed(i)
+            prompt(&lines[i]) && (is_rule(above) || is_named_rule(above)) && closed(i)
         })
         .map(|i| i - 1)
 }
@@ -198,7 +198,7 @@ impl Row {
 /// broken at spaces, and its next rows line up under its text. A rule (a line
 /// of `─`) is cut to the width instead: wrapped, it would leave a stray piece
 /// of rule on the next row. A rule with the session's name keeps to one row
-/// too (see `fit_rule_with_text`).
+/// too (see `fit_named_rule`).
 ///
 /// The URLs of each line become links, found before the wrap, so a URL cut
 /// over two rows still opens the whole URL. A URL the program itself broke
@@ -209,8 +209,8 @@ pub fn wrap(lines: &[String], width: usize) -> Vec<Row> {
     for line in lines {
         if is_rule(line) {
             out.push(Row::new(line.chars().take(width).collect()));
-        } else if is_rule_with_text(line) && str_width(line) > width {
-            out.push(Row::new(fit_rule_with_text(line, width)));
+        } else if is_named_rule(line) && str_width(line) > width {
+            out.push(Row::new(fit_named_rule(line, width)));
         } else {
             wrap_line(line, width, &mut out);
         }
@@ -324,23 +324,24 @@ fn is_form_keys(line: &str) -> bool {
 }
 
 /// The rule with the session's name that Claude Code 2.1.346 draws when the
-/// session has one: "──── name ─", under a dialog and over the input box. A
-/// long name in a narrow pane leaves no `─` before it, and a side panel can
-/// cut its end.
-fn is_title_rule(line: &str) -> bool {
+/// session has one: "──── name ─", under a dialog and over the input box.
+fn is_named_rule(line: &str) -> bool {
+    line.starts_with('─') && line.ends_with(" ─")
+}
+
+/// The rule with the session's name, as it can look under a dialog. A long
+/// name in a narrow pane leaves no `─` before it, and a side panel can cut
+/// its end. Only for the lines under a cancel line: other text can look
+/// like this.
+fn is_cut_named_rule(line: &str) -> bool {
     let line = line.trim();
     line.starts_with(&"─".repeat(10)) || line.ends_with(" ─")
 }
 
-/// A rule with text on its right, like the session's name: "──── name ─".
-fn is_rule_with_text(line: &str) -> bool {
-    line.starts_with(&"─".repeat(10)) && !is_rule(line)
-}
-
-/// A rule with text, like "──── name ─", in `width` columns: it loses `─`
-/// on its left first, like Claude Code draws it in a narrower pane, then
-/// its end is cut.
-fn fit_rule_with_text(line: &str, width: usize) -> String {
+/// A rule with the session's name in `width` columns: it loses `─` on its
+/// left first, like Claude Code draws it in a narrower pane, then its end
+/// is cut.
+fn fit_named_rule(line: &str, width: usize) -> String {
     let text = line.trim_start_matches('─');
     let mut used = width.saturating_sub(str_width(text));
     let mut out = "─".repeat(used);
@@ -360,7 +361,7 @@ fn fit_rule_with_text(line: &str, width: usize) -> String {
 fn cancel_line_at<S: AsRef<str>>(lines: &[S]) -> Option<usize> {
     let at = lines.iter().rposition(|l| {
         let l = l.as_ref().trim();
-        !(l.is_empty() || is_rule(l) || is_title_rule(l))
+        !(l.is_empty() || is_rule(l) || is_cut_named_rule(l))
     })?;
     let line = lines[at].as_ref();
     (is_cancel_line(line) && !is_form_keys(line)).then_some(at)
@@ -1014,6 +1015,20 @@ mod tests {
         assert!(out[0].starts_with("❯ Is the branch ready?"), "{out:#?}");
     }
 
+    /// Only a rule with a name ("──── name ─") can top the input box. Other
+    /// text that ends with " ─" stays, even over a `❯` line and a rule.
+    #[test]
+    fn a_line_that_only_ends_like_a_named_rule_does_not_top_the_input_box() {
+        for above in ["  a → b ─", " A long session name … ─"] {
+            let dump = format!("● Done.\n{above}\n❯ next step\n{RULE}\n  more\n");
+            assert_eq!(
+                screen_lines(&dump),
+                lines(&format!("● Done.\n{above}\n❯ next step\n{RULE}\n  more")),
+                "{above}"
+            );
+        }
+    }
+
     #[test]
     fn a_prompt_with_typed_text_is_still_the_input_box() {
         let dump = format!("● Done.\n{RULE}\n❯ merge it\n{RULE}\n  status\n");
@@ -1150,6 +1165,15 @@ mod tests {
         assert_eq!(wrapped(std::slice::from_ref(&rule), 100), vec![rule]);
         // Text that ends with ─ is not a title rule, and wraps as text.
         assert_eq!(wrapped(&lines("a b ─"), 3), lines("a b\n─"));
+    }
+
+    /// A rule with text that does not end with " ─" is not the rule with
+    /// the session's name. It wraps as text, so nothing is lost.
+    #[test]
+    fn a_rule_with_other_text_wraps_as_text() {
+        let line = format!("{} Section one", "─".repeat(12));
+        let rows = wrapped(std::slice::from_ref(&line), 14);
+        assert_eq!(rows, vec!["─".repeat(12), "Section one".to_owned()]);
     }
 
     #[test]
