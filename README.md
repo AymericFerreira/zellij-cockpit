@@ -605,6 +605,9 @@ What was sent is saved in `~/.cache/zellij-cockpit/usage-alerts.json`, so a rest
 - `panes` lists the agent panes of that provider that show the limit line, in every zellij session.
   For Claude, the line is "You've hit your 5-hour limit".
   For Codex, it is "You've hit your usage limit".
+  The line must start its row, after spaces and the agent's own mark, such as Claude Code's `⎿`.
+  So an agent's reply that quotes these words does not count.
+  A line that a narrow pane cut over two rows still counts.
   A pane that works again is left out.
   Each entry has `session`, `tab`, `pane_id`, `pane_title` and `folder`, the pane's folder.
   `pane_title` is the pane's own title, without the PR tag.

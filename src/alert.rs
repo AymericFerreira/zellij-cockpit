@@ -43,17 +43,26 @@ impl Provider {
         }
     }
 
-    /// The words the agent prints when the limit stops it, as its logs
-    /// record them. Claude Code 2.1.319 to 2.1.346: "You've hit your 5-hour
-    /// limit · resets 3:20pm (America/Toronto)". Its weekly limit says
-    /// "weekly limit" and is left out: a 5-hour reset does not clear it.
-    /// Codex: "You've hit your usage limit. Visit ... or try again at ...".
-    /// The match starts after "You've", which comes with a straight or a
-    /// curly apostrophe.
-    fn limit_words(self) -> &'static str {
+    /// How the line the agent prints when the limit stops it begins, as its
+    /// logs record it, in lower case. Claude Code 2.1.319 to 2.1.346:
+    /// "You've hit your 5-hour limit · resets 3:20pm (America/Toronto)". Its
+    /// weekly limit says "weekly limit" and is left out: a 5-hour reset does
+    /// not clear it. Codex: "You've hit your usage limit. Visit ... or try
+    /// again at ...".
+    fn limit_line(self) -> &'static str {
         match self {
-            Provider::Claude => "hit your 5-hour limit",
-            Provider::Codex => "hit your usage limit",
+            Provider::Claude => "you've hit your 5-hour limit",
+            Provider::Codex => "you've hit your usage limit",
+        }
+    }
+
+    /// What can come before that line on its row. Claude Code puts its
+    /// errors under the prompt, after `⎿`. Codex logs it after `ERROR:`,
+    /// and its screen marks an error with `■`.
+    fn line_marks(self) -> &'static [&'static str] {
+        match self {
+            Provider::Claude => &["⎿"],
+            Provider::Codex => &["error:", "■"],
         }
     }
 }
@@ -250,9 +259,48 @@ impl Window {
 
 /// True when `screen`, the text of a pane, shows the line the agent prints
 /// when the limit stops it.
+///
+/// The line must start its row, after spaces and the agent's own mark, the
+/// way the agent prints it. The same words inside other text, for example
+/// an agent's reply that quotes them, do not count. A narrow pane can wrap
+/// the line: the rows that follow a row that starts it are joined to it.
 pub fn shows_limit(provider: Provider, screen: &str) -> bool {
-    let words = provider.limit_words();
-    screen.lines().any(|l| l.to_lowercase().contains(words))
+    // Spaces do not count, so a row cut in a word or at a space joins the
+    // same way. The apostrophe comes straight or curly.
+    let squeeze = |text: &str| -> String {
+        text.to_lowercase()
+            .replace('’', "'")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    let line = squeeze(provider.limit_line());
+    let rows: Vec<String> = screen.lines().map(squeeze).collect();
+    rows.iter().enumerate().any(|(i, row)| {
+        let start = provider
+            .line_marks()
+            .iter()
+            .find_map(|mark| row.strip_prefix(&squeeze(mark)))
+            .unwrap_or(row);
+        // The row starts the line, or holds it whole and more.
+        let begins = if start.len() <= line.len() {
+            line.starts_with(start)
+        } else {
+            start.starts_with(&line)
+        };
+        if start.is_empty() || !begins {
+            return false;
+        }
+        // The row starts the line. Join the next rows until it is whole.
+        let mut joined = start.to_owned();
+        for next in rows.iter().skip(i + 1).take(3) {
+            if joined.len() >= line.len() {
+                break;
+            }
+            joined.push_str(next);
+        }
+        joined.starts_with(&line)
+    })
 }
 
 /// The running sessions in `zellij list-sessions --no-formatting`. Each line
@@ -645,6 +693,59 @@ mod tests {
             Provider::Codex,
             "■ You’ve hit your usage limit. Visit https://chatgpt.com/codex/settings/usage \
              to purchase more credits or try again at Sep 25th, 2026 3:45 PM."
+        ));
+    }
+
+    #[test]
+    fn a_limit_line_cut_over_two_rows_is_found() {
+        // A narrow pane wraps the line, in the middle of a word or at a space.
+        let cut_in_a_word = "> Fix it\n  ⎿  You've hit your 5-\nhour limit · resets 3:20pm\n";
+        assert!(shows_limit(Provider::Claude, cut_in_a_word));
+        let cut_at_a_space = "  ⎿  You've hit your\n     5-hour limit · resets 3:20pm\n";
+        assert!(shows_limit(Provider::Claude, cut_at_a_space));
+        let codex =
+            "■ You’ve hit your usage\nlimit. Visit https://chatgpt.com/codex/settings/usage\n";
+        assert!(shows_limit(Provider::Codex, codex));
+    }
+
+    #[test]
+    fn a_quoted_limit_message_is_not_a_stop() {
+        // The agent's own text, quoting the message.
+        for screen in [
+            "● The log says \"You've hit your 5-hour limit\", so I waited.",
+            "  ⎿  grep found: You've hit your 5-hour limit · resets 3pm",
+            "● Codex failed with\n  the words You've hit your 5-hour\n  limit in its log.",
+            // Wide characters where the line would be cut: no panic.
+            "you've hit your 5-h●●●●●●●●●●●●●●●●●●●●●●",
+        ] {
+            assert!(!shows_limit(Provider::Claude, screen), "{screen:?}");
+        }
+        assert!(!shows_limit(
+            Provider::Codex,
+            "● turn.failed with “You've hit your usage limit”; no final message"
+        ));
+    }
+
+    #[test]
+    fn the_real_limit_lines_are_a_stop() {
+        // Claude Code under the prompt, and the bare row.
+        assert!(shows_limit(
+            Provider::Claude,
+            "> Fix it\n\n  ⎿  You've hit your 5-hour limit · resets 10:20pm (America/Toronto)\n"
+        ));
+        assert!(shows_limit(
+            Provider::Claude,
+            "You've hit your 5-hour limit · resets 3:20pm (America/Toronto) · out of usage credits"
+        ));
+        // Codex, as its logs record it.
+        assert!(shows_limit(
+            Provider::Codex,
+            "ERROR: You’ve hit your usage limit. Visit https://chatgpt.com/codex/settings/usage \
+             to purchase more credits or try again at Sep 25th, 2026 3:45 PM."
+        ));
+        assert!(shows_limit(
+            Provider::Codex,
+            "You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage"
         ));
     }
 
