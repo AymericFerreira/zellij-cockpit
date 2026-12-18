@@ -494,6 +494,7 @@ The fields:
     Each of the `choices` has the `number` to press and its `text`.
     `selected` is the number the cursor is on.
     `question` is `null` when the pane shows no numbered question.
+    It is `null` for now too when the pane shows a question form of Claude Code's AskUserQuestion tool.
 - `errors`: what could not be read, each with its `session`, its `pane_id` when only one pane failed, and a `message`.
   `session` is `null` when the sessions could not be listed at all.
   A session that could not be read has no panes in the report.

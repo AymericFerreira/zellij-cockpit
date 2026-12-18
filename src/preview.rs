@@ -34,11 +34,12 @@ pub fn printable(text: &str) -> String {
 /// - A side panel on the right, like the one `/diff` opens, is cut.
 /// - Blank lines at both ends go, and a run of blank lines becomes one.
 pub fn screen_lines(dump: &str) -> Vec<String> {
-    let mut lines: Vec<String> = main_lines(dump)
+    let (lines, panel) = main_lines_and_panel(dump);
+    let mut lines: Vec<String> = lines
         .into_iter()
         .map(|line| line.trim_end().to_owned())
         .collect();
-    if let Some(input_box) = input_box_start(&lines) {
+    if let Some(input_box) = input_box_start(&lines, panel) {
         lines.truncate(input_box);
     }
     let mut out: Vec<String> = Vec::new();
@@ -63,10 +64,18 @@ pub fn screen_lines(dump: &str) -> Vec<String> {
 /// conversation, and the `│` at the end of each row hides the rules a dialog
 /// is made of. So each row that has the divider is cut before it.
 fn main_lines(dump: &str) -> Vec<String> {
+    main_lines_and_panel(dump).0
+}
+
+/// `main_lines`, and whether a side panel was cut.
+fn main_lines_and_panel(dump: &str) -> (Vec<String>, bool) {
     let lines: Vec<String> = dump.lines().map(printable).collect();
     match side_panel_column(&lines) {
-        Some(column) => lines.iter().map(|l| before_column(l, column)).collect(),
-        None => lines,
+        Some(column) => (
+            lines.iter().map(|l| before_column(l, column)).collect(),
+            true,
+        ),
+        None => (lines, false),
     }
 }
 
@@ -131,8 +140,9 @@ fn before_column(line: &str, column: usize) -> String {
 /// with the session's name, see `is_named_rule`), a line that starts with
 /// the `❯` prompt, maybe more lines of typed text, then another
 /// rule. Asking for both rules keeps other programs' output whole. A numbered
-/// choice in a dialog (`❯ 1. Yes`, `❯ 10. Yes`) is not the prompt.
-fn input_box_start(lines: &[String]) -> Option<usize> {
+/// choice in a dialog (`❯ 1. Yes`, `❯ 10. Yes`) is not the prompt. Only a
+/// side panel (`panel`) cuts the end of the rule with the name.
+fn input_box_start(lines: &[String], panel: bool) -> Option<usize> {
     /// Lines of typed text a box can hold before its closing rule.
     const TYPED_LINES: usize = 8;
     let prompt = |l: &str| {
@@ -147,7 +157,7 @@ fn input_box_start(lines: &[String]) -> Option<usize> {
         .rev()
         .find(|&i| {
             let above = &lines[i - 1];
-            let named = is_named_rule(above) || is_end_cut_named_rule(above);
+            let named = is_named_rule(above) || (panel && is_end_cut_named_rule(above));
             prompt(&lines[i]) && (is_rule(above) || named) && closed(i)
         })
         .map(|i| i - 1)
@@ -864,6 +874,49 @@ mod tests {
         }
     }
 
+    /// Other dialogs that a digit answers are still read, and their keys
+    /// line is not taken for a form's. These are real screens of 2.1.346 in
+    /// a named session: Write and Edit approval, and plan approval
+    /// (ExitPlanMode), at 140 and at 60 columns.
+    #[test]
+    fn reads_write_edit_and_plan_dialogs() {
+        let accept = "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)";
+        for (screen, title) in [
+            (
+                include_str!("testdata/write-claude-2.1.346-title-rule.txt"),
+                "Create file",
+            ),
+            (
+                include_str!("testdata/edit-claude-2.1.346-title-rule.txt"),
+                "Edit file",
+            ),
+            (
+                include_str!("testdata/edit-narrow-claude-2.1.346-title-rule.txt"),
+                "Edit file",
+            ),
+        ] {
+            assert!(ends_like_a_dialog(screen), "{title}");
+            let d = dialog(screen).expect(title);
+            assert_eq!(d.choices, ["Yes", accept, "No"], "{title}");
+            assert_eq!(d.lines.first().map(String::as_str), Some(title));
+        }
+        for screen in [
+            include_str!("testdata/plan-claude-2.1.346-title-rule.txt"),
+            include_str!("testdata/plan-narrow-claude-2.1.346-title-rule.txt"),
+        ] {
+            assert!(ends_like_a_dialog(screen));
+            let d = dialog(screen).unwrap();
+            assert_eq!(d.lines, ["Would you like to proceed?"]);
+            assert_eq!(d.choices.len(), 3);
+            assert_eq!(
+                d.choices[..2],
+                ["Yes, and use auto mode", "Yes, manually approve edits"]
+            );
+            assert!(d.choices[2].starts_with("Tell Claude what to change"));
+            assert_eq!(d.selected, 0);
+        }
+    }
+
     /// A question form (AskUserQuestion) has numbered choices and ends with
     /// "esc to cancel" too, but digits do not answer it like a dialog. These
     /// are real screens of 2.1.346, with the title rule under them and
@@ -1100,8 +1153,38 @@ mod tests {
     /// input box. It still tops the box.
     #[test]
     fn cuts_the_input_box_under_a_cut_named_rule() {
-        let dump = format!("● Done.\n──────────── Demo ti\n❯ \n{RULE}\n  status\n");
-        assert_eq!(screen_lines(&dump), lines("● Done."));
+        let rows = [
+            "● Done.",
+            "",
+            "──────────── Demo ti",
+            "❯ ",
+            "────────────────────",
+            "  status",
+            "",
+            "",
+            "",
+            "",
+        ];
+        let beside = |panel: &str| -> String {
+            rows.iter()
+                .enumerate()
+                .map(|(i, r)| format!("{r:<20}│{}\n", if i == 0 { panel } else { "" }))
+                .collect()
+        };
+        assert_eq!(screen_lines(&beside("No changes")), lines("● Done."));
+    }
+
+    /// Only a side panel cuts the end of the rule with the name. Without a
+    /// panel, a rule with other text over a `❯` line stays.
+    #[test]
+    fn a_rule_with_other_text_does_not_top_the_input_box() {
+        let dump = format!("● Done.\n──────────── Section one\n❯ next step\n{RULE}\n  more\n");
+        assert_eq!(
+            screen_lines(&dump),
+            lines(&format!(
+                "● Done.\n──────────── Section one\n❯ next step\n{RULE}\n  more"
+            ))
+        );
     }
 
     /// Only a rule with a name ("──── name ─") can top the input box. Other

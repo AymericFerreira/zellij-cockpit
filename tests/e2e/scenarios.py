@@ -262,8 +262,16 @@ def resume_conversation(w: World) -> None:
 def answer_dialog(w: World) -> None:
     """`→` shows the permission question; a digit answers it in the pane.
 
-    The session has no name, so the cancel line is the last line."""
+    The first session has no name, so the cancel line is the last line. The
+    second has a name, so a rule with it sits under the dialog, and over
+    the input box once the dialog is gone."""
     office(w)
+    guide = next(a for t in w.tabs for a in t.agents if a.scene.title == GUIDE)
+    guide.scene.dialog = "Bash command"
+    guide.scene.body = ["mdbook build", "Build the guide"]
+    guide.scene.question = "Do you want to proceed?"
+    guide.scene.choices = ["Yes", "No"]
+    guide.scene.name = "Install guide work"
     w.start()
     w.select("Rate limit")
     # The preview title says the pane waits on a question.
@@ -285,15 +293,28 @@ def answer_dialog(w: World) -> None:
         10,
         "the pane to work again",
     )
+    w.clear_filter()
+    w.select("Rewrite the install")
+    w.wait_match(r"ashgrove-docs · ashgrove-docs · → answer")
+    w.keys("Right")
+    screen = w.wait_screen("↑↓ choose · enter or 1-9 answer · ← back")
+    check("mdbook build" in screen, "the second command is not shown")
+    w.type("1")
+    w.wait(
+        lambda: w.claude_log.read_text().count("answered 1 Yes") == 2,
+        10,
+        "the second fake claude to get choice 1",
+    )
+    input_box_is_cut(w, "Install guide work")
 
 
-def input_box_is_cut(w: World) -> None:
+def input_box_is_cut(w: World, name: str) -> None:
     """After the answer, the named session draws its input box again. The
     preview leaves it out: the rule with the name, the prompt and the status
     lines."""
     screen = w.wait_screen("● Working…")
     check("fake status line" not in screen, "the preview shows the status lines")
-    check("Rate limiter work ─" not in screen, "the preview shows the rule with the name")
+    check(f"{name} ─" not in screen, "the preview shows the rule with the name")
 
 
 @scenario
@@ -330,7 +351,7 @@ def answer_dialog_beside_a_panel(w: World) -> None:
         "the fake claude to get choice 1",
     )
     w.wait_screen('answered "Yes"')
-    input_box_is_cut(w)
+    input_box_is_cut(w, "Rate limiter work")
 
 
 def flat(screen: str) -> str:
