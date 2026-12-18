@@ -1,0 +1,45 @@
+                                                                                                    │                                                         ✕
+ ▐▛███▛█   Claude Code v2.1.346                                                                     │
+▝▜██████▀  Haiku 5.5                                                                                │
+ ▝▝   ▝▝   /tmp/demo-project/proj                                                                   │
+                                                                                                    │
+                                                                                                    │
+❯ /diff                                                                                             │
+  ⎿  Diff panel shown                                                                               │
+                                                                                                    │
+❯ Run the bash command: python3 -c 'print(1)'                                                       │
+                                                                                                    │
+● Printing 1 with Python                                                                            │
+  ⎿  $ python3 -c 'print(1)'                                                                        │
+                                                                                                    │
+                                                                                                    │
+                                                                                                    │
+                                                                                                    │
+                                                                                                    │
+                                                                                                    │
+                                                                                                    │
+                                                                                                    │
+                                                                                                    │
+                                                                                                    │                 No changes this session
+                                                                                                    │
+                                                                                                    │
+                                                                                                    │
+                                                                                                    │
+                                                                                                    │
+                                                                                                    │
+────────────────────────────────────────────────────────────────────────────────────────────────────│
+ Bash command                                                                                       │
+ Print 1 with Python                                                                                │
+                                                                                                    │
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌│
+ python3 -c 'print(1)'                                                                              │
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌│
+                                                                                                    │
+ Do you want to proceed?                                                                            │
+ ❯ 1. Yes                                                                                           │
+   2. Yes, and don’t ask again for: python3 *                                                       │
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you                        │
+   4. No                                                                                            │
+                                                                                                    │
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel                                  │+2 files edited before this session (show)
+──────────────────────────────────────────────── A long demo session name for the side panel check ─│

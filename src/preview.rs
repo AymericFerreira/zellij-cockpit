@@ -67,15 +67,17 @@ fn main_lines(dump: &str) -> Vec<String> {
     main_lines_and_panel(dump).0
 }
 
-/// `main_lines`, and whether a side panel was cut.
-fn main_lines_and_panel(dump: &str) -> (Vec<String>, bool) {
+/// `main_lines`, and the display column of the side panel's divider, if
+/// one was cut.
+fn main_lines_and_panel(dump: &str) -> (Vec<String>, Option<usize>) {
     let lines: Vec<String> = dump.lines().map(printable).collect();
-    match side_panel_column(&lines) {
+    let column = side_panel_column(&lines);
+    match column {
         Some(column) => (
             lines.iter().map(|l| before_column(l, column)).collect(),
-            true,
+            Some(column),
         ),
-        None => (lines, false),
+        None => (lines, None),
     }
 }
 
@@ -141,8 +143,10 @@ fn before_column(line: &str, column: usize) -> String {
 /// the `❯` prompt, maybe more lines of typed text, then another
 /// rule. Asking for both rules keeps other programs' output whole. A numbered
 /// choice in a dialog (`❯ 1. Yes`, `❯ 10. Yes`) is not the prompt. Only a
-/// side panel (`panel`) cuts the end of the rule with the name.
-fn input_box_start(lines: &[String], panel: bool) -> Option<usize> {
+/// side panel cuts the end of the rule with the name, so that rule runs up
+/// to the panel's divider at column `panel`. A heading in the output stops
+/// before it.
+fn input_box_start(lines: &[String], panel: Option<usize>) -> Option<usize> {
     /// Lines of typed text a box can hold before its closing rule.
     const TYPED_LINES: usize = 8;
     let prompt = |l: &str| {
@@ -157,7 +161,11 @@ fn input_box_start(lines: &[String], panel: bool) -> Option<usize> {
         .rev()
         .find(|&i| {
             let above = &lines[i - 1];
-            let named = is_named_rule(above) || (panel && is_end_cut_named_rule(above));
+            // Beside a side panel, the real rule with the name ends right at
+            // the divider, with no space before it: see the last line of
+            // src/testdata/dialog-beside-diff-panel-claude-2.1.346-title-rule.txt.
+            let cut_by_panel = panel.is_some_and(|column| str_width(above.trim_end()) >= column);
+            let named = is_named_rule(above) || (cut_by_panel && is_end_cut_named_rule(above));
             prompt(&lines[i]) && (is_rule(above) || named) && closed(i)
         })
         .map(|i| i - 1)
@@ -1172,6 +1180,92 @@ mod tests {
                 .collect()
         };
         assert_eq!(screen_lines(&beside("No changes")), lines("● Done."));
+    }
+
+    /// Real screens of 2.1.346 in a named session, with the `/diff` panel
+    /// open. Idle, the panel stops above the input box, so the rule with the
+    /// name over `❯` runs the whole width. Under a dialog, that rule ends
+    /// right at the panel's divider.
+    #[test]
+    fn reads_a_named_session_beside_a_real_diff_panel() {
+        let idle = include_str!("testdata/prompt-beside-diff-panel-claude-2.1.346-title-rule.txt");
+        let out = screen_lines(idle);
+        assert_eq!(
+            out.last().map(|l| l.trim()),
+            Some("Update available · run mise upgrade claude"),
+            "{out:#?}"
+        );
+        assert!(out.iter().all(|l| !l.contains("user@host")), "{out:#?}");
+
+        let screen =
+            include_str!("testdata/dialog-beside-diff-panel-claude-2.1.346-title-rule.txt");
+        let raw: Vec<String> = screen.lines().map(printable).collect();
+        let column = side_panel_column(&raw).unwrap();
+        let rule = main_lines(screen).last().unwrap().clone();
+        assert!(rule.ends_with("side panel check ─"), "{rule}");
+        assert_eq!(str_width(&rule), column, "no gap before the divider");
+        let d = dialog(screen).unwrap();
+        assert_eq!(
+            d.lines.last().map(String::as_str),
+            Some("Do you want to proceed?")
+        );
+        assert_eq!(d.choices.len(), 4);
+    }
+
+    /// A heading of `─` and text beside a side panel is not the rule with the
+    /// name: the panel cut that rule, so it runs up to the panel's divider.
+    /// A heading in the output stops before it.
+    #[test]
+    fn a_heading_beside_a_panel_does_not_top_the_input_box() {
+        // A heading one column short of the divider is not cut by the panel.
+        let short = format!("{:─<39}", "──────────── Notes ");
+        let rows = [
+            "● Done.",
+            short.as_str(),
+            "❯ next step",
+            "──────────────────────────────",
+            "  more",
+            "",
+            "",
+            "",
+            "",
+            "",
+        ];
+        let dump: String = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format!("{r:<40}│{}\n", if i == 0 { "No changes" } else { "" }))
+            .collect();
+        assert_eq!(
+            screen_lines(&dump),
+            lines(&format!(
+                "● Done.\n{short}\n❯ next step\n──────────────────────────────\n  more"
+            ))
+        );
+
+        let rows = [
+            "● Done.",
+            "──────────── Notes",
+            "❯ next step",
+            "──────────────────────────────",
+            "  more",
+            "",
+            "",
+            "",
+            "",
+            "",
+        ];
+        let dump: String = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format!("{r:<40}│{}\n", if i == 0 { "No changes" } else { "" }))
+            .collect();
+        assert_eq!(
+            screen_lines(&dump),
+            lines(
+                "● Done.\n──────────── Notes\n❯ next step\n──────────────────────────────\n  more"
+            )
+        );
     }
 
     /// Only a side panel cuts the end of the rule with the name. Without a
