@@ -96,6 +96,18 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      # The 4 shards of the clips job must hold every clip of clips.txt
+      # exactly once, or a clip would never be recorded on a PR. --list
+      # needs no vhs, so this check is cheap.
+      - name: Check the shards hold every clip once
+        run: |
+          set -o pipefail
+          for i in 1 2 3 4; do
+            python3 demo/record.py --list --shard "$i/4" | sed '$d' | cut -d' ' -f1
+          done | sort > /tmp/shards.txt
+          grep -v -e '^#' -e '^[[:space:]]*$' demo/clips.txt | cut -d' ' -f1 | sort > /tmp/clips.txt
+          diff -u /tmp/clips.txt /tmp/shards.txt
+
       - name: List the changed files
         id: diff
         run: |
@@ -123,7 +135,8 @@ jobs:
   # checks show as "demo / clips (1)" to "demo / clips (4)". `record.py
   # --shard` splits the clips by time, so the shards end at about the same
   # time, and every clip is in exactly one shard. To change the number of
-  # shards, change only the list below.
+  # shards, change the list below and the loop of the shard check in the
+  # changes job.
   # No `name:` with the shard in it: GitHub can show the raw expression
   # on a skipped job.
   clips:

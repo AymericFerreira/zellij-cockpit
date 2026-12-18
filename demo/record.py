@@ -965,6 +965,9 @@ def main() -> int:
     # One line per clip as it ends, also in a CI log.
     sys.stdout.reconfigure(line_buffering=True)
     every = read_clips()
+    stale = sorted(set(SECONDS) - {c.name for c in every})
+    if stale:
+        raise SystemExit(f"SECONDS names clips not in clips.txt: {stale}")
     clips = every
     if args.names:
         unknown = [n for n in args.names if n not in {c.name for c in clips}]
@@ -973,7 +976,15 @@ def main() -> int:
         clips = [c for c in clips if c.name in args.names]
     if args.shard:
         index, count = args.shard
-        names = shards([c.name for c in clips], count)[index - 1]
+        all_names = [c.name for c in clips]
+        parts = shards(all_names, count)
+        # A clip in no shard would never be recorded on a PR.
+        split = sorted(n for part in parts for n in part)
+        if len(parts) != count or split != sorted(all_names):
+            raise SystemExit(
+                f"the {count} shards do not hold every clip exactly once: {parts}"
+            )
+        names = parts[index - 1]
         clips = [c for c in clips if c.name in names]
     if args.list:
         for c in clips:

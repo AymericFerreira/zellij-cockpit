@@ -1227,6 +1227,8 @@ It splits the clips into 4 shards, `demo / clips (1)` to `demo / clips (4)`, and
 `python3 demo/record.py --shard 2/4` records the second shard, and `--list` only prints its clips.
 The split uses the seconds each clip takes, in `SECONDS` in `demo/record.py`, so the shards end at about the same time.
 A new clip that is not in `SECONDS` counts as an average one, so it still lands in a shard.
+When you rename or remove a clip, change `SECONDS` too: `record.py` stops when it names a clip that is not in `demo/clips.txt`.
+It also stops when the shards do not hold every clip exactly once, and CI checks that before it records.
 A PR does not join the video: only a release does.
 The GIFs and the clips of a PR are in the `demo-clips-1` to `demo-clips-4` artifacts of its CI run, one per shard.
 
