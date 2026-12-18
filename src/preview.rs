@@ -147,7 +147,8 @@ fn input_box_start(lines: &[String]) -> Option<usize> {
         .rev()
         .find(|&i| {
             let above = &lines[i - 1];
-            prompt(&lines[i]) && (is_rule(above) || is_named_rule(above)) && closed(i)
+            let named = is_named_rule(above) || is_end_cut_named_rule(above);
+            prompt(&lines[i]) && (is_rule(above) || named) && closed(i)
         })
         .map(|i| i - 1)
 }
@@ -335,6 +336,12 @@ fn is_named_rule(line: &str) -> bool {
     line.starts_with('─') && line.ends_with(" ─")
 }
 
+/// The rule with the session's name, with its end cut by a side panel:
+/// "──── Demo ti".
+fn is_end_cut_named_rule(line: &str) -> bool {
+    line.starts_with(&"─".repeat(10)) && !is_rule(line)
+}
+
 /// The rule with the session's name, as it can look under a dialog. A long
 /// name in a narrow pane leaves no `─` before it, and a side panel can cut
 /// its end. Only for the lines under a cancel line: other text can look
@@ -361,25 +368,33 @@ fn fit_named_rule(line: &str, width: usize) -> String {
     out
 }
 
-/// Where the cancel line of a dialog is. Only blank lines and rules can be
-/// under it, like the title rule. A question form's keys line is no cancel
-/// line (see `is_form_keys`). Anything else, like the input box, means
-/// the dialog is gone.
+/// Where the cancel line of a dialog is. Under it can be blank lines, plain
+/// rules, and one rule with the session's name, like Claude Code draws.
+/// Anything else, like the input box or more output, means the dialog is
+/// gone. A question form's keys line is no cancel line (see `is_form_keys`).
 fn cancel_line_at<S: AsRef<str>>(lines: &[S]) -> Option<usize> {
+    let mut named = false;
     let at = lines.iter().rposition(|l| {
         let l = l.as_ref().trim();
-        !(l.is_empty() || is_rule(l) || is_cut_named_rule(l))
+        if l.is_empty() || is_rule(l) {
+            return false;
+        }
+        if !named && is_cut_named_rule(l) {
+            named = true;
+            return false;
+        }
+        true
     })?;
     // A narrow pane wraps a form's keys line, and the last line can be only
-    // "esc to cancel". So read the keys from the blank line above it, at
-    // most `KEYS_LINES` lines.
-    const KEYS_LINES: usize = 3;
-    let blank = lines[..at]
+    // "esc to cancel". So read the keys up from the cancel line, until a
+    // blank line or a choice.
+    let from = lines[..at]
         .iter()
-        .rposition(|l| l.as_ref().trim().is_empty());
-    let from = blank
-        .map_or(0, |b| b + 1)
-        .max((at + 1).saturating_sub(KEYS_LINES));
+        .rposition(|l| {
+            let l = l.as_ref().trim();
+            l.is_empty() || choice(l).is_some()
+        })
+        .map_or(0, |b| b + 1);
     let keys: Vec<&str> = lines[from..=at].iter().map(|l| l.as_ref().trim()).collect();
     (is_cancel_line(lines[at].as_ref()) && !is_form_keys(&keys.join(" "))).then_some(at)
 }
@@ -786,6 +801,53 @@ mod tests {
         }
     }
 
+    /// Claude Code draws one rule with the name under a dialog. More lines
+    /// like it mean other output came after an old dialog: it is gone.
+    #[test]
+    fn two_named_rules_under_the_cancel_line_are_no_dialog() {
+        let named = "──────────── Demo title ─";
+        for after in [
+            format!("{named}\n{named}\n"),
+            format!("{named}\n\n  a → b ─\n"),
+            format!("──────────── ok\n{RULE}\n  done ─\n"),
+        ] {
+            let screen = format!("{BASH_DIALOG}{after}");
+            assert!(!ends_like_a_dialog(&screen), "{after}");
+            assert_eq!(dialog(&screen), None, "{after}");
+        }
+        // One, with blank lines and plain rules, is still read.
+        let screen = format!("{BASH_DIALOG}\n{RULE}\n{named}\n\n");
+        assert!(dialog(&screen).is_some());
+    }
+
+    /// The keys line of a form can wrap over more than 3 lines in a narrow
+    /// pane.
+    #[test]
+    fn reads_all_the_keys_lines_of_a_form() {
+        let form = format!(
+            "{RULE}\n Pick a color\n ❯ 1. Red\n   2. Blue\n\n  ↑/↓ to navigate\n  · ctrl+g to edit\n  in my-editor\n  · esc to cancel\n"
+        );
+        assert_eq!(dialog(&form), None);
+        assert!(!ends_like_a_dialog(&form));
+    }
+
+    /// A choice above the cancel line is not part of the keys, even when it
+    /// says "to select".
+    #[test]
+    fn a_choice_is_not_read_as_form_keys() {
+        let bash = format!(
+            "{RULE}\n Bash command\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and allow edits to selected files\n   3. No\n Esc to cancel\n"
+        );
+        assert_eq!(
+            dialog(&bash).map(|d| d.choices),
+            Some(vec![
+                "Yes".to_owned(),
+                "Yes, and allow edits to selected files".to_owned(),
+                "No".to_owned()
+            ])
+        );
+    }
+
     /// The title rule also sits above the prompt box. A dialog in the
     /// scrollback, then the prompt box, is no dialog.
     #[test]
@@ -1032,6 +1094,14 @@ mod tests {
             "{out:#?}"
         );
         assert!(out[0].starts_with("❯ Is the branch ready?"), "{out:#?}");
+    }
+
+    /// A side panel can cut the end of the rule with the name over the
+    /// input box. It still tops the box.
+    #[test]
+    fn cuts_the_input_box_under_a_cut_named_rule() {
+        let dump = format!("● Done.\n──────────── Demo ti\n❯ \n{RULE}\n  status\n");
+        assert_eq!(screen_lines(&dump), lines("● Done."));
     }
 
     /// Only a rule with a name ("──── name ─") can top the input box. Other
