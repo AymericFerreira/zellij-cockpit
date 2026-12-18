@@ -260,7 +260,9 @@ def resume_conversation(w: World) -> None:
 
 @scenario
 def answer_dialog(w: World) -> None:
-    """`→` shows the permission question; a digit answers it in the pane."""
+    """`→` shows the permission question; a digit answers it in the pane.
+
+    The session has no name, so the cancel line is the last line."""
     office(w)
     w.start()
     w.select("Rate limit")
@@ -285,18 +287,38 @@ def answer_dialog(w: World) -> None:
     )
 
 
+def input_box_is_cut(w: World) -> None:
+    """After the answer, the named session draws its input box again. The
+    preview leaves it out: the rule with the name, the prompt and the status
+    lines."""
+    screen = w.wait_screen("● Working…")
+    check("fake status line" not in screen, "the preview shows the status lines")
+    check("Rate limiter work ─" not in screen, "the preview shows the rule with the name")
+
+
 @scenario
 def answer_dialog_beside_a_panel(w: World) -> None:
     """`→` answers a dialog that has Claude Code's `/diff` side panel beside it.
 
-    The panel draws a `│` at the end of every row. The preview leaves it out."""
+    The panel draws a `│` at the end of every row. The preview leaves it out.
+    The session has a name, so a rule with it sits under the dialog, and
+    over the input box once the dialog is gone. The rule stops at the panel.
+    It is wider than the preview, and keeps to one row there."""
     office(w)
     rate = next(a for t in w.tabs for a in t.agents if a.scene.title == RATE)
     rate.scene.panel = "No changes this session"
+    rate.scene.name = "Rate limiter work"
     w.start()
     w.select("Rate limit")
     w.wait_match(r"copperfox-api · copperfox-api · → answer")
-    check("No changes this session" not in w.screen(), "the preview shows the panel")
+    # The title is on the top row and the rule near the bottom: zellij can
+    # draw the title before the rest of the preview. Wait for the rule.
+    def named_rule() -> str | None:
+        screen = w.screen()
+        return screen if re.search(r"─ Rate limiter work ─", screen) else None
+
+    screen = w.wait(named_rule, 10, "the rule with the session's name on one row")
+    check("No changes this session" not in screen, "the preview shows the panel")
     w.keys("Right")
     screen = w.wait_screen("↑↓ choose · enter or 1-9 answer · ← back")
     check("Do you want to proceed?" in screen, "the question is not shown")
@@ -308,6 +330,7 @@ def answer_dialog_beside_a_panel(w: World) -> None:
         "the fake claude to get choice 1",
     )
     w.wait_screen('answered "Yes"')
+    input_box_is_cut(w)
 
 
 def flat(screen: str) -> str:

@@ -127,8 +127,9 @@ fn before_column(line: &str, column: usize) -> String {
     line.to_owned()
 }
 
-/// Where Claude Code's input box starts. The box is a rule, a line that
-/// starts with the `❯` prompt, maybe more lines of typed text, then another
+/// Where Claude Code's input box starts. The box is a rule (or the rule
+/// with the session's name, see `is_named_rule`), a line that starts with
+/// the `❯` prompt, maybe more lines of typed text, then another
 /// rule. Asking for both rules keeps other programs' output whole. A numbered
 /// choice in a dialog (`❯ 1. Yes`, `❯ 10. Yes`) is not the prompt.
 fn input_box_start(lines: &[String]) -> Option<usize> {
@@ -144,7 +145,11 @@ fn input_box_start(lines: &[String]) -> Option<usize> {
     let closed = |i: usize| lines[i + 1..].iter().take(TYPED_LINES).any(|l| is_rule(l));
     (1..lines.len())
         .rev()
-        .find(|&i| prompt(&lines[i]) && is_rule(&lines[i - 1]) && closed(i))
+        .find(|&i| {
+            let above = &lines[i - 1];
+            let named = is_named_rule(above) || is_end_cut_named_rule(above);
+            prompt(&lines[i]) && (is_rule(above) || named) && closed(i)
+        })
         .map(|i| i - 1)
 }
 
@@ -193,7 +198,8 @@ impl Row {
 /// Cut `lines` to fit `width` columns. A long line goes on over several rows,
 /// broken at spaces, and its next rows line up under its text. A rule (a line
 /// of `─`) is cut to the width instead: wrapped, it would leave a stray piece
-/// of rule on the next row.
+/// of rule on the next row. A rule with the session's name keeps to one row
+/// too (see `fit_named_rule`).
 ///
 /// The URLs of each line become links, found before the wrap, so a URL cut
 /// over two rows still opens the whole URL. A URL the program itself broke
@@ -201,12 +207,20 @@ impl Row {
 pub fn wrap(lines: &[String], width: usize) -> Vec<Row> {
     let width = width.max(1);
     let mut out = Vec::new();
+    // Under a dialog's cancel line, the rule with the name can be cut too.
+    let mut under_cancel = false;
     for line in lines {
+        let named = is_named_rule(line) || (under_cancel && is_cut_named_rule(line));
         if is_rule(line) {
             out.push(Row::new(line.chars().take(width).collect()));
+        } else if named && str_width(line) > width {
+            out.push(Row::new(fit_named_rule(line, width)));
         } else {
             wrap_line(line, width, &mut out);
         }
+        let line = line.trim();
+        under_cancel = is_cancel_line(line)
+            || (under_cancel && (line.is_empty() || is_rule(line) || is_cut_named_rule(line)));
     }
     out
 }
@@ -298,10 +312,99 @@ fn is_cancel_line(line: &str) -> bool {
     line.to_lowercase().contains("esc to cancel")
 }
 
+/// The keys line of a question form (AskUserQuestion). It ends with "esc to
+/// cancel" too, but its choices are not answered like a dialog's:
+/// "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel".
+/// It says "space to toggle" on a question with boxes, and "enter to submit"
+/// on "Type something else". A permission dialog says none of these.
+fn is_form_keys(line: &str) -> bool {
+    let line = line.to_lowercase();
+    [
+        "to navigate",
+        "to switch",
+        "to select",
+        "to toggle",
+        "to submit",
+    ]
+    .iter()
+    .any(|keys| line.contains(keys))
+}
+
+/// The rule with the session's name that Claude Code 2.1.346 draws when the
+/// session has one: "──── name ─", under a dialog and over the input box.
+fn is_named_rule(line: &str) -> bool {
+    line.starts_with('─') && line.ends_with(" ─")
+}
+
+/// The rule with the session's name, with its end cut by a side panel:
+/// "──── Demo ti".
+fn is_end_cut_named_rule(line: &str) -> bool {
+    line.starts_with(&"─".repeat(10)) && !is_rule(line)
+}
+
+/// The rule with the session's name, as it can look under a dialog. A long
+/// name in a narrow pane leaves no `─` before it, and a side panel can cut
+/// its end. Only for the lines under a cancel line: other text can look
+/// like this.
+fn is_cut_named_rule(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with(&"─".repeat(10)) || line.ends_with(" ─")
+}
+
+/// A rule with the session's name in `width` columns: it loses `─` on its
+/// left first, like Claude Code draws it in a narrower pane, then its end
+/// is cut.
+fn fit_named_rule(line: &str, width: usize) -> String {
+    let text = line.trim_start_matches('─');
+    let mut used = width.saturating_sub(str_width(text));
+    let mut out = "─".repeat(used);
+    for c in text.chars() {
+        used += c.width().unwrap_or(0);
+        if used > width {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Where the cancel line of a dialog is. Under it can be blank lines, plain
+/// rules, and one rule with the session's name, like Claude Code draws.
+/// Anything else, like the input box or more output, means the dialog is
+/// gone. A question form's keys line is no cancel line (see `is_form_keys`).
+fn cancel_line_at<S: AsRef<str>>(lines: &[S]) -> Option<usize> {
+    let mut named = false;
+    let at = lines.iter().rposition(|l| {
+        let l = l.as_ref().trim();
+        if l.is_empty() || is_rule(l) {
+            return false;
+        }
+        if !named && is_cut_named_rule(l) {
+            named = true;
+            return false;
+        }
+        true
+    })?;
+    // A narrow pane wraps a form's keys line, and the last line can be only
+    // "esc to cancel". So read the keys up from the cancel line, until a
+    // blank line or a choice.
+    let from = lines[..at]
+        .iter()
+        .rposition(|l| {
+            let l = l.as_ref().trim();
+            l.is_empty() || choice(l).is_some()
+        })
+        .map_or(0, |b| b + 1);
+    let keys: Vec<&str> = lines[from..=at].iter().map(|l| l.as_ref().trim()).collect();
+    (is_cancel_line(lines[at].as_ref()) && !is_form_keys(&keys.join(" "))).then_some(at)
+}
+
 /// The dialog at the bottom of a pane's screen, if it waits on one.
 ///
 /// A dialog is a `─` rule, a title, maybe the command or the file between
 /// `╌` rules, a question, numbered choices, then the cancel line (see `is_cancel_line`).
+/// A named session has a rule with its name under it (see `cancel_line_at`).
+/// A question form is no dialog (see `is_form_keys`).
 /// The command or the file can have lines that look like choices, so only
 /// the lines after the last `╌` rule count.
 pub fn dialog(dump: &str) -> Option<Dialog> {
@@ -309,12 +412,7 @@ pub fn dialog(dump: &str) -> Option<Dialog> {
         .into_iter()
         .map(|line| line.trim().to_owned())
         .collect();
-    while lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    if !is_cancel_line(lines.last()?) {
-        return None;
-    }
+    lines.truncate(cancel_line_at(&lines)? + 1);
     let frame = |l: &str| l.chars().count() >= 10 && l.chars().all(|c| c == '╌');
     // A dialog taller than the pane has its top scrolled away, with the `─`
     // rule and the title. Claude Code draws on the alternate screen, so the
@@ -418,11 +516,7 @@ impl Dialog {
 /// The screen ends like a dialog, with the cancel line. When `dialog` finds
 /// none there, its top scrolled off the screen: read the scrollback too.
 pub fn ends_like_a_dialog(dump: &str) -> bool {
-    main_lines(dump)
-        .iter()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .is_some_and(|l| is_cancel_line(l))
+    cancel_line_at(&main_lines(dump)).is_some()
 }
 
 /// "↑ 11 more lines" or "↓ 1 more line", which a dialog taller than the
@@ -662,6 +756,138 @@ mod tests {
         assert_eq!(d.selected, 0);
     }
 
+    /// A session with a name (`claude -n`, `/rename`, or a fork) gets a `─`
+    /// rule with that name under the dialog. This is a real screen of 2.1.346.
+    #[test]
+    fn reads_a_dialog_with_the_session_title_under_it() {
+        let screen = include_str!("testdata/dialog-claude-2.1.346-title-rule.txt");
+        assert!(ends_like_a_dialog(screen));
+        let d = dialog(screen).unwrap();
+        assert_eq!(
+            d.lines,
+            [
+                "Bash command",
+                "Create the out/demo folder",
+                "mkdir -p out/demo",
+                "Do you want to proceed?"
+            ]
+        );
+        assert_eq!(
+            d.choices,
+            [
+                "Yes",
+                "Yes, and always allow access to /tmp/demo-project/proj/out from this project",
+                "Yes, and switch to auto mode · auto mode handles these prompts for you",
+                "No"
+            ]
+        );
+        assert_eq!(d.selected, 0);
+    }
+
+    /// A long name in a narrow pane leaves no `─` before it. A side panel
+    /// cuts the rule in the middle of the name, so no `─` ends it.
+    #[test]
+    fn reads_a_dialog_under_a_title_rule_that_is_cut() {
+        let screen = include_str!("testdata/dialog-claude-2.1.346.txt");
+        let want = dialog(screen).unwrap();
+        for title in [
+            " A very long session name that goes on and on past the width … ─",
+            "─────────────────────────────────────────── Demo ti",
+            "──────────────────── Demo title rule check (Branch) ─\n",
+        ] {
+            let screen = format!("{screen}{title}\n");
+            assert!(ends_like_a_dialog(&screen), "{title}");
+            assert_eq!(dialog(&screen).as_ref(), Some(&want), "{title}");
+        }
+    }
+
+    /// Claude Code draws one rule with the name under a dialog. More lines
+    /// like it mean other output came after an old dialog: it is gone.
+    #[test]
+    fn two_named_rules_under_the_cancel_line_are_no_dialog() {
+        let named = "──────────── Demo title ─";
+        for after in [
+            format!("{named}\n{named}\n"),
+            format!("{named}\n\n  a → b ─\n"),
+            format!("──────────── ok\n{RULE}\n  done ─\n"),
+        ] {
+            let screen = format!("{BASH_DIALOG}{after}");
+            assert!(!ends_like_a_dialog(&screen), "{after}");
+            assert_eq!(dialog(&screen), None, "{after}");
+        }
+        // One, with blank lines and plain rules, is still read.
+        let screen = format!("{BASH_DIALOG}\n{RULE}\n{named}\n\n");
+        assert!(dialog(&screen).is_some());
+    }
+
+    /// The keys line of a form can wrap over more than 3 lines in a narrow
+    /// pane.
+    #[test]
+    fn reads_all_the_keys_lines_of_a_form() {
+        let form = format!(
+            "{RULE}\n Pick a color\n ❯ 1. Red\n   2. Blue\n\n  ↑/↓ to navigate\n  · ctrl+g to edit\n  in my-editor\n  · esc to cancel\n"
+        );
+        assert_eq!(dialog(&form), None);
+        assert!(!ends_like_a_dialog(&form));
+    }
+
+    /// A choice above the cancel line is not part of the keys, even when it
+    /// says "to select".
+    #[test]
+    fn a_choice_is_not_read_as_form_keys() {
+        let bash = format!(
+            "{RULE}\n Bash command\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and allow edits to selected files\n   3. No\n Esc to cancel\n"
+        );
+        assert_eq!(
+            dialog(&bash).map(|d| d.choices),
+            Some(vec![
+                "Yes".to_owned(),
+                "Yes, and allow edits to selected files".to_owned(),
+                "No".to_owned()
+            ])
+        );
+    }
+
+    /// The title rule also sits above the prompt box. A dialog in the
+    /// scrollback, then the prompt box, is no dialog.
+    #[test]
+    fn a_title_rule_does_not_hide_what_comes_after_it() {
+        let title = "──────────────────────── Demo title rule check ─";
+        for after in [
+            format!("{title}\n❯ \n{RULE}\n  user@host: proj [Model]\n  ⏵⏵ auto mode on\n"),
+            format!("{title}\n● Done.\n"),
+            format!("{title}\n  ⏵⏵ auto mode on\n"),
+        ] {
+            let screen = format!("{BASH_DIALOG}{after}");
+            assert!(!ends_like_a_dialog(&screen), "{after}");
+            assert_eq!(dialog(&screen), None, "{after}");
+        }
+    }
+
+    /// A question form (AskUserQuestion) has numbered choices and ends with
+    /// "esc to cancel" too, but digits do not answer it like a dialog. These
+    /// are real screens of 2.1.346, with the title rule under them and
+    /// without it: a tab with one choice, a tab with boxes to toggle, the
+    /// cursor on "Type something else", the Submit tab, a form with one
+    /// question, and a 50-column pane, where the keys line wraps over two
+    /// lines and only "esc to cancel" is on the last one.
+    #[test]
+    fn a_question_form_is_not_a_permission_dialog() {
+        for screen in [
+            include_str!("testdata/form-claude-2.1.346-title-rule.txt"),
+            include_str!("testdata/form-multi-claude-2.1.346-title-rule.txt"),
+            include_str!("testdata/form-other-claude-2.1.346-title-rule.txt"),
+            include_str!("testdata/form-submit-claude-2.1.346-title-rule.txt"),
+            include_str!("testdata/form-single-claude-2.1.346-title-rule.txt"),
+            include_str!("testdata/form-narrow-claude-2.1.346-title-rule.txt"),
+        ] {
+            let lines: Vec<&str> = screen.trim_end().lines().collect();
+            let without_title = lines[..lines.len() - 1].join("\n");
+            assert_eq!(dialog(screen), None);
+            assert_eq!(dialog(&without_title), None);
+        }
+    }
+
     #[test]
     fn file_lines_are_not_choices() {
         let d = dialog(WRITE_DIALOG).unwrap();
@@ -856,6 +1082,42 @@ mod tests {
         );
     }
 
+    /// A named session has a rule with its name over the input box, in place
+    /// of the plain rule. This is a real screen of 2.1.346, from a fork.
+    #[test]
+    fn cuts_the_input_box_under_the_session_title() {
+        let screen = include_str!("testdata/prompt-claude-2.1.346-title-rule.txt");
+        let out = screen_lines(screen);
+        assert_eq!(
+            out.last().map(|l| l.trim()),
+            Some("Update available · run mise upgrade claude"),
+            "{out:#?}"
+        );
+        assert!(out[0].starts_with("❯ Is the branch ready?"), "{out:#?}");
+    }
+
+    /// A side panel can cut the end of the rule with the name over the
+    /// input box. It still tops the box.
+    #[test]
+    fn cuts_the_input_box_under_a_cut_named_rule() {
+        let dump = format!("● Done.\n──────────── Demo ti\n❯ \n{RULE}\n  status\n");
+        assert_eq!(screen_lines(&dump), lines("● Done."));
+    }
+
+    /// Only a rule with a name ("──── name ─") can top the input box. Other
+    /// text that ends with " ─" stays, even over a `❯` line and a rule.
+    #[test]
+    fn a_line_that_only_ends_like_a_named_rule_does_not_top_the_input_box() {
+        for above in ["  a → b ─", " A long session name … ─"] {
+            let dump = format!("● Done.\n{above}\n❯ next step\n{RULE}\n  more\n");
+            assert_eq!(
+                screen_lines(&dump),
+                lines(&format!("● Done.\n{above}\n❯ next step\n{RULE}\n  more")),
+                "{above}"
+            );
+        }
+    }
+
     #[test]
     fn a_prompt_with_typed_text_is_still_the_input_box() {
         let dump = format!("● Done.\n{RULE}\n❯ merge it\n{RULE}\n  status\n");
@@ -971,6 +1233,62 @@ mod tests {
         );
         // Short lines of ─ in the text are not rules, and wrap as text.
         assert_eq!(wrapped(&lines("───"), 2), lines("──\n─"));
+    }
+
+    /// The rule with the session's name keeps to one row too. It loses `─`
+    /// on its left, like Claude Code draws it in a narrower pane, so the
+    /// name stays.
+    #[test]
+    fn a_title_rule_is_cut_to_the_width_not_wrapped() {
+        let rule = format!("{} Rate limiter work ─", "─".repeat(60));
+        assert_eq!(
+            wrapped(&[rule.clone(), "x".into()], 30),
+            vec![
+                format!("{} Rate limiter work ─", "─".repeat(10)),
+                "x".into()
+            ]
+        );
+        // Narrower than the name: the end is cut.
+        assert_eq!(wrapped(std::slice::from_ref(&rule), 8), vec![" Rate li"]);
+        // When it fits, it stays as it is.
+        assert_eq!(wrapped(std::slice::from_ref(&rule), 100), vec![rule]);
+        // Text that ends with ─ is not a title rule, and wraps as text.
+        assert_eq!(wrapped(&lines("a b ─"), 3), lines("a b\n─"));
+    }
+
+    /// A side panel cuts the rule with the session's name in the middle of
+    /// the name. Under a dialog, it still keeps to one row.
+    #[test]
+    fn a_cut_named_rule_under_a_dialog_keeps_to_one_row() {
+        let cut = format!("{} Demo ti", "─".repeat(40));
+        let rows = wrapped(&[" esc to cancel".into(), String::new(), cut.clone()], 20);
+        assert_eq!(
+            rows,
+            vec![
+                " esc to cancel".to_owned(),
+                String::new(),
+                format!("{} Demo ti", "─".repeat(12))
+            ]
+        );
+        // Elsewhere it wraps as text.
+        assert_eq!(
+            wrapped(&["● Done.".into(), cut], 20),
+            vec![
+                "● Done.".to_owned(),
+                "─".repeat(20),
+                "─".repeat(20),
+                "Demo ti".to_owned()
+            ]
+        );
+    }
+
+    /// A rule with text that does not end with " ─" is not the rule with
+    /// the session's name. It wraps as text, so nothing is lost.
+    #[test]
+    fn a_rule_with_other_text_wraps_as_text() {
+        let line = format!("{} Section one", "─".repeat(12));
+        let rows = wrapped(std::slice::from_ref(&line), 14);
+        assert_eq!(rows, vec!["─".repeat(12), "Section one".to_owned()]);
     }
 
     #[test]
