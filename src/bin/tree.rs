@@ -2157,11 +2157,14 @@ fn open(url: &str) -> Result<(), String> {
     launch(command, OPENER_WAIT)
 }
 
-/// How long `open` waits for the opener to finish.
-const OPENER_WAIT: Duration = Duration::from_secs(10);
+/// How long `open` waits for the opener. One that fails, fails fast.
+const OPENER_WAIT: Duration = Duration::from_secs(3);
 
 /// Run `command` with no input or output, and wait for it, at most `wait`.
-/// A stuck opener must not hold the thread of `o` or `m` for ever.
+/// Ok: it ended well, or still runs after `wait`. When no browser runs yet,
+/// xdg-open often runs the new browser in the foreground, and ends only
+/// when the browser closes, so still running means the page opened.
+/// Err: it ended with an error, or could not start.
 fn launch(mut command: std::process::Command, wait: Duration) -> Result<(), String> {
     let opener = command.get_program().to_string_lossy().into_owned();
     command
@@ -2180,8 +2183,7 @@ fn launch(mut command: std::process::Command, wait: Duration) -> Result<(), Stri
                 // It may run the browser itself now, so it is not killed.
                 // A thread waits for its end, so it leaves no zombie.
                 std::thread::spawn(move || child.wait());
-                let secs = wait.as_secs_f64();
-                return Err(format!("{opener} still runs after {secs}s"));
+                return Ok(());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(format!("{opener}: {e}")),
@@ -2231,22 +2233,22 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn a_stuck_opener_does_not_hold_the_tree() {
+    fn an_opener_that_still_runs_counts_as_opened() {
+        // xdg-open can run the browser in the foreground, and end only when
+        // the browser closes: still running after the wait means it opened.
         let start = Instant::now();
         let mut sleep = Command::new("sleep");
         sleep.arg("5");
-        assert_eq!(
-            launch(sleep, Duration::from_millis(200)),
-            Err("sleep still runs after 0.2s".to_owned())
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            start.elapsed()
-        );
+        assert_eq!(launch(sleep, Duration::from_millis(200)), Ok(()));
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(200), "{took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
         assert_eq!(launch(Command::new("true"), Duration::from_secs(5)), Ok(()));
+        // An opener that fails, fails fast: that is an error.
+        let start = Instant::now();
         let failed = launch(Command::new("false"), Duration::from_secs(5)).unwrap_err();
         assert!(failed.starts_with("false exit status: 1"), "{failed}");
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
