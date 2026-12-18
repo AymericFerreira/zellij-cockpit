@@ -143,7 +143,7 @@ fn main() {
     mem.update(&mut sys);
 
     let usage = cached_usage(live);
-    check_alerts(&usage, &levels);
+    check_alerts(&usage, &levels, live);
 
     let metrics = Metrics {
         cpu: cpu.total,
@@ -547,7 +547,7 @@ fn cached_usage(live: bool) -> CachedUsage {
 /// event that is due. The state is read, changed and saved under a lock, and
 /// saved before anything is sent: an event is never sent twice, even by two
 /// helpers at once. A busy lock means another helper is on it: skip.
-fn check_alerts(usage: &CachedUsage, levels: &[u32]) {
+fn check_alerts(usage: &CachedUsage, levels: &[u32], live: bool) {
     if levels.is_empty() {
         return;
     }
@@ -555,9 +555,23 @@ fn check_alerts(usage: &CachedUsage, levels: &[u32]) {
     if pr::create_private_dir(&dir).is_err() {
         return;
     }
-    let Ok(Some(lock)) = pr::Lock::try_acquire(&dir.join("usage-alerts.lock")) else {
-        return;
+    let marker = dir.join("usage-alerts.lock-error");
+    let lock = match pr::Lock::try_acquire(&dir.join("usage-alerts.lock")) {
+        Ok(Some(lock)) => lock,
+        // Another helper holds it: it does this tick's work.
+        Ok(None) => return,
+        Err(e) => {
+            if first_lock_error(&marker) {
+                alert_log(&format!(
+                    "cannot take usage-alerts.lock, no alert until it works: {e}"
+                ));
+            }
+            return;
+        }
     };
+    if marker.exists() {
+        let _ = fs::remove_file(&marker);
+    }
     let path = dir.join("usage-alerts.json");
     let before: alert::State = fs::read_to_string(&path)
         .ok()
@@ -567,12 +581,11 @@ fn check_alerts(usage: &CachedUsage, levels: &[u32]) {
     let now = now_epoch();
     let mut pending = Vec::new();
     for provider in Provider::ALL {
-        let usage = match provider {
-            Provider::Claude => &usage.claude,
-            Provider::Codex => &usage.codex,
+        let reading = match provider {
+            Provider::Claude => claude_reading(usage, live, now),
+            Provider::Codex => alert::Reading::from_usage(&usage.codex, usage.logs_at, now),
         };
-        let reading = alert::Reading::from_usage(usage, now);
-        for due in alert::step(state.window_mut(provider), reading, levels, now) {
+        for due in alert::step(state.track_mut(provider), reading, levels, now) {
             pending.push(Pending { provider, due });
         }
     }
@@ -584,6 +597,23 @@ fn check_alerts(usage: &CachedUsage, levels: &[u32]) {
     for p in pending {
         start_sender(&p);
     }
+}
+
+/// The Claude quota for the alerts: the live window, under the same test as
+/// the bar's overlay. Read from the cache fields, not from the overlay,
+/// because the overlay leaves out a window at 0%. Right after a reset, 0% is
+/// what ends the old window.
+fn claude_reading(usage: &CachedUsage, live: bool, now: i64) -> Option<alert::Reading> {
+    let (Some(used_frac), Some(resets_at)) = (usage.live_used_frac, usage.live_resets_at) else {
+        return None;
+    };
+    (live && now - usage.live_at < LIVE_STALE && now < resets_at).then_some(alert::Reading {
+        used_frac,
+        resets_at,
+        // The live window is Claude's 5-hour one.
+        window_min: 300,
+        at: usage.live_at,
+    })
 }
 
 /// Start `cockpit-helper notify <json>` on its own: its own process group,
@@ -617,9 +647,9 @@ fn send_alert(json: &str) {
         alert_log(&format!("notify: not an alert: {json}"));
         return;
     };
-    let panes = match pending.due {
+    let (panes, complete) = match pending.due {
         alert::Due::Reset { .. } => stopped_panes(pending.provider),
-        alert::Due::Level { .. } => Vec::new(),
+        alert::Due::Level { .. } => (Vec::new(), true),
     };
     let clock = |t: i64| {
         chrono::DateTime::from_timestamp(t, 0)
@@ -633,7 +663,7 @@ fn send_alert(json: &str) {
             })
             .unwrap_or_default()
     };
-    let Some(notice) = alert::notice(&pending, panes, clock) else {
+    let Some(notice) = alert::notice(&pending, panes, complete, clock) else {
         alert_log(&format!(
             "{} limit reset, no pane stopped by it: nothing sent",
             pending.provider.name()
@@ -658,20 +688,24 @@ fn send_alert(json: &str) {
 /// The agent panes of `provider`, in every zellij session, that show the
 /// line the limit printed. A pane that works again went on by itself: it is
 /// left out. Only the visible screen is read, not the scrollback.
-fn stopped_panes(provider: Provider) -> Vec<alert::StoppedPane> {
+/// The bool is false when a session or a pane could not be read: the list
+/// may then miss some.
+fn stopped_panes(provider: Provider) -> (Vec<alert::StoppedPane>, bool) {
     const TIMEOUT: Duration = Duration::from_secs(5);
-    let Ok(sessions) = process::run(
-        "zellij",
-        &["list-sessions", "--short", "--no-formatting"],
-        TIMEOUT,
-    ) else {
-        return Vec::new();
+    let sessions = match process::run("zellij", &["list-sessions", "--no-formatting"], TIMEOUT) {
+        Ok(list) => alert::running_sessions(&list),
+        Err(e) => {
+            alert_log(&format!("cannot list the zellij sessions: {e}"));
+            return (Vec::new(), false);
+        }
     };
+    let mut complete = true;
     let now_ms = (now_epoch() as u64).saturating_mul(1000);
     // With the PR tags, a tagged pane's title comes without its tag.
     let tags = pr_tags();
     let mut stopped = Vec::new();
-    for session in sessions.lines().map(str::trim).filter(|s| !s.is_empty()) {
+    for session in &sessions {
+        let session = session.as_str();
         let Some(list) = process::run(
             "zellij",
             &[
@@ -686,6 +720,8 @@ fn stopped_panes(provider: Provider) -> Vec<alert::StoppedPane> {
         )
         .ok()
         .and_then(|out| serde_json::from_str(&out).ok()) else {
+            alert_log(&format!("cannot read the panes of session {session}"));
+            complete = false;
             continue;
         };
         for pane in tree::panes(session, &list, &tags, now_ms) {
@@ -705,6 +741,11 @@ fn stopped_panes(provider: Provider) -> Vec<alert::StoppedPane> {
                 ],
                 TIMEOUT,
             ) else {
+                alert_log(&format!(
+                    "cannot read pane {} of session {session}",
+                    pane.id
+                ));
+                complete = false;
                 continue;
             };
             if alert::shows_limit(provider, &screen) {
@@ -719,7 +760,7 @@ fn stopped_panes(provider: Provider) -> Vec<alert::StoppedPane> {
             }
         }
     }
-    stopped
+    (stopped, complete)
 }
 
 /// Every PR tag of `cockpit-pr`, as `cockpit-tree` reads them.
@@ -733,6 +774,17 @@ fn pr_tags() -> Vec<pr::PaneTag> {
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
         .filter_map(|p| pr::load(&p))
         .collect()
+}
+
+/// True the first time a lock error happens: then it is worth a line in
+/// the log. `marker` remembers it was logged, so a lock that keeps failing
+/// does not add a line every few seconds. A good lock removes the marker.
+fn first_lock_error(marker: &Path) -> bool {
+    if marker.exists() {
+        return false;
+    }
+    let _ = fs::write(marker, b"");
+    true
 }
 
 /// One line in `~/.cache/zellij-cockpit/alerts.log`.
@@ -777,6 +829,20 @@ mod tests {
         let mut new = old;
         new.codex.block_window_min = 43_200.0;
         assert!(!new.lacks_window_length());
+    }
+
+    #[test]
+    fn a_lock_error_is_logged_once_until_the_lock_works() {
+        let dir = temp_path("lock-error");
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("usage-alerts.lock-error");
+        let _ = fs::remove_file(&marker);
+        assert!(first_lock_error(&marker));
+        assert!(!first_lock_error(&marker));
+        // The lock worked again: the next error is news.
+        fs::remove_file(&marker).unwrap();
+        assert!(first_lock_error(&marker));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

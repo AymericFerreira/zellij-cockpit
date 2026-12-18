@@ -1612,6 +1612,7 @@ def usage_reset_lists_stopped_panes(w: World) -> None:
         }
     ]
     check(reset["panes"] == want, f"wrong panes: {reset['panes']}")
+    check(reset["panes_complete"] is True, f"panes_complete: {reset}")
     check(
         reset["message"] == "Claude limit reset: 1 pane can go on",
         f"message: {reset['message']!r}",

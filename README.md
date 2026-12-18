@@ -589,6 +589,7 @@ What was sent is saved in `~/.cache/zellij-cockpit/usage-alerts.json`, so a rest
   "provider": "claude",
   "resets_at": 1796637600,
   "window_minutes": 300,
+  "panes_complete": true,
   "panes": [
     { "session": "work", "tab": "Zenith", "pane_id": 7, "pane_title": "Fix camera timeout", "folder": "/home/you/code/Zenith" }
   ]
@@ -608,8 +609,11 @@ What was sent is saved in `~/.cache/zellij-cockpit/usage-alerts.json`, so a rest
   Each entry has `session`, `tab`, `pane_id`, `pane_title` and `folder`, the pane's folder.
   `pane_title` is the pane's own title, without the PR tag.
   `tab`, `pane_title` and `folder` are null when zellij did not say.
+- `panes_complete` is false when a session or a pane could not be read, so `panes` may miss some.
+  The message then says so.
+  The reasons go to `~/.cache/zellij-cockpit/alerts.log`.
 - `usage_reset` is sent only for a window that reached a level.
-  At its reset, it is sent when the window reached 100%, or when at least one pane shows the limit line.
+  At its reset, it is sent when the window reached 100%, when at least one pane shows the limit line, or when some panes could not be read.
   It lists the panes.
   It does not type anything into them.
 
@@ -631,8 +635,11 @@ Codex writes its quota in its own logs, which the helper reads every 30 seconds.
 Only the 5-hour Claude window is watched, not the weekly one.
 The events come from `cockpit-helper`, which the bar runs every few seconds.
 So they need at least one zellij session with the cockpit bar.
+A window that resets early, before the time it gave, is caught too: the first reading of the new window ends the old one, also at 0%.
 A reset found more than an hour late, for example after the computer slept, sends nothing.
-A window that resets early, before the time it gave, is caught too: the first reading of the new window ends the old one.
+This holds for an early reset too.
+Each event is sent at most once.
+If the hook fails, the event is not sent again: the failure goes to `alerts.log`.
 
 ### How the hook runs
 
