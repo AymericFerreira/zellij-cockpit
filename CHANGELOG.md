@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.4.0](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.3.1...v1.4.0) (2026-12-18)
+
+
+### Features
+
+* **alert:** tell the notify hook when usage gets close to the limit ([#65](https://github.com/AymericFerreira/zellij-cockpit/issues/65)) ([f165be9](https://github.com/AymericFerreira/zellij-cockpit/commit/f165be98f5ca87e445ff103e0857d8cfbb52a156))
+* **tree:** open a PR's map page with m ([#63](https://github.com/AymericFerreira/zellij-cockpit/issues/63)) ([b1b5740](https://github.com/AymericFerreira/zellij-cockpit/commit/b1b5740a0490815472b2d88e4c4ab2b38b6351be))
+
+
+### Bug Fixes
+
+* **tree:** check Write, Edit and plan dialogs, and cut a name rule only beside a panel ([#67](https://github.com/AymericFerreira/zellij-cockpit/issues/67)) ([2a6b359](https://github.com/AymericFerreira/zellij-cockpit/commit/2a6b359f266bc302fdec8019eb9ff2c393e45e3c))
+* **tree:** find the question when the session name is under the dialog ([#64](https://github.com/AymericFerreira/zellij-cockpit/issues/64)) ([042be56](https://github.com/AymericFerreira/zellij-cockpit/commit/042be56454de1065dbc07e137145111e2ea4e24e))
+* **tree:** take a cut name rule over the prompt only when it reaches the panel ([#68](https://github.com/AymericFerreira/zellij-cockpit/issues/68)) ([0f5d865](https://github.com/AymericFerreira/zellij-cockpit/commit/0f5d865dab1dd27f3fafa7c568e11867c76897ba))
+
 ## [1.3.1](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.3.0...v1.3.1) (2026-12-17)
 
 
