@@ -260,7 +260,9 @@ def resume_conversation(w: World) -> None:
 
 @scenario
 def answer_dialog(w: World) -> None:
-    """`→` shows the permission question; a digit answers it in the pane."""
+    """`→` shows the permission question; a digit answers it in the pane.
+
+    The session has no name, so the cancel line is the last line."""
     office(w)
     w.start()
     w.select("Rate limit")
@@ -285,18 +287,38 @@ def answer_dialog(w: World) -> None:
     )
 
 
+def input_box_is_cut(w: World) -> None:
+    """After the answer, the named session draws its input box again. The
+    preview leaves it out: the rule with the name, the prompt and the status
+    lines."""
+    screen = w.wait_screen("● Working…")
+    check("fake status line" not in screen, "the preview shows the status lines")
+    check("Rate limiter work ─" not in screen, "the preview shows the rule with the name")
+
+
 @scenario
 def answer_dialog_beside_a_panel(w: World) -> None:
     """`→` answers a dialog that has Claude Code's `/diff` side panel beside it.
 
-    The panel draws a `│` at the end of every row. The preview leaves it out."""
+    The panel draws a `│` at the end of every row. The preview leaves it out.
+    The session has a name, so a rule with it sits under the dialog, and
+    over the input box once the dialog is gone. The rule stops at the panel.
+    It is wider than the preview, and keeps to one row there."""
     office(w)
     rate = next(a for t in w.tabs for a in t.agents if a.scene.title == RATE)
     rate.scene.panel = "No changes this session"
+    rate.scene.name = "Rate limiter work"
     w.start()
     w.select("Rate limit")
     w.wait_match(r"copperfox-api · copperfox-api · → answer")
-    check("No changes this session" not in w.screen(), "the preview shows the panel")
+    # The title is on the top row and the rule near the bottom: zellij can
+    # draw the title before the rest of the preview. Wait for the rule.
+    def named_rule() -> str | None:
+        screen = w.screen()
+        return screen if re.search(r"─ Rate limiter work ─", screen) else None
+
+    screen = w.wait(named_rule, 10, "the rule with the session's name on one row")
+    check("No changes this session" not in screen, "the preview shows the panel")
     w.keys("Right")
     screen = w.wait_screen("↑↓ choose · enter or 1-9 answer · ← back")
     check("Do you want to proceed?" in screen, "the question is not shown")
@@ -308,6 +330,7 @@ def answer_dialog_beside_a_panel(w: World) -> None:
         "the fake claude to get choice 1",
     )
     w.wait_screen('answered "Yes"')
+    input_box_is_cut(w)
 
 
 def flat(screen: str) -> str:
@@ -619,8 +642,14 @@ def open_ready_shortcut(w: World) -> None:
     """Alt r, as cockpit-setup binds it, opens the PR ready to merge.
 
     None: the popup says so. One: it opens, and the popup closes. Several:
-    the popup lists only the ready PRs, and `o` opens the selected one."""
+    the popup lists only the ready PRs, and `o` opens the selected one.
+    `m` opens its map page there, and the popup stays."""
     office(w)
+    settings = w.config / "zellij-cockpit"
+    settings.mkdir(parents=True, exist_ok=True)
+    (settings / "config.kdl").write_text(
+        'map_url "http://localhost:8080/map/{repo}/{number}"\n'
+    )
     # A narrow terminal: the popup is only 72 columns wide.
     w.size = (80, 30)
     plugins = w.home / ".config" / "zellij" / "plugins"
@@ -690,13 +719,110 @@ def open_ready_shortcut(w: World) -> None:
     for want in ["PR #482 CI✓ ✓ready", "PR #57 CI✓ ✓ready"]:
         check(want in screen, f"{want!r} is not in the popup:\n{screen}")
     check("PR #131" not in screen, f"a PR that is not ready shows:\n{screen}")
+    # `m` opens the map page of the selected PR, and the popup stays.
+    w.type("m")
+    want = "http://localhost:8080/map/copperfox-api/482"
+    w.wait(lambda: len(opened(w)) == 2, 10, "the map to open")
+    check(opened(w)[-1] == want, f"m opened {opened(w)[-1]}, not {want}")
+    w.wait_screen(f"opened {want}")
+    check(popup(), "the popup closed once the map opened")
     w.type("o")
-    w.wait(lambda: len(opened(w)) == 2, 10, "the selected PR to open")
+    w.wait(lambda: len(opened(w)) == 3, 10, "the selected PR to open")
     check(
         opened(w)[-1] == pr_url("copperfox-api", 482),
         f"o opened {opened(w)[-1]}, not #482",
     )
     w.wait(lambda: not popup(), 10, "the popup to close once the PR opened")
+
+
+def select_pr(w: World, title: str, url: str) -> None:
+    """Select the PR row under the pane `title`. `y` copies the selected
+    PR's link, so its footer shows that the PR row is the one selected."""
+    w.select(title)
+    # The filter keeps one pane: its PR row is the last row.
+    w.type("G")
+    w.type("y")
+    w.wait_screen(f"copied {url}")
+
+
+@scenario
+def map_key(w: World) -> None:
+    """With `map_url` set, `m` opens the map page of the selected PR, where
+    `o` opens the PR. A repo not in `map_repos` gets no map."""
+    office(w)
+    settings = w.config / "zellij-cockpit"
+    settings.mkdir(parents=True, exist_ok=True)
+    (settings / "config.kdl").write_text(
+        'map_url "http://localhost:8080/map/{owner}/{repo}/{number}?pr={url}"\n'
+        'map_repos "fernlight-labs/copperfox-api"\n'
+    )
+    w.start()
+    w.wait_screen("o open PR · m map")
+    w.pr_answer(482, ci="PENDING")
+    w.pr_answer(131, ci="FAILURE")
+    tag(w, RETRY, "copperfox-api", 482)
+    tag(w, DARK, "mossgate-web", 131)
+    check_now(w)
+    w.wait_screen("PR #131 CI✗", 15)
+
+    select_pr(w, "Retry uploads", pr_url("copperfox-api", 482))
+    w.type("m")
+    want = (
+        "http://localhost:8080/map/fernlight-labs/copperfox-api/482"
+        "?pr=https%3A%2F%2Fgithub.com%2Ffernlight-labs%2Fcopperfox-api%2Fpull%2F482"
+    )
+    w.wait(lambda: len(opened(w)) == 1, 10, "the map to open")
+    check(opened(w) == [want], f"m opened {opened(w)}, not {want}")
+    w.wait_screen(f"opened {want}")
+
+    w.clear_filter()
+    select_pr(w, "Dark mode", pr_url("mossgate-web", 131))
+    w.type("m")
+    w.wait_screen("no map for fernlight-labs/mossgate-web")
+    check(opened(w) == [want], f"m opened a map it has none of: {opened(w)}")
+
+
+@scenario
+def map_key_off(w: World) -> None:
+    """Without `map_url`, `m` does nothing, and the footer has no `m`."""
+    office(w)
+    w.start()
+    screen = w.wait_screen("o open PR")
+    check("m map" not in screen, f"the footer offers m without a map:\n{screen}")
+    w.pr_answer(482, ci="PENDING")
+    tag(w, RETRY, "copperfox-api", 482)
+    check_now(w)
+    w.wait_screen("PR #482 CI…", 15)
+    url = pr_url("copperfox-api", 482)
+    select_pr(w, "Retry uploads", url)
+    # The tree reads keys in order: once `o` opened the PR, `m` had its turn.
+    w.type("m")
+    w.type("o")
+    w.wait(lambda: len(opened(w)) == 1, 10, "o to open the PR")
+    check(opened(w) == [url], f"m opened something: {opened(w)}")
+
+
+@scenario
+def map_key_wrong_setting(w: World) -> None:
+    """A wrong `map_url` shows in the footer, and `m` stays off. The first
+    key clears the footer, so `m` says it again."""
+    office(w)
+    settings = w.config / "zellij-cockpit"
+    settings.mkdir(parents=True, exist_ok=True)
+    (settings / "config.kdl").write_text('map_url "ftp://localhost/{number}"\n')
+    why = "config.kdl: map_url must be a plain http or https link"
+    w.start()
+    screen = w.wait_screen(why)
+    check("m map" not in screen, f"the footer offers m with a wrong map_url:\n{screen}")
+    w.pr_answer(482, ci="PENDING")
+    tag(w, RETRY, "copperfox-api", 482)
+    check_now(w)
+    w.wait_screen("PR #482 CI…", 15)
+    # Selecting the PR row clears the footer.
+    select_pr(w, "Retry uploads", pr_url("copperfox-api", 482))
+    w.type("m")
+    w.wait_screen(why)
+    check(opened(w) == [], f"m opened something with a wrong map_url: {opened(w)}")
 
 
 @scenario

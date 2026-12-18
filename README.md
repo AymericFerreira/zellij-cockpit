@@ -157,6 +157,8 @@ On a narrow window, the preview goes under the tree.
 
 When the selected pane waits on a numbered choice, such as Claude Code's permission prompt, the preview title shows `→ answer`.
 Press `→` to see the question and its choices, pick one with `↑` `↓` and `Enter`, or press its number.
+The tree does not answer the question forms of Claude Code's AskUserQuestion tool yet.
+For a form, `→` says "this pane does not wait on a choice".
 The tree reads the pane again right before it presses the key, and presses it only if the same question is still on screen.
 Then it waits up to 5 seconds for the question to go away, and says what happened.
 zellij cannot read a pane and press a key in one step, so a new question that appears in the few milliseconds between that last read and the key press could still get it.
@@ -189,6 +191,7 @@ It refreshes every 2 seconds. Keys:
 | `Enter` | jump to the pane: zellij switches to its tab, and to its session if needed |
 | `o` | open the selected PR in a browser, and copy its link: on your Mac when you are attached from it over SSH, on this computer otherwise |
 | `O` | open the next PR that is ready to merge, without moving to it, see below |
+| `m` | open the selected PR's map page, where `o` opens the PR. Only when you set `map_url`, see [Map page of a PR](#map-page-of-a-pr) |
 | `y` | copy the selected PR's link |
 | `x` | close the selected pane, after you press `y` to confirm; on a PR row, its pane. This stops the agent in it. The footer says when its tab or session closes too. Any other key keeps the pane |
 | `p` | show or hide the preview |
@@ -351,6 +354,44 @@ bind "Alt r" {
     }
 }
 ```
+
+### Map page of a PR
+
+You may run a tool of your own that shows a page about a PR, for example a picture of what it changes.
+`m` opens that page for the selected PR, in the browser where `o` opens the PR.
+It is off until you set `map_url` in `~/.config/zellij-cockpit/config.kdl` (or `$XDG_CONFIG_HOME/zellij-cockpit/config.kdl`):
+
+```kdl
+map_url "http://localhost:8080/map/{repo}/{number}"
+// Optional: only these repos have a map page.
+map_repos "acme/widgets" "acme/gears"
+```
+
+`map_url` is the link to open, with these placeholders:
+
+| Placeholder | Becomes |
+|-------------|---------|
+| `{owner}` | the owner of the PR's repo, such as `acme` |
+| `{repo}` | the repo name, such as `widgets` |
+| `{number}` | the PR number, such as `42` |
+| `{url}` | the PR's link, encoded to fit in a query, such as `?pr={url}` |
+
+cockpit encodes each value, so a strange repo name cannot change the link.
+The link must be a plain http or https link.
+
+`map_repos` is optional.
+When you set it, `m` works only on the PRs of these repos, and says `no map for <owner>/<repo>` on the others.
+These are GitHub repos: a PR on another host, such as GitHub Enterprise, gets no map then.
+Without it, `m` works on every PR.
+Case does not matter.
+
+Without `map_url`, `m` does nothing, and the footer does not show it.
+The tree reads the file when it starts.
+If the file is wrong, the footer says why, and `m` stays off.
+
+cockpit never loads the page itself: it only gives the link to the browser.
+Over SSH, the page opens on your Mac, like a PR, so there `localhost` is the Mac.
+In the view of `--open-ready`, `m` keeps the floating pane open, so you can still open the PR with `o`.
 
 ### JSON for scripts
 
@@ -1048,6 +1089,8 @@ The parts worth knowing about:
   Tests check each event, the changes that send nothing, the first check of a PR, and the exact JSON.
 - **`src/alert.rs`** decides when a [usage alert](#usage-alerts) is due.
   Tests check each level, once per window, a new window, a reset, the setting, and the exact JSON.
+- **`src/map.rs`** builds the link of the [map page](#map-page-of-a-pr) from `config.kdl`.
+  Tests check each placeholder, the encoding of strange names, `map_repos`, and the message for each wrong setting.
 - **`src/export.rs`** builds the JSON of [`cockpit-tree --json`](#json-for-scripts).
   A test checks the whole JSON of a fixed tree.
   Another reads back the badges that `pr::summarize` makes, so the two cannot drift apart.
@@ -1198,6 +1241,8 @@ release-please writes `CHANGELOG.md`, so do not edit it by hand.
 To see the release files before a release, run `just dist`: it builds them into `dist/`.
 
 ## Configuration
+
+`cockpit-tree` has its own settings file, see [Map page of a PR](#map-page-of-a-pr).
 
 Optional keys in the plugin block (see `assets/layout.kdl`):
 

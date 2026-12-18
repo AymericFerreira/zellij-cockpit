@@ -1,0 +1,16 @@
+❯ Is the branch ready?
+
+● Yes. The tests pass, and the branch is ready for review.
+
+  You can merge it when its CI is green.
+
+✻ Cooked for 29s · done 4:24 PM · 1 shell still running
+
+※ recap: We are making the demo project boot fast. The branch is ready for review once its CI
+  is green. (turn off recaps in /config)
+                                                                                                                       Update available · run mise upgrade claude
+─────────────────────────────────────────────────────────────────────────────────────────────────────────── Demo session about the clock and the network (Branch) ─
+❯ 
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  user@host: demo-project [Opus 5.5]
+  ⏵⏵ auto mode on · 1 shell · ↓ to manage
