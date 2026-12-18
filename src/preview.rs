@@ -161,8 +161,9 @@ fn input_box_start(lines: &[String], panel: Option<usize>) -> Option<usize> {
         .rev()
         .find(|&i| {
             let above = &lines[i - 1];
-            let cut_by_panel =
-                panel.is_some_and(|column| str_width(above.trim_end()) + 1 >= column);
+            // The real rule ends right at the divider, with no space before
+            // it (src/testdata/dialog-beside-diff-panel.txt), so ask for that.
+            let cut_by_panel = panel.is_some_and(|column| str_width(above.trim_end()) >= column);
             let named = is_named_rule(above) || (cut_by_panel && is_end_cut_named_rule(above));
             prompt(&lines[i]) && (is_rule(above) || named) && closed(i)
         })
@@ -1185,6 +1186,32 @@ mod tests {
     /// A heading in the output stops before it.
     #[test]
     fn a_heading_beside_a_panel_does_not_top_the_input_box() {
+        // A heading one column short of the divider is not cut by the panel.
+        let short = format!("{:─<39}", "──────────── Notes ");
+        let rows = [
+            "● Done.",
+            short.as_str(),
+            "❯ next step",
+            "──────────────────────────────",
+            "  more",
+            "",
+            "",
+            "",
+            "",
+            "",
+        ];
+        let dump: String = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format!("{r:<40}│{}\n", if i == 0 { "No changes" } else { "" }))
+            .collect();
+        assert_eq!(
+            screen_lines(&dump),
+            lines(&format!(
+                "● Done.\n{short}\n❯ next step\n──────────────────────────────\n  more"
+            ))
+        );
+
         let rows = [
             "● Done.",
             "──────────── Notes",
