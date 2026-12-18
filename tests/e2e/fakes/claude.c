@@ -3,7 +3,8 @@
 // The binary is named `claude`, so /proc and zellij see `claude`, like the
 // real one. It never talks to the network. It:
 //   - registers in $HOME/.claude/sessions/<pid>.json, like Claude Code does,
-//   - appends one line per start and per answer to $FAKE_CLAUDE_LOG,
+//   - appends one line per start, per answer, and per other key typed
+//     into it, to $FAKE_CLAUDE_LOG,
 //   - plays a scene: a title, a state for zellij (OSC 7501), subagents,
 //     some lines of text, and maybe a permission dialog,
 //   - on SIGUSR1, plays a cue: $FAKE_CLAUDE_CUES/<session>, a short scene
@@ -446,6 +447,12 @@ int main(int argc, char **argv) {
             kind[0] = 0;
             snprintf(msg, sizeof msg, "Running the command");
             draw();
+        } else {
+            // Any other key, as hex: a test can check that nothing typed
+            // into this pane.
+            char hex[8];
+            snprintf(hex, sizeof hex, "%02x", (unsigned char)c);
+            logf_line("typed %s%s", hex, "");
         }
     }
 }

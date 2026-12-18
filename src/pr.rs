@@ -510,6 +510,49 @@ pub fn config_dir_in(
     Some(base.join("zellij-cockpit"))
 }
 
+/// A notify hook that runs longer is killed, with all it started.
+pub const NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The notify hook to run. None when there is no hook file. An error when
+/// the file is there but cannot run, for the log.
+pub fn ready_notify_hook() -> Result<Option<PathBuf>, String> {
+    let Some(hook) = notify_hook() else {
+        return Ok(None);
+    };
+    let Ok(meta) = fs::metadata(&hook) else {
+        return Ok(None);
+    };
+    if !is_executable(&meta) {
+        return Err(format!(
+            "{} is not an executable file, not running it",
+            hook.display()
+        ));
+    }
+    Ok(Some(hook))
+}
+
+/// Run `hook` once, with `json` on its stdin. It runs outside any pane: the
+/// zellij variables of the caller would name the wrong pane, so they are
+/// removed. After `NOTIFY_TIMEOUT` it is killed, with all it started.
+/// `cockpit-pr` and `cockpit-helper` both send their events this way.
+pub fn run_notify_hook(hook: &Path, json: String) -> Result<(), String> {
+    let mut command = std::process::Command::new(hook);
+    for var in ["ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"] {
+        command.env_remove(var);
+    }
+    crate::process::run_command(command, Some(json.into_bytes()), NOTIFY_TIMEOUT).map(|_| ())
+}
+
+fn is_executable(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    meta.is_file()
+}
+
 /// True if a shell command runs `gh pr create`.
 ///
 /// The words must be at a command position: at the start of the command, or
