@@ -694,6 +694,8 @@ fn stopped_panes(provider: Provider) -> (Vec<alert::StoppedPane>, bool) {
     const TIMEOUT: Duration = Duration::from_secs(5);
     let sessions = match process::run("zellij", &["list-sessions", "--no-formatting"], TIMEOUT) {
         Ok(list) => alert::running_sessions(&list),
+        // zellij fails when no session exists at all: then no pane is missed.
+        Err(e) if e.contains("No active zellij sessions") => return (Vec::new(), true),
         Err(e) => {
             alert_log(&format!("cannot list the zellij sessions: {e}"));
             return (Vec::new(), false);
