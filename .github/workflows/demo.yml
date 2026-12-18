@@ -50,6 +50,8 @@ jobs:
             demo/out/clips/
             demo/out/zellij-cockpit-features.mp4
           if-no-files-found: ignore
+          # A rerun of the job uploads the same name again.
+          overwrite: true
 
       - name: Attach the video to the release
         if: inputs.tag != ''
@@ -169,3 +171,5 @@ jobs:
           name: demo-clips-${{ matrix.shard }}
           path: demo/out/clips/
           if-no-files-found: ignore
+          # A rerun of one shard uploads the same name again.
+          overwrite: true
