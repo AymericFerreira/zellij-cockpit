@@ -459,6 +459,8 @@ struct App {
     /// `map_url` from config.kdl: `m` opens the PR's map page. None: `m`
     /// does nothing, and the footer leaves it out.
     map: Option<Map>,
+    /// How many keys were pressed so far.
+    keys: u64,
     /// Why config.kdl could not be read. `m` says it again, since the first
     /// key clears the footer.
     map_error: Option<String>,
@@ -513,8 +515,12 @@ enum Done {
         worked: bool,
         message: String,
     },
-    /// A PR's map page opened in a browser, or why not.
-    Map(String),
+    /// A PR's map page opened in a browser, or why not. `asked`: the
+    /// number of keys pressed when `m` asked for it, see `App::keys`.
+    Map {
+        asked: u64,
+        message: String,
+    },
     Answer(String),
     /// A new tab opened, or why not.
     Tab {
@@ -664,7 +670,7 @@ impl App {
                         self.message = Some(message);
                     }
                     // The popup stays: you may still want to open the PR.
-                    Done::Map(message) => self.message = Some(message),
+                    Done::Map { asked, message } => self.map_done(asked, message),
                     Done::Answer(message) => {
                         // Answered or not, the question you saw is gone or
                         // out of date: read the pane again now, and show it.
@@ -723,6 +729,7 @@ impl App {
                     continue;
                 }
                 self.message = None;
+                self.keys += 1;
                 // Only `y` closes. Any other key keeps the pane.
                 if let Some(closing) = self.closing.take() {
                     if key.code == KeyCode::Char('y') {
@@ -1240,14 +1247,24 @@ impl App {
             }
         };
         let done = done.clone();
+        let asked = self.keys;
         std::thread::spawn(move || {
             let message = match open_here_or_there(&url) {
                 Ok(None) => format!("opened {url}"),
                 Ok(Some(ip)) => format!("opened {url} on {ip}"),
                 Err(e) => format!("map: {e}"),
             };
-            let _ = done.send(Done::Map(message));
+            let _ = done.send(Done::Map { asked, message });
         });
+    }
+
+    /// What `m` asked for is done. `asked`: `keys` when `m` asked. A key
+    /// pressed since then may have put its own message in the footer: that
+    /// newer one stays.
+    fn map_done(&mut self, asked: u64, message: String) {
+        if asked == self.keys || self.message.is_none() {
+            self.message = Some(message);
+        }
     }
 
     /// `O`: open the next PR that is ready to merge, without moving to it.
@@ -2136,17 +2153,39 @@ fn open(url: &str) -> Result<(), String> {
         "xdg-open"
     };
     let mut command = std::process::Command::new(opener);
+    command.arg(url);
+    launch(command, OPENER_WAIT)
+}
+
+/// How long `open` waits for the opener to finish.
+const OPENER_WAIT: Duration = Duration::from_secs(10);
+
+/// Run `command` with no input or output, and wait for it, at most `wait`.
+/// A stuck opener must not hold the thread of `o` or `m` for ever.
+fn launch(mut command: std::process::Command, wait: Duration) -> Result<(), String> {
+    let opener = command.get_program().to_string_lossy().into_owned();
     command
-        .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    match command.status() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("{opener} {status}")),
-        Err(e) => Err(format!("{opener}: {e}")),
+    let mut child = command.spawn().map_err(|e| format!("{opener}: {e}"))?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("{opener} {status}")),
+            Ok(None) if Instant::now() >= deadline => {
+                // It may run the browser itself now, so it is not killed.
+                // A thread waits for its end, so it leaves no zombie.
+                std::thread::spawn(move || child.wait());
+                let secs = wait.as_secs_f64();
+                return Err(format!("{opener} still runs after {secs}s"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(format!("{opener}: {e}")),
+        }
     }
 }
 
@@ -2186,8 +2225,55 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{READY_HELPS, READY_HELPS_MAP, TREE_HELPS, TREE_HELPS_MAP, fit_help};
+    use super::{App, READY_HELPS, READY_HELPS_MAP, TREE_HELPS, TREE_HELPS_MAP, fit_help, launch};
     use ratatui::text::Line;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_stuck_opener_does_not_hold_the_tree() {
+        let start = Instant::now();
+        let mut sleep = Command::new("sleep");
+        sleep.arg("5");
+        assert_eq!(
+            launch(sleep, Duration::from_millis(200)),
+            Err("sleep still runs after 0.2s".to_owned())
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(launch(Command::new("true"), Duration::from_secs(5)), Ok(()));
+        let failed = launch(Command::new("false"), Duration::from_secs(5)).unwrap_err();
+        assert!(failed.starts_with("false exit status: 1"), "{failed}");
+    }
+
+    #[test]
+    fn a_late_map_result_keeps_a_newer_message() {
+        let mut app = App {
+            keys: 1,
+            message: Some("copied the link".to_owned()),
+            ..App::default()
+        };
+        // `m` was asked at key 0: a key came since, with its own message.
+        app.map_done(0, "opened http://localhost:8080/map/w/1".to_owned());
+        assert_eq!(app.message.as_deref(), Some("copied the link"));
+        // A key came since, but the footer is empty: the result shows.
+        app.message = None;
+        app.map_done(0, "opened http://localhost:8080/map/w/1".to_owned());
+        assert_eq!(
+            app.message.as_deref(),
+            Some("opened http://localhost:8080/map/w/1")
+        );
+        // No key since: the result shows, whatever the footer says.
+        app.message = Some("still reading the zellij sessions".to_owned());
+        app.map_done(1, "map: cannot open it: xdg-open exit status: 3".to_owned());
+        assert_eq!(
+            app.message.as_deref(),
+            Some("map: cannot open it: xdg-open exit status: 3")
+        );
+    }
 
     #[test]
     fn a_short_help_fits_a_popup_in_80_columns() {

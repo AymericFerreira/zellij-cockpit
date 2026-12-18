@@ -92,7 +92,7 @@ impl Map {
         };
         // Try it on a made-up PR, so a wrong link shows at start, not on `m`.
         let sample = fill(&template, |key| value(key, "owner", "repo", 1, "https://x"))?;
-        if crate::link::safe_url(&sample).is_none() {
+        if !plain_link(&sample) {
             return Err("map_url must be a plain http or https link".to_owned());
         }
         Ok(Some(Map { template, repos }))
@@ -121,10 +121,44 @@ impl Map {
         let url = fill(&self.template, |key| {
             value(key, owner, repo, pr.number, &pr.url)
         })?;
-        crate::link::safe_url(&url)
-            .map(str::to_owned)
-            .ok_or_else(|| "the map link is not a plain http or https link".to_owned())
+        if !plain_link(&url) {
+            return Err("the map link is not a plain http or https link".to_owned());
+        }
+        Ok(url)
     }
+}
+
+/// `url` is an http or https link with a host, and a port of digits if it
+/// has one. Only printable ASCII, without quotes: the link goes to the shell
+/// of `ssh <ip> open <url>`, in single quotes, and to the browser. Unlike
+/// `link::safe_url`, a `;` is fine: the map link never goes in an OSC 8
+/// sequence, where zellij would cut it there.
+fn plain_link(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let bytes_ok = url
+        .bytes()
+        .all(|b| matches!(b, 0x21..=0x7e) && !b"'\"`".contains(&b));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // `[::1]:8080`: the port comes after the `]` of an IPv6 address.
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((addr, tail)) => (addr, tail.strip_prefix(':')),
+            None => return false,
+        },
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let port_ok = port.is_none_or(|p| {
+        p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0)
+    });
+    bytes_ok && !host.is_empty() && port_ok
 }
 
 /// The text a placeholder stands for, encoded for a URL. None: no such
@@ -220,6 +254,30 @@ mod tests {
         // `..` would walk up the path of the tool's page.
         assert!(m.url("https://github.com/acme/../pull/7").is_err());
         assert!(m.url("https://github.com/./widgets/pull/7").is_err());
+    }
+
+    #[test]
+    fn keeps_a_semicolon_and_checks_the_port() {
+        // A `;` is fine in a link for the browser. Only an OSC 8 link on
+        // screen cannot hold one, and the map link never goes there.
+        let m = map(r#"map_url "http://localhost:8080/map;v=2/{number}""#);
+        assert_eq!(m.url(PR).unwrap(), "http://localhost:8080/map;v=2/42");
+        let m = map(r#"map_url "http://[::1]:8080/{number}""#);
+        assert_eq!(m.url(PR).unwrap(), "http://[::1]:8080/42");
+        let wrong = |text: &str| Map::parse(text).unwrap_err();
+        let plain = "map_url must be a plain http or https link";
+        assert_eq!(wrong(r#"map_url "http://localhost:bad/{number}""#), plain);
+        assert_eq!(wrong(r#"map_url "http://localhost:/{number}""#), plain);
+        assert_eq!(
+            wrong(r#"map_url "http://localhost:123456/{number}""#),
+            plain
+        );
+        assert_eq!(wrong(r#"map_url "http://[::1]:x/{number}""#), plain);
+        assert_eq!(wrong(r#"map_url "http://localhost:+80/{number}""#), plain);
+        // Quotes stay out, for the shell of `ssh <ip> open <url>`.
+        assert_eq!(wrong(r#"map_url "http://localhost/'{number}""#), plain);
+        assert_eq!(wrong(r#"map_url "http://localhost/\"{number}""#), plain);
+        assert_eq!(wrong(r#"map_url "http://localhost/`{number}""#), plain);
     }
 
     #[test]

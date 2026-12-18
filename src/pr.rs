@@ -486,7 +486,8 @@ pub fn notify_hook_in(
 }
 
 /// cockpit's own config folder: `$XDG_CONFIG_HOME/zellij-cockpit`, else
-/// `$HOME/.config/zellij-cockpit`. None when neither is set.
+/// `$HOME/.config/zellij-cockpit`. None when neither is set. A relative
+/// `XDG_CONFIG_HOME` counts as unset, as the XDG spec says.
 pub fn config_dir() -> Option<PathBuf> {
     config_dir_in(
         std::env::var_os("XDG_CONFIG_HOME"),
@@ -500,8 +501,8 @@ pub fn config_dir_in(
     home: Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
     let base = config_home
-        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .filter(|v| v.is_absolute())
         .or_else(|| {
             home.filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".config"))
@@ -1987,6 +1988,20 @@ mod tests {
             Some(PathBuf::from("/home/me/.config/zellij-cockpit/notify"))
         );
         assert_eq!(notify_hook_in(None, None), None);
+    }
+
+    #[test]
+    fn a_relative_xdg_config_home_counts_as_unset() {
+        // The XDG spec: a relative path in XDG_CONFIG_HOME is ignored.
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(
+            config_dir_in(os("cfg"), os("/home/me")),
+            Some(PathBuf::from("/home/me/.config/zellij-cockpit"))
+        );
+        assert_eq!(
+            notify_hook_in(os("./cfg"), os("/home/me")),
+            Some(PathBuf::from("/home/me/.config/zellij-cockpit/notify"))
+        );
     }
 
     #[test]
