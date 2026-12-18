@@ -139,6 +139,36 @@ impl DisplayConfig {
     }
 }
 
+/// The usage alert levels when `usage_alerts` is not set, in percent.
+pub const DEFAULT_ALERT_LEVELS: &[u32] = &[80, 95];
+
+/// The usage alert levels: percentages, separated by commas or spaces.
+/// Values outside 1..=100 and words are dropped. Empty turns the alerts off.
+pub fn parse_alert_levels(text: &str) -> Vec<u32> {
+    let mut levels: Vec<u32> = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter_map(|v| v.trim_end_matches('%').parse().ok())
+        .filter(|v| (1..=100).contains(v))
+        .collect();
+    levels.sort_unstable();
+    levels.dedup();
+    levels
+}
+
+/// The `--alerts=` flag for `cockpit-helper`, from the `usage_alerts` key,
+/// or `DEFAULT_ALERT_LEVELS` when it is not set. Always given: a helper
+/// without it sends no alert, so a helper run by hand never sends one.
+/// Built from the parsed numbers, never from the raw text, since it goes
+/// into a shell command.
+pub fn helper_alerts_flag(config: &BTreeMap<String, String>) -> String {
+    let levels = match config.get("usage_alerts") {
+        Some(text) => parse_alert_levels(text),
+        None => DEFAULT_ALERT_LEVELS.to_vec(),
+    };
+    let levels: Vec<String> = levels.iter().map(u32::to_string).collect();
+    format!(" --alerts={}", levels.join(","))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Glyphs {
     pub working: String,
@@ -345,6 +375,32 @@ mod tests {
         ]));
         assert!(!cfg.show_swap);
         assert!(!cfg.show_pressure);
+    }
+
+    #[test]
+    fn usage_alert_levels_reach_the_helper_as_numbers() {
+        assert_eq!(helper_alerts_flag(&map(&[])), " --alerts=80,95");
+        assert_eq!(
+            helper_alerts_flag(&map(&[("usage_alerts", "95, 80")])),
+            " --alerts=80,95"
+        );
+        // Off, and text that could break the shell command, give no level.
+        assert_eq!(
+            helper_alerts_flag(&map(&[("usage_alerts", "")])),
+            " --alerts="
+        );
+        assert_eq!(
+            helper_alerts_flag(&map(&[("usage_alerts", "90, $(reboot); x")])),
+            " --alerts=90"
+        );
+    }
+
+    #[test]
+    fn the_alert_levels_setting() {
+        assert_eq!(parse_alert_levels("80,95"), [80, 95]);
+        assert_eq!(parse_alert_levels(" 95, 50 80% 80 "), [50, 80, 95]);
+        assert!(parse_alert_levels("0, 101, abc").is_empty());
+        assert!(parse_alert_levels("").is_empty());
     }
 
     #[test]

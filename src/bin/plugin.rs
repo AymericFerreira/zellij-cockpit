@@ -67,7 +67,9 @@ impl ZellijPlugin for State {
         // `live "false"` has to reach the helper: it is the helper, not the
         // plugin, that reads credentials and talks to the network.
         let offline = if self.display.live { "" } else { " --no-live" };
-        self.helper_cmd = format!("exec \"{helper_path}\"{offline}");
+        // The usage alert levels too: the helper sends the alerts.
+        let alerts = zellij_cockpit::config::helper_alerts_flag(&configuration);
+        self.helper_cmd = format!("exec \"{helper_path}\"{offline}{alerts}");
 
         // RunCommands: spawn the helper. ReadApplicationState: receive
         // TabUpdate/PaneUpdate and the command events (without it we never

@@ -25,6 +25,7 @@ layout {
                 // live "true"    // ask Anthropic for the real 5h quota (default true).
                                   // "false" keeps the helper fully offline: no credentials read, no
                                   // network, and the window falls back to a time-elapsed estimate.
+                // usage_alerts "80,95" // used shares (%) that run the notify hook (default 80,95; "" = off)
                 // ascii "false"  // true uses ~ / ! / + / x attention glyphs
                 // glyph_waiting "!"
                 // window_crit "80"

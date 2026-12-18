@@ -40,8 +40,6 @@ const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the watcher sleeps between two refreshes.
 const WATCH_EVERY: Duration = Duration::from_secs(20);
-/// A notify hook that runs longer is killed, with all it started.
-const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
@@ -576,32 +574,25 @@ fn notify(notices: Vec<pr::Notice>) -> Vec<JoinHandle<()>> {
     if notices.is_empty() {
         return Vec::new();
     }
-    let Some(hook) = pr::notify_hook() else {
-        return Vec::new();
+    let hook = match pr::ready_notify_hook() {
+        Ok(Some(hook)) => hook,
+        Ok(None) => return Vec::new(),
+        Err(e) => {
+            log(&e);
+            return Vec::new();
+        }
     };
-    let Ok(meta) = fs::metadata(&hook) else {
-        return Vec::new();
-    };
-    if !is_executable(&meta) {
-        log(&format!(
-            "{} is not an executable file, not running it",
-            hook.display()
-        ));
-        return Vec::new();
-    }
     let mut threads = Vec::new();
     for notice in notices {
         let Ok(json) = serde_json::to_string(&notice) else {
             continue;
         };
-        let mut command = Command::new(&hook);
-        // The watcher keeps the variables of the pane that started it, which
-        // is likely not this PR's pane. The JSON says which pane it is.
-        for var in ["ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"] {
-            command.env_remove(var);
-        }
+        // The watcher keeps the zellij variables of the pane that started it,
+        // likely not this PR's pane: `run_notify_hook` removes them, and the
+        // JSON says which pane it is.
+        let hook = hook.clone();
         let spawned = std::thread::Builder::new().spawn(move || {
-            if let Err(e) = process::run_command(command, Some(json.into_bytes()), NOTIFY_TIMEOUT) {
+            if let Err(e) = pr::run_notify_hook(&hook, json) {
                 log(&format!(
                     "notify hook failed for {} {}: {}",
                     notice.event,
@@ -616,16 +607,6 @@ fn notify(notices: Vec<pr::Notice>) -> Vec<JoinHandle<()>> {
         }
     }
     threads
-}
-
-fn is_executable(meta: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    meta.is_file()
 }
 
 /// The first line of `text`, cut to `max` characters, for the log.

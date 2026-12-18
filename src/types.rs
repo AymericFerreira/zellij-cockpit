@@ -63,4 +63,7 @@ pub struct ProviderUsage {
     /// depends on the plan: 5 hours, or 30 days on the free plan. 0 when not
     /// known (an older helper): the bar then assumes 5 hours.
     pub block_window_min: f64,
+    /// When the window resets, as Unix time. Set only with real quota
+    /// (`block_is_quota`). 0 when not known.
+    pub block_resets_at: i64,
 }
