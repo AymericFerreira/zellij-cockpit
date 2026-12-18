@@ -1,12 +1,15 @@
 name: Demo video
 
-# Records every clip of demo/clips.txt with vhs, and joins them into one
-# video. See the "Feature video" part of the README.
+# Records every clip of demo/clips.txt with vhs. See the "Feature video"
+# part of the README.
 #
-# ci.yml calls it on pull requests: it only records, so a change that
-# breaks a clip fails the PR.
-# release.yml calls it with the new tag: it then attaches the video to the
-# release, and replaces the media branch, where the README GIFs live.
+# ci.yml calls it on pull requests, without a tag. The "clips" jobs record
+# the clips in 4 shards at once and do not join the video, so a change that
+# breaks a clip fails the PR. When the PR changes only docs that no clip
+# uses, the "changes" job says so, and the clips jobs are skipped.
+# release.yml calls it with the new tag. The "record" job then records every
+# clip, joins them into one video, attaches it to the release, and replaces
+# the media branch, where the README GIFs live.
 on:
   workflow_call:
     inputs:
@@ -19,48 +22,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A release: every clip in one job, then the video.
   record:
+    if: inputs.tag != ''
     runs-on: ubuntu-latest
     steps:
-      # An empty ref checks out what started the workflow.
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip1
-
-      - uses: Swatinem/rust-cache@v2
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-
-      # The fonts of demo/common/settings.tape and of the captions, so a clip
-      # recorded here looks like one recorded on a desktop.
-      - name: Install tmux, ffmpeg, jq and the fonts
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y tmux ffmpeg jq \
-            fonts-jetbrains-mono fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji
-
-      - uses: ./.github/actions/zellij
-
-      # vhs drives a headless Chrome. The runner has one.
-      - name: Install ttyd 1.7.7 and vhs 0.12.1
-        run: |
-          curl -fsSL -o /tmp/ttyd \
-            https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.x86_64
-          echo "8a217c968aba172e0dbf3f34447218dc015bc4d5e59bf51db2f2cd12b7be4f55  /tmp/ttyd" | sha256sum -c -
-          curl -fsSL -o /tmp/vhs.tar.gz \
-            https://github.com/charmbracelet/vhs/releases/download/v0.12.1/vhs_0.12.1_Linux_x86_64.tar.gz
-          echo "eb33787a5b1cebf91fe0b18bd231e2d71d36c1ff4babd99ddac1a6ab411efd10  /tmp/vhs.tar.gz" | sha256sum -c -
-          sudo mkdir -p /opt/vhs
-          sudo tar -xzf /tmp/vhs.tar.gz -C /opt/vhs --strip-components=1 vhs_0.12.1_Linux_x86_64/vhs
-          sudo install -m 0755 /tmp/ttyd /opt/vhs/ttyd
-          echo /opt/vhs >> "$GITHUB_PATH"
+      - uses: ./.github/actions/demo-tools
 
       - name: Record the clips and the video
         env:
@@ -69,7 +41,7 @@ jobs:
           VHS_NO_SANDBOX: "true"
         run: just video
 
-      # To look at a clip that failed, or at the video of a PR.
+      # To look at a clip that failed.
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -78,6 +50,8 @@ jobs:
             demo/out/clips/
             demo/out/zellij-cockpit-features.mp4
           if-no-files-found: ignore
+          # A rerun of the job uploads the same name again.
+          overwrite: true
 
       - name: Attach the video to the release
         if: inputs.tag != ''
@@ -107,3 +81,95 @@ jobs:
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -q -m "chore(demo): clips of $TAG"
           git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:media
+
+  # A pull request: decide if it records the clips. It skips them only when
+  # every file the PR changes is a Markdown file at the top of the repo, or
+  # LICENSE. No clip reads those. Any other file records the clips.
+  changes:
+    if: inputs.tag == ''
+    runs-on: ubuntu-latest
+    outputs:
+      clips: ${{ steps.diff.outputs.clips }}
+    steps:
+      # On a pull request this is the merge commit. Its first parent is the
+      # base branch, so the diff between them is what the PR changes.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # The 4 shards of the clips job must hold every clip of clips.txt
+      # exactly once, or a clip would never be recorded on a PR. --list
+      # needs no vhs, so this check is cheap.
+      - name: Check the shards hold every clip once
+        run: |
+          set -o pipefail
+          for i in 1 2 3 4; do
+            python3 demo/record.py --list --shard "$i/4" | sed '$d' | cut -d' ' -f1
+          done | sort > /tmp/shards.txt
+          grep -v -e '^#' -e '^[[:space:]]*$' demo/clips.txt | cut -d' ' -f1 | sort > /tmp/clips.txt
+          diff -u /tmp/clips.txt /tmp/shards.txt
+
+      - name: List the changed files
+        id: diff
+        run: |
+          clips=true
+          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            changed="$(git diff --name-only --no-renames HEAD^1 HEAD)"
+            printf 'Changed files:\n%s\n' "$changed"
+            if [ -n "$changed" ]; then
+              clips=false
+              while IFS= read -r file; do
+                case "$file" in
+                  */*) clips=true ;;
+                  *.md | LICENSE) ;;
+                  *) clips=true ;;
+                esac
+              done <<< "$changed"
+            fi
+          else
+            echo "HEAD is not a merge commit, so record the clips."
+          fi
+          echo "Record the clips: $clips"
+          echo "clips=$clips" >> "$GITHUB_OUTPUT"
+
+  # A pull request: the clips in 4 shards at once, without the video. The
+  # checks show as "demo / clips (1)" to "demo / clips (4)". `record.py
+  # --shard` splits the clips by time, so the shards end at about the same
+  # time, and every clip is in exactly one shard. To change the number of
+  # shards, change the list below and the loop of the shard check in the
+  # changes job.
+  # No `name:` with the shard in it: GitHub can show the raw expression
+  # on a skipped job.
+  clips:
+    needs: changes
+    if: needs.changes.outputs.clips == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      # A failed clip must not stop the other shards.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/demo-tools
+
+      - name: Record the clips of this shard
+        env:
+          ZELLIJ_BIN: /opt/zellij/zellij
+          # Chrome's sandbox needs user namespaces, which the runner limits.
+          VHS_NO_SANDBOX: "true"
+        run: python3 demo/record.py --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
+      # To look at a clip that failed, or at the GIFs of a PR.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: demo-clips-${{ matrix.shard }}
+          path: demo/out/clips/
+          if-no-files-found: ignore
+          # A rerun of one shard uploads the same name again.
+          overwrite: true

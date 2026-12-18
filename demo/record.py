@@ -3,6 +3,12 @@
 
     record.py              record every clip of clips.txt, then join them
     record.py NAME ...     record only these clips, without the join
+    record.py --shard I/N  record part I of N of the clips, without the join
+    record.py --list ...   only print the clips it would record
+
+CI records the clips of a pull request in 4 jobs at once, one shard each.
+`shards` splits the clips by the seconds each one takes, so the jobs end at
+about the same time. Every clip lands in exactly one shard.
 
 Each clip is one tape in demo/tapes/. clips.txt says which clips the video
 shows, and in which order. Everything else about a clip is in its tape:
@@ -293,6 +299,57 @@ def missing_glyphs(clips: list[Clip]) -> list[str]:
         if bad:
             found.append(f"{' '.join(bad)} in: {text}")
     return found
+
+
+# About how many seconds CI takes to record each clip, from the run of PR #68.
+# `shards` uses them to balance the jobs. A clip that is not here counts as
+# DEFAULT_SECONDS, so a new clip still lands in a shard. "basics" took 156 s
+# there, as the first clip of the run, with some one-time work in it. Every
+# shard pays that once, so 75 here is a guess for the clip alone.
+SECONDS = {
+    "basics": 75,
+    "attention": 102,
+    "usage": 70,
+    "pr-tags": 71,
+    "pr-tags-many": 63,
+    "ready": 105,
+    "notify": 79,
+    "restart": 51,
+    "tree": 74,
+    "filter": 70,
+    "answer": 70,
+    "answer-panel": 81,
+    "close": 61,
+    "new": 46,
+    "resume": 55,
+    "json": 66,
+    "setup": 69,
+}
+DEFAULT_SECONDS = 75
+
+
+def shards(names: list[str], count: int) -> list[list[str]]:
+    """Split the clips into `count` shards of about the same time. The
+    longest clip goes first, to the shard with the least time so far. Each
+    shard keeps the order of clips.txt."""
+    parts: list[list[str]] = [[] for _ in range(count)]
+    totals = [0] * count
+    longest_first = sorted(
+        range(len(names)), key=lambda i: (-SECONDS.get(names[i], DEFAULT_SECONDS), i)
+    )
+    for i in longest_first:
+        shard = min(range(count), key=lambda s: (totals[s], s))
+        parts[shard].append(i)
+        totals[shard] += SECONDS.get(names[i], DEFAULT_SECONDS)
+    return [[names[i] for i in sorted(part)] for part in parts]
+
+
+def parse_shard(text: str) -> tuple[int, int]:
+    """'2/4' gives (2, 4): the second of 4 shards."""
+    m = re.fullmatch(r"(\d+)/(\d+)", text)
+    if not m or not 1 <= int(m[1]) <= int(m[2]):
+        raise argparse.ArgumentTypeError(f"want I/N with 1 <= I <= N, not {text!r}")
+    return int(m[1]), int(m[2])
 
 
 def need_tools() -> None:
@@ -891,24 +948,59 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("names", nargs="*", help="record only these clips")
+    parser.add_argument(
+        "--shard",
+        type=parse_shard,
+        metavar="I/N",
+        help="record only part I of N of the clips, without the join",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="print the clips to record, with their seconds, and stop",
+    )
     args = parser.parse_args()
+    if args.shard and args.names:
+        parser.error("give clip names or --shard, not both")
     # One line per clip as it ends, also in a CI log.
     sys.stdout.reconfigure(line_buffering=True)
-    need_tools()
-    for family in [SANS, MONO]:
-        font(family)
-    clips = read_clips()
-    bad = missing_glyphs(clips)
-    if bad:
-        raise SystemExit(
-            f"{SANS} cannot draw these characters. Say them in words:\n  "
-            + "\n  ".join(bad)
-        )
+    every = read_clips()
+    stale = sorted(set(SECONDS) - {c.name for c in every})
+    if stale:
+        raise SystemExit(f"SECONDS names clips not in clips.txt: {stale}")
+    clips = every
     if args.names:
         unknown = [n for n in args.names if n not in {c.name for c in clips}]
         if unknown:
             raise SystemExit(f"not in clips.txt: {unknown}")
         clips = [c for c in clips if c.name in args.names]
+    if args.shard:
+        index, count = args.shard
+        all_names = [c.name for c in clips]
+        parts = shards(all_names, count)
+        # A clip in no shard would never be recorded on a PR.
+        split = sorted(n for part in parts for n in part)
+        if len(parts) != count or split != sorted(all_names):
+            raise SystemExit(
+                f"the {count} shards do not hold every clip exactly once: {parts}"
+            )
+        names = parts[index - 1]
+        clips = [c for c in clips if c.name in names]
+    if args.list:
+        for c in clips:
+            print(f"{c.name:<14} {SECONDS.get(c.name, DEFAULT_SECONDS):4d}s")
+        total = sum(SECONDS.get(c.name, DEFAULT_SECONDS) for c in clips)
+        print(f"{len(clips)} clips, about {total}s")
+        return 0
+    need_tools()
+    for family in [SANS, MONO]:
+        font(family)
+    bad = missing_glyphs(every)
+    if bad:
+        raise SystemExit(
+            f"{SANS} cannot draw these characters. Say them in words:\n  "
+            + "\n  ".join(bad)
+        )
     # A cold build takes minutes: do it before the first tape waits.
     print("building the demo binaries")
     kit.build(wasm=True)
@@ -932,7 +1024,7 @@ def main() -> int:
         print(f"\n{len(failed)} of {len(clips)} clips failed: {', '.join(failed)}")
         return 1
     print(f"\n{len(clips)} clips in {CLIPS}")
-    if args.names:
+    if args.names or args.shard:
         return 0
     intro = card("intro", *INTRO)
     concat([intro, *(c.out("mp4") for c in clips)], VIDEO)

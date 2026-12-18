@@ -1223,7 +1223,18 @@ On each release, the [release workflow](.github/workflows/release.yml) records t
 So the history keeps no old GIFs, and the README follows the latest release.
 
 CI records every clip on each pull request, so a change that breaks a clip fails there.
-The video and the GIFs of a PR are in the `demo-video` artifact of its CI run.
+It splits the clips into 4 shards, `demo / clips (1)` to `demo / clips (4)`, and records them at the same time.
+`python3 demo/record.py --shard 2/4` records the second shard, and `--list` only prints its clips.
+The split uses the seconds each clip takes, in `SECONDS` in `demo/record.py`, so the shards end at about the same time.
+A new clip that is not in `SECONDS` counts as an average one, so it still lands in a shard.
+When you rename or remove a clip, change `SECONDS` too: `record.py` stops when it names a clip that is not in `demo/clips.txt`.
+It also stops when the shards do not hold every clip exactly once, and CI checks that before it records.
+A PR does not join the video: only a release does.
+The GIFs and the clips of a PR are in the `demo-clips-1` to `demo-clips-4` artifacts of its CI run, one per shard.
+
+A PR skips the clips when it changes only Markdown files at the top of the repo, such as this README, or `LICENSE`.
+No clip reads those files.
+Any other change records the clips, also a change in `demo/`, `tests/`, `src/`, `assets/` or a workflow.
 
 ## Releases
 
