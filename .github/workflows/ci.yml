@@ -92,7 +92,9 @@ jobs:
         run: just e2e
 
   # Records every clip of the feature video, so a change that breaks a clip
-  # fails here. Only on pull requests: it takes a few minutes.
+  # fails here. Only on pull requests: it takes a few minutes. It records
+  # in 4 jobs at once, and skips the clips when the PR changes only docs
+  # that no clip uses. See demo.yml.
   demo:
     if: github.event_name == 'pull_request'
     permissions:
