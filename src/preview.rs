@@ -950,7 +950,9 @@ pub fn form(dump: &str) -> Option<Form> {
 /// with one question.
 fn form_tabs(cells: &[Cell]) -> Option<(Vec<FormTab>, Option<usize>)> {
     let line = text_of(cells);
-    let rest = line.trim().strip_prefix("Ask")?;
+    // Only the start is trimmed: `rest` must end where the line ends, so
+    // the places below count right, even with padding after it.
+    let rest = line.trim_start().strip_prefix("Ask")?;
     let tab = |name: &str| {
         let name = name.trim();
         match name.strip_suffix('✔') {
@@ -2261,6 +2263,17 @@ mod tests {
         );
         assert_ne!(padded, FORM_EMPTY);
         assert_eq!(form(&padded).unwrap().field, Field::Empty);
+    }
+
+    /// Padding after the tabs line, like before a side panel: the form
+    /// still reads, with the right open tab.
+    #[test]
+    fn padding_after_the_tabs_line_keeps_the_open_tab() {
+        let padded = FORM_TOPPINGS.replacen("Submit\n", "Submit                    \n", 1);
+        assert_ne!(padded, FORM_TOPPINGS);
+        let f = form(&padded).expect("a form");
+        assert_eq!(f.open, Some(1));
+        assert_eq!(f.number(), Some((2, 3)));
     }
 
     /// Two tabs with the same name: the open one is found by its place.

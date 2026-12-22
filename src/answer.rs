@@ -558,9 +558,10 @@ fn move_to(
         return if there(seen) {
             Ok(())
         } else {
-            Err(Box::new(Outcome::not_pressed(
-                "the cursor is not where it should be, open the pane",
-            )))
+            Err(Box::new(
+                Outcome::not_pressed("the cursor is not where it should be, open the pane")
+                    .with_now(Some(Asked::Form(seen.clone()))),
+            ))
         };
     }
     if let Err(e) = send(pane, &keys) {
@@ -929,6 +930,7 @@ mod tests {
             &Step::Text("Big".to_owned()),
         );
         assert!(!out.pressed && pane.sent.is_empty(), "{out:?}");
+        assert_eq!(out.now, Some(Asked::Form(form(TEXT))));
         // The cursor moved to the field, but it shows text: no text typed.
         let seen = form(COLOR);
         let mut pane = Fake::new(&[COLOR]).then(1, &[&with_text("Old")]);
