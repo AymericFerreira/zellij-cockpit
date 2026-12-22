@@ -416,6 +416,7 @@ With no file, nothing changes.
 ```
 
 - `updated` is when the writer wrote the file, in Unix seconds.
+  A time more than 10 minutes in the future is an error, such as milliseconds by mistake.
 - `bar` is optional.
   The bar shows `label count` as the first number on its right, such as `tasks 57`.
   It is the last one the bar drops when room is short, and it is hidden at 0.

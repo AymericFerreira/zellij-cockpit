@@ -197,12 +197,12 @@ impl Reader {
         // Weekends are counted out in the local time zone.
         let mut tree = tree::fold(repos, now, &chrono::Local);
         // Read each time: another program rewrites it.
-        let (found, status_error) = match status::file().map(|path| status::load(&path)) {
+        let secs = now / 1000;
+        let (found, status_error) = match status::file().map(|path| status::load(&path, secs)) {
             Some(Ok(found)) => (found, None),
             Some(Err(e)) => (None, Some(format!("status.json: {e}"))),
             None => (None, None),
         };
-        let secs = now / 1000;
         let found = found.filter(|s| s.shown(secs));
         if let Some(found) = &found {
             tree::add_board(&mut tree, |path| found.note(path, secs));

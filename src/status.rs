@@ -82,6 +82,7 @@ pub enum Age {
 
 /// The age of data written at `updated`, at `now`, both in Unix seconds.
 /// A time in the future counts as fresh: the clocks may differ a little.
+/// `parse` refuses a time more than `FRESH_SECS` ahead.
 pub fn age(updated: u64, now: u64) -> Age {
     let secs = now.saturating_sub(updated);
     if secs <= FRESH_SECS {
@@ -93,10 +94,11 @@ pub fn age(updated: u64, now: u64) -> Age {
     }
 }
 
-/// Read the status file at `path`. Ok(None): no file.
-pub fn load(path: &Path) -> Result<Option<Status>, String> {
+/// Read the status file at `path`, at `now` in Unix seconds. Ok(None): no
+/// file.
+pub fn load(path: &Path, now: u64) -> Result<Option<Status>, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text).map(Some),
+        Ok(text) => parse(&text, now).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
@@ -131,9 +133,10 @@ struct RawEntry {
     url: Option<String>,
 }
 
-/// Read the text of a status file. The version is checked first, so a
-/// newer file says so, and not that its shape is wrong.
-pub fn parse(text: &str) -> Result<Status, String> {
+/// Read the text of a status file, at `now` in Unix seconds. The version
+/// is checked first, so a newer file says so, and not that its shape is
+/// wrong.
+pub fn parse(text: &str, now: u64) -> Result<Status, String> {
     let bad = |e: serde_json::Error| format!("not valid JSON: {e}");
     let version: Version = serde_json::from_str(text).map_err(bad)?;
     match version.version {
@@ -142,6 +145,10 @@ pub fn parse(text: &str) -> Result<Status, String> {
         None => return Err("no version".to_owned()),
     }
     let raw: RawStatus = serde_json::from_str(text).map_err(bad)?;
+    // Milliseconds would stay fresh for ever.
+    if raw.updated > now.saturating_add(FRESH_SECS) {
+        return Err("updated is in the future: use Unix seconds".to_owned());
+    }
     let repos = raw
         .repos
         .into_iter()
@@ -240,7 +247,7 @@ mod tests {
 
     #[test]
     fn reads_a_good_file() {
-        let status = parse(&file(NOW)).unwrap();
+        let status = parse(&file(NOW), NOW).unwrap();
         assert_eq!(
             status.bar_now(NOW),
             Some(Board {
@@ -264,28 +271,28 @@ mod tests {
 
     #[test]
     fn bad_json_is_an_error() {
-        let e = parse("{ \"version\": 1, ").unwrap_err();
+        let e = parse("{ \"version\": 1, ", NOW).unwrap_err();
         assert!(e.starts_with("not valid JSON"), "{e}");
-        let e = parse(r#"{ "version": 1 }"#).unwrap_err();
+        let e = parse(r#"{ "version": 1 }"#, NOW).unwrap_err();
         assert!(e.starts_with("not valid JSON"), "{e}");
-        let e = parse(r#"{ "version": 1, "updated": "soon" }"#).unwrap_err();
+        let e = parse(r#"{ "version": 1, "updated": "soon" }"#, NOW).unwrap_err();
         assert!(e.starts_with("not valid JSON"), "{e}");
     }
 
     #[test]
     fn another_version_is_an_error() {
         // Its shape may differ: the version says why, not the shape.
-        let e = parse(r#"{ "version": 2, "when": "now" }"#).unwrap_err();
+        let e = parse(r#"{ "version": 2, "when": "now" }"#, NOW).unwrap_err();
         assert_eq!(e, "version 2, cockpit reads version 1");
-        let e = parse(r#"{ "version": "1", "updated": 1 }"#).unwrap_err();
+        let e = parse(r#"{ "version": "1", "updated": 1 }"#, NOW).unwrap_err();
         assert_eq!(e, "version \"1\", cockpit reads version 1");
-        assert_eq!(parse(r#"{ "updated": 1 }"#).unwrap_err(), "no version");
+        assert_eq!(parse(r#"{ "updated": 1 }"#, NOW).unwrap_err(), "no version");
     }
 
     #[test]
     fn a_missing_file_is_no_status() {
         let dir = std::env::temp_dir().join(format!("cockpit-status-{}", std::process::id()));
-        assert_eq!(load(&dir.join("status.json")), Ok(None));
+        assert_eq!(load(&dir.join("status.json"), NOW), Ok(None));
     }
 
     #[test]
@@ -299,7 +306,7 @@ mod tests {
             }} }}"#,
             exact = "b".repeat(40)
         );
-        let status = parse(&text).unwrap();
+        let status = parse(&text, NOW).unwrap();
         let a = status.note("/a", NOW).unwrap().text;
         assert_eq!(a.chars().count(), 40);
         assert_eq!(a, format!("{}…", "a".repeat(39)));
@@ -320,7 +327,7 @@ mod tests {
                 r#"{{ "version": 1, "updated": {NOW}, "repos": {{ "/a": {{ "text": "x", "url": {} }} }} }}"#,
                 serde_json::to_string(url).unwrap()
             );
-            let status = parse(&text).unwrap();
+            let status = parse(&text, NOW).unwrap();
             assert_eq!(status.note("/a", NOW).unwrap().url, None, "{url}");
             assert!(!status.has_links(NOW), "{url}");
         }
@@ -335,14 +342,14 @@ mod tests {
         assert_eq!(age(NOW - SHOWN_SECS, NOW), Age::Old(60));
         assert_eq!(age(NOW - SHOWN_SECS - 1, NOW), Age::Gone);
 
-        let status = parse(&file(NOW - 25 * 60 - 5)).unwrap();
+        let status = parse(&file(NOW - 25 * 60 - 5), NOW).unwrap();
         let shop = status.note("/home/me/src/shop", NOW).unwrap();
         assert_eq!(shop.old.as_deref(), Some("25m old"));
         assert!(shop.url.is_some());
         // The bar hides its number once the data is not fresh.
         assert_eq!(status.bar_now(NOW), None);
 
-        let status = parse(&file(NOW - 2 * 60 * 60)).unwrap();
+        let status = parse(&file(NOW - 2 * 60 * 60), NOW).unwrap();
         assert_eq!(status.note("/home/me/src/shop", NOW), None);
         assert!(!status.shown(NOW));
         assert!(!status.has_links(NOW));
@@ -353,8 +360,19 @@ mod tests {
         let text = format!(
             r#"{{ "version": 1, "updated": {NOW}, "bar": {{ "label": "tasks", "count": 0 }} }}"#
         );
-        assert_eq!(parse(&text).unwrap().bar_now(NOW), None);
+        assert_eq!(parse(&text, NOW).unwrap().bar_now(NOW), None);
         let text = format!(r#"{{ "version": 1, "updated": {NOW} }}"#);
-        assert_eq!(parse(&text).unwrap().bar_now(NOW), None);
+        assert_eq!(parse(&text, NOW).unwrap().bar_now(NOW), None);
+    }
+
+    #[test]
+    fn a_time_far_in_the_future_is_an_error() {
+        let text = |updated: u64| format!(r#"{{ "version": 1, "updated": {updated} }}"#);
+        let status = parse(&text(NOW + FRESH_SECS), NOW).unwrap();
+        assert_eq!(age(status.updated, NOW), Age::Fresh);
+        let why = "updated is in the future: use Unix seconds";
+        assert_eq!(parse(&text(NOW + FRESH_SECS + 1), NOW).unwrap_err(), why);
+        // Milliseconds, by mistake.
+        assert_eq!(parse(&text(NOW * 1000), NOW).unwrap_err(), why);
     }
 }

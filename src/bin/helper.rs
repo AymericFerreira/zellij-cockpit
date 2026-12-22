@@ -164,8 +164,9 @@ fn main() {
 /// cannot be read shows no count: the tree's footer says why.
 fn board_now() -> Option<Board> {
     let path = status::file()?;
-    let status = status::load(&path).ok()??;
-    status.bar_now(u64::try_from(now_epoch()).unwrap_or(0))
+    let now = u64::try_from(now_epoch()).unwrap_or(0);
+    let status = status::load(&path, now).ok()??;
+    status.bar_now(now)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
