@@ -1,0 +1,43 @@
+
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Haiku 5.5
+ ▝▝   ▝▝   /tmp/demo-project/proj
+
+
+❯ Use the AskUserQuestion tool once, with 3 questions: favorite color (single choice: red, green, blue), pizza toppings (multi select: cheese,
+  olives, ham), and size (single choice: small, large). Do nothing else.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Color ✔   Toppings ✔   Size   Submit
+
+  Which pizza toppings do you want? Pick all that apply.
+    1. [✔] Cheese
+           Cheese topping.
+    2. [ ] Olives
+           Olives topping.
+    3. [✔] Ham
+           Ham topping.
+    4. [ ] Type something else
+  ❯    Next
+
+  ↑/↓ to navigate · enter to confirm · esc to cancel
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── Demo title rule check ─

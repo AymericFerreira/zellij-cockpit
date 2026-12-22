@@ -178,6 +178,9 @@ class Scene:
     choices: list[str] = field(default_factory=list)
     panel: str = ""
     name: str = ""
+    # A question form: ("form" or "formmulti", "tab|question"), then
+    # ("option", "label|description") lines, and maybe ("formvanish", "").
+    form: list[tuple[str, str]] = field(default_factory=list)
 
     def text(self) -> str:
         out = [f"title {self.title}", f"state {self.state}"]
@@ -197,6 +200,7 @@ class Scene:
             out.append(f"panel {self.panel}")
         if self.name:
             out.append(f"name {self.name}")
+        out += [f"{key} {value}".rstrip() for key, value in self.form]
         return "\n".join(out) + "\n"
 
 

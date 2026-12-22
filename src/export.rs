@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use chrono::{SecondsFormat, TimeZone};
 use serde::Serialize;
 
-use crate::preview::Dialog;
+use crate::answer::Asked;
+use crate::preview::{Dialog, Field, Form, FormCursor};
 use crate::tree::{self, Status, Tree};
 
 /// The version of the schema.
@@ -128,14 +129,24 @@ pub struct Pr {
     pub comments: Option<u32>,
 }
 
-/// A numbered dialog, like Claude Code's permission prompt.
+/// A numbered dialog, like Claude Code's permission prompt, or one
+/// question of a question form.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct Question {
+    /// What `cockpit-tree answer --seen` takes: it answers only while the
+    /// pane shows this same question.
+    pub id: String,
     /// The title, the command or the file, and the question, one per line.
+    /// On a form, the question, or on its review tab the answers.
     pub lines: Vec<String>,
     pub choices: Vec<Choice>,
-    /// The number of the choice the cursor is on.
+    /// The number of the choice the cursor is on. 0 when it is on none, like
+    /// on a form's button.
     pub selected: usize,
+    /// Null for a permission dialog.
+    pub form: Option<FormInfo>,
+    /// The question takes typed text: `cockpit-tree answer --text`.
+    pub free_text: bool,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -143,6 +154,39 @@ pub struct Choice {
     /// What to press, from 1.
     pub number: usize,
     pub text: String,
+    /// The lines under it on a form, like its description. Null when none.
+    pub detail: Option<String>,
+    /// On a question with boxes, whether its box is checked. Else null.
+    pub checked: Option<bool>,
+}
+
+/// Where a question is in its form.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct FormInfo {
+    /// The tabs: one per question, then "Submit" when there are several.
+    pub tabs: Vec<FormTab>,
+    /// The open question, from 1, and how many there are. Null on the
+    /// review tab.
+    pub question: Option<usize>,
+    pub questions: usize,
+    /// The tab that lists the answers, with "Submit answers" and "Cancel".
+    pub review: bool,
+    /// The question takes several answers: a number checks or unchecks a
+    /// box, and `--next` goes on.
+    pub multi: bool,
+    /// "Next", or "Submit" in a form with one question. Null without boxes.
+    pub button: Option<String>,
+    /// The cursor is on the button.
+    pub on_button: bool,
+    /// The text in the open "Type something else" field. Null when it is
+    /// not open.
+    pub text: Option<String>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct FormTab {
+    pub name: String,
+    pub answered: bool,
 }
 
 /// Something that could not be read.
@@ -168,8 +212,8 @@ pub struct Input<'a> {
     pub tree: &'a Tree,
     pub sessions: &'a [SessionRead],
     pub now_ms: u64,
-    /// The dialogs read, by session and pane id. None when not asked for.
-    pub questions: Option<&'a HashMap<(String, u32), Dialog>>,
+    /// What the panes ask, by session and pane id. None when not asked for.
+    pub questions: Option<&'a HashMap<(String, u32), Asked>>,
 }
 
 /// Build the report. `own` tells the pane this command runs in, and `branch`
@@ -229,7 +273,7 @@ where
                 prs: p.prs.iter().map(pr).collect(),
                 question: questions
                     .and_then(|q| q.get(&(p.session.clone(), p.id)))
-                    .map(question),
+                    .and_then(question),
             }
         })
         .collect();
@@ -393,8 +437,19 @@ fn pr(pr: &crate::pr::Pr) -> Pr {
     }
 }
 
-fn question(dialog: &Dialog) -> Question {
+/// The question of a pane, for the report and for `cockpit-tree question`.
+/// None for a form that cockpit cannot read.
+pub fn question(asked: &Asked) -> Option<Question> {
+    match asked {
+        Asked::Dialog(dialog) => Some(dialog_question(dialog)),
+        Asked::Form(form) => Some(form_question(form)),
+        Asked::UnknownForm => None,
+    }
+}
+
+fn dialog_question(dialog: &Dialog) -> Question {
     Question {
+        id: dialog.id(),
         lines: dialog.lines.clone(),
         choices: dialog
             .choices
@@ -403,9 +458,63 @@ fn question(dialog: &Dialog) -> Question {
             .map(|(i, text)| Choice {
                 number: i + 1,
                 text: text.clone(),
+                detail: None,
+                checked: None,
             })
             .collect(),
         selected: dialog.selected + 1,
+        form: None,
+        free_text: false,
+    }
+}
+
+fn form_question(form: &Form) -> Question {
+    let questions = if form.tabs.len() > 1 {
+        form.tabs.len() - 1
+    } else {
+        1
+    };
+    Question {
+        id: form.id.clone(),
+        lines: form.question.clone(),
+        choices: form
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Choice {
+                number: i + 1,
+                text: c.text.clone(),
+                detail: (!c.detail.is_empty()).then(|| c.detail.join(" ")),
+                checked: c.checked,
+            })
+            .collect(),
+        selected: match form.cursor {
+            FormCursor::Choice(i) => i + 1,
+            _ => 0,
+        },
+        form: Some(FormInfo {
+            tabs: form
+                .tabs
+                .iter()
+                .map(|t| FormTab {
+                    name: t.name.clone(),
+                    answered: t.answered,
+                })
+                .collect(),
+            question: form.number().map(|(n, _)| n),
+            questions,
+            review: form.review,
+            multi: form.multi,
+            button: form.button.clone(),
+            on_button: form.cursor == FormCursor::Button,
+            text: match &form.field {
+                Field::Closed => None,
+                Field::Empty => Some(String::new()),
+                Field::Text(text) => Some(text.clone()),
+                Field::Unknown => Some(crate::preview::OTHER.to_owned()),
+            },
+        }),
+        free_text: form.free_text(),
     }
 }
 
@@ -471,7 +580,7 @@ mod tests {
         (tree::fold(repos, NOW, &montreal()), sessions)
     }
 
-    fn build(questions: Option<&HashMap<(String, u32), Dialog>>) -> serde_json::Value {
+    fn build(questions: Option<&HashMap<(String, u32), Asked>>) -> serde_json::Value {
         let (tree, sessions) = sample();
         let input = Input {
             tree: &tree,
@@ -576,20 +685,69 @@ mod tests {
  Esc to cancel
 ";
         let dialog = crate::preview::dialog(screen).unwrap();
-        let read = HashMap::from([(("work".to_owned(), 3), dialog)]);
+        let id = dialog.id();
+        let read = HashMap::from([(("work".to_owned(), 3), Asked::Dialog(dialog))]);
         let got = build(Some(&read));
         assert_eq!(got["questions_read"], json!(true));
         assert_eq!(
             got["panes"][0]["question"],
             json!({
+                "id": id,
                 "lines": ["Bash command", "rm -rf build", "Do you want to proceed?"],
                 "choices": [
-                    {"number": 1, "text": "Yes"},
-                    {"number": 2, "text": "No, and tell Claude what to do differently (esc)"}
+                    {"number": 1, "text": "Yes", "detail": null, "checked": null},
+                    {"number": 2, "text": "No, and tell Claude what to do differently (esc)",
+                     "detail": null, "checked": null}
                 ],
-                "selected": 1
+                "selected": 1,
+                "form": null,
+                "free_text": false
             })
         );
+        assert_eq!(got["panes"][1]["question"], json!(null));
+    }
+
+    #[test]
+    fn a_read_form_shows_its_question_tabs_and_boxes() {
+        let screen = include_str!("testdata/form3-checked-claude-2.1.354-title-rule.ansi");
+        let form = crate::preview::form(screen).unwrap();
+        let id = form.id.clone();
+        let read = HashMap::from([
+            (("work".to_owned(), 3), Asked::Form(form)),
+            (("work".to_owned(), 1), Asked::UnknownForm),
+        ]);
+        let got = build(Some(&read));
+        assert_eq!(
+            got["panes"][0]["question"],
+            json!({
+                "id": id,
+                "lines": ["Which pizza toppings do you want? Pick all that apply."],
+                "choices": [
+                    {"number": 1, "text": "Cheese", "detail": "Cheese topping.", "checked": true},
+                    {"number": 2, "text": "Olives", "detail": "Olives topping.", "checked": false},
+                    {"number": 3, "text": "Ham", "detail": "Ham topping.", "checked": true},
+                    {"number": 4, "text": "Type something else", "detail": null, "checked": false}
+                ],
+                "selected": 1,
+                "form": {
+                    "tabs": [
+                        {"name": "Color", "answered": true},
+                        {"name": "Toppings", "answered": true},
+                        {"name": "Size", "answered": false},
+                        {"name": "Submit", "answered": false}
+                    ],
+                    "question": 2,
+                    "questions": 3,
+                    "review": false,
+                    "multi": true,
+                    "button": "Next",
+                    "on_button": false,
+                    "text": null
+                },
+                "free_text": false
+            })
+        );
+        // A form cockpit cannot read: no question.
         assert_eq!(got["panes"][1]["question"], json!(null));
     }
 

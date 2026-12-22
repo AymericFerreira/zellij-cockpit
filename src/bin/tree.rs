@@ -25,6 +25,11 @@
 //! With `--json`, it prints the tree once as JSON for scripts, and never
 //! changes anything: see `zellij_cockpit::export`. `--questions` also reads
 //! the question of each pane that needs you.
+//!
+//! `cockpit-tree question <session> <pane>` prints the question of one pane
+//! as JSON, and `cockpit-tree answer <session> <pane> --seen <id> <number>`
+//! (or `--next`, or `--text <text>`) does one step of its answer, with the
+//! same safety check as the tree: see `zellij_cockpit::answer`.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
@@ -41,6 +46,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use serde_json::Value;
 
+use zellij_cockpit::answer::{self, Asked, Outcome, Pane as _, Step, ZellijPane};
 use zellij_cockpit::bar::{self, MUTED};
 use zellij_cockpit::close::{self, Closing};
 use zellij_cockpit::conversations::{self, Conversation};
@@ -70,6 +76,11 @@ fn main() {
             "cockpit-tree: --open-ready needs a terminal: it shows the tree when no PR or several PRs are ready"
         );
         std::process::exit(2);
+    }
+    match args.first().map(String::as_str) {
+        Some("question") => std::process::exit(question_command(&args[1..])),
+        Some("answer") => std::process::exit(answer_command(&args[1..])),
+        _ => {}
     }
     if let Some(code) = json_mode(&args) {
         std::process::exit(code);
@@ -363,12 +374,7 @@ fn json_report(questions: bool) -> (zellij_cockpit::export::Report, i32) {
 
 /// The dialog of each pane that needs you, read with `dump-screen`. A pane
 /// that cannot be read is an error, not a failed report.
-fn waiting_dialogs(
-    tree: &Tree,
-) -> (
-    HashMap<PaneKey, preview::Dialog>,
-    Vec<zellij_cockpit::export::Error>,
-) {
+fn waiting_dialogs(tree: &Tree) -> (HashMap<PaneKey, Asked>, Vec<zellij_cockpit::export::Error>) {
     let mut dialogs = HashMap::new();
     let mut errors = Vec::new();
     for (_, pane) in tree.panes() {
@@ -376,9 +382,9 @@ fn waiting_dialogs(
             continue;
         }
         let key = (pane.session.clone(), pane.id);
-        match dump_pane(&key, false).and_then(|screen| dialog_in(&key, &screen)) {
-            Ok(Some(dialog)) => {
-                dialogs.insert(key, dialog);
+        match answer::read(&mut zellij_pane(&key)) {
+            Ok(Some(asked)) => {
+                dialogs.insert(key, asked);
             }
             Ok(None) => {}
             Err(e) => errors.push(zellij_cockpit::export::Error {
@@ -486,8 +492,8 @@ struct Resume {
 struct PaneRead {
     /// The useful lines, to show.
     lines: Vec<String>,
-    /// The numbered choice it waits on, if any.
-    dialog: Option<preview::Dialog>,
+    /// The dialog or the form it waits on, if any.
+    asked: Option<Asked>,
 }
 
 /// Answering a pane's question from the tree.
@@ -495,9 +501,11 @@ struct Answer {
     pane: PaneKey,
     /// The question as you saw it. The key is pressed only if the pane
     /// still shows this same question.
-    dialog: preview::Dialog,
-    /// The highlighted choice, from 0.
+    asked: Asked,
+    /// The highlighted row, from 0: a choice, or a form's button after them.
     choice: usize,
+    /// The text typed for "Type something else", while it is typed.
+    typing: Option<String>,
 }
 
 /// A pane in a zellij session.
@@ -521,7 +529,8 @@ enum Done {
         asked: u64,
         message: String,
     },
-    Answer(String),
+    /// What a step of an answer did in `pane`.
+    Answer(PaneKey, Box<Outcome>),
     /// A new tab opened, or why not.
     Tab {
         worked: bool,
@@ -671,13 +680,27 @@ impl App {
                     }
                     // The popup stays: you may still want to open the PR.
                     Done::Map { asked, message } => self.map_done(asked, message),
-                    Done::Answer(message) => {
+                    Done::Answer(pane, outcome) => {
                         // Answered or not, the question you saw is gone or
                         // out of date: read the pane again now, and show it.
+                        // A form that asks its next question stays open,
+                        // read again from the screen.
                         self.pressing = false;
-                        self.answering = None;
+                        self.answering = match outcome.now {
+                            Some(Asked::Form(form))
+                                if self.answering.as_ref().is_some_and(|a| a.pane == pane) =>
+                            {
+                                Some(Answer {
+                                    pane,
+                                    choice: form_row(&form),
+                                    asked: Asked::Form(form),
+                                    typing: None,
+                                })
+                            }
+                            _ => None,
+                        };
                         self.previewing = None;
-                        self.message = Some(message);
+                        self.message = Some(outcome.message);
                     }
                     Done::Tab { worked, message } => {
                         self.opening = false;
@@ -740,7 +763,7 @@ impl App {
                     break;
                 }
                 if self.answering.is_some() {
-                    self.answer_key(key.code, &done);
+                    self.answer_key(key, &done);
                     break;
                 }
                 if self.resume.is_some() {
@@ -937,57 +960,122 @@ impl App {
             }
             return;
         }
-        let dialog = match read {
+        let asked = match read {
             Some(Err(e)) => {
                 self.message = Some(preview::printable(&format!("cannot read the pane: {e}")));
                 return;
             }
-            Some(Ok(r)) => r.dialog.clone(),
+            Some(Ok(r)) => r.asked.clone(),
             None => None,
         };
-        match (self.previewing.clone(), dialog) {
-            (Some(pane), Some(dialog)) if !dialog.choices.is_empty() => {
-                self.preview_on = true;
-                self.answering = Some(Answer {
-                    pane,
-                    dialog,
-                    choice: 0,
-                });
+        let choice = match &asked {
+            Some(Asked::Dialog(dialog)) if !dialog.choices.is_empty() => 0,
+            Some(Asked::Form(form)) => form_row(form),
+            Some(Asked::UnknownForm) => {
+                self.message = Some("cockpit cannot read this form, open the pane".to_owned());
+                return;
             }
-            _ => self.message = Some("this pane does not wait on a choice".to_owned()),
+            _ => {
+                self.message = Some("this pane does not wait on a choice".to_owned());
+                return;
+            }
+        };
+        if let (Some(pane), Some(asked)) = (self.previewing.clone(), asked) {
+            self.preview_on = true;
+            self.answering = Some(Answer {
+                pane,
+                asked,
+                choice,
+                typing: None,
+            });
         }
     }
 
-    /// Keys while answering: move, press, or go back.
-    fn answer_key(&mut self, code: KeyCode, done: &mpsc::Sender<Done>) {
+    /// Keys while answering: move, press, type, or go back.
+    fn answer_key(&mut self, key: KeyEvent, done: &mpsc::Sender<Done>) {
+        let pressing = self.pressing;
         let Some(answer) = self.answering.as_mut() else {
             return;
         };
-        let count = answer.dialog.choices.len();
-        match code {
+        // The text for "Type something else". Every key goes to it, and
+        // nothing reaches the pane before Enter.
+        if let Some(text) = answer.typing.as_mut() {
+            match key.code {
+                KeyCode::Enter if !text.trim().is_empty() => {
+                    let step = Step::Text(text.clone());
+                    self.press(step, done);
+                }
+                KeyCode::Esc => answer.typing = None,
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && text.chars().count() < answer::MAX_TEXT =>
+                {
+                    text.push(c)
+                }
+                _ => {}
+            }
+            return;
+        }
+        let rows = match &answer.asked {
+            Asked::Form(form) => form.choices.len() + usize::from(form.button.is_some()),
+            Asked::Dialog(dialog) => dialog.choices.len(),
+            Asked::UnknownForm => 0,
+        };
+        let digit = match key.code {
+            KeyCode::Char(c) => c
+                .to_digit(10)
+                .map(|d| d as usize)
+                .filter(|d| (1..=rows.min(9)).contains(d)),
+            _ => None,
+        };
+        match key.code {
             KeyCode::Down | KeyCode::Char('j') => {
-                answer.choice = (answer.choice + 1).min(count - 1)
+                answer.choice = (answer.choice + 1).min(rows.saturating_sub(1))
             }
             KeyCode::Up | KeyCode::Char('k') => answer.choice = answer.choice.saturating_sub(1),
-            KeyCode::Char(c)
-                if c.to_digit(10)
-                    .is_some_and(|d| (1..=count).contains(&(d as usize))) =>
-            {
-                answer.choice = c.to_digit(10).unwrap_or(1) as usize - 1;
-                self.press(done);
+            KeyCode::Char(_) if digit.is_some() => {
+                answer.choice = digit.unwrap_or(1) - 1;
+                self.act(done);
             }
-            KeyCode::Enter => self.press(done),
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc | KeyCode::Char('q')
-                if !self.pressing =>
-            {
+            KeyCode::Enter => self.act(done),
+            KeyCode::Right | KeyCode::Char('l') if matches!(&answer.asked, Asked::Form(f) if f.button.is_some()) => {
+                self.press(Step::Next, done)
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc | KeyCode::Char('q') if !pressing => {
                 self.answering = None;
             }
             _ => {}
         }
     }
 
-    /// Press the highlighted choice in the pane, on a thread.
-    fn press(&mut self, done: &mpsc::Sender<Done>) {
+    /// Do what the highlighted row says: press a choice, check a box, press
+    /// the button, or start typing for "Type something else".
+    fn act(&mut self, done: &mpsc::Sender<Done>) {
+        let Some(answer) = self.answering.as_mut() else {
+            return;
+        };
+        let step = match &answer.asked {
+            Asked::Form(form) if answer.choice == form.choices.len() => Step::Next,
+            Asked::Form(form) if form.other == Some(answer.choice) => {
+                answer.typing = Some(String::new());
+                return;
+            }
+            Asked::Form(form)
+                if form.multi && form.choices[answer.choice].text == preview::OTHER =>
+            {
+                self.message = Some("open the pane to type an answer here".to_owned());
+                return;
+            }
+            _ => Step::Choice(answer.choice + 1),
+        };
+        self.press(step, done);
+    }
+
+    /// Do one step of the answer in the pane, on a thread.
+    fn press(&mut self, step: Step, done: &mpsc::Sender<Done>) {
         let Some(answer) = &self.answering else {
             return;
         };
@@ -996,16 +1084,11 @@ impl App {
             return;
         }
         self.pressing = true;
-        let (pane, dialog, number) = (
-            answer.pane.clone(),
-            answer.dialog.clone(),
-            answer.choice + 1,
-        );
+        let (pane, asked) = (answer.pane.clone(), answer.asked.clone());
         let done = done.clone();
         std::thread::spawn(move || {
-            let _ = done.send(Done::Answer(match press_choice(&pane, &dialog, number) {
-                Ok(message) | Err(message) => message,
-            }));
+            let outcome = answer::answer(&mut zellij_pane(&pane), &asked, &step);
+            let _ = done.send(Done::Answer(pane, Box::new(outcome)));
         });
     }
 
@@ -1519,7 +1602,8 @@ impl App {
         let dim = muted();
         let asks = matches!(
             (&self.previewing, &self.preview),
-            (Some(want), Some((pane, Ok(read)))) if pane == want && read.dialog.is_some()
+            (Some(want), Some((pane, Ok(read))))
+                if pane == want && matches!(read.asked, Some(Asked::Dialog(_) | Asked::Form(_)))
         );
         // The answer view is about its own pane, whatever is selected.
         let shown = self
@@ -1686,14 +1770,19 @@ fn drawn_width(text: &str) -> u16 {
 impl App {
     /// The question, its numbered choices with the highlighted one, and the keys.
     fn draw_answer(&self, frame: &mut Frame, area: ratatui::layout::Rect, answer: &Answer) {
+        let dialog = match &answer.asked {
+            Asked::Dialog(dialog) => dialog,
+            Asked::Form(form) => return self.draw_form(frame, area, answer, form),
+            Asked::UnknownForm => return,
+        };
         let width = area.width as usize;
-        let mut lines: Vec<Line> = preview::wrap(&answer.dialog.lines, width)
+        let mut lines: Vec<Line> = preview::wrap(&dialog.lines, width)
             .into_iter()
             .map(|row| Line::from(row.text))
             .collect();
         lines.push(Line::from(""));
         let mut selected = 0..0;
-        for (i, choice) in answer.dialog.choices.iter().enumerate() {
+        for (i, choice) in dialog.choices.iter().enumerate() {
             if i == answer.choice {
                 selected.start = lines.len();
             }
@@ -1737,6 +1826,211 @@ impl App {
     }
 }
 
+impl App {
+    /// A question of a form: where it is in the form, the question, the
+    /// choices with their boxes and descriptions, the button, and the keys.
+    fn draw_form(&self, frame: &mut Frame, area: Rect, answer: &Answer, form: &preview::Form) {
+        let width = area.width as usize;
+        let head = match (form.review, form.number(), form.tab_name()) {
+            (true, _, _) => "Your answers".to_owned(),
+            (_, Some((n, of)), Some(name)) => format!("Question {n} of {of} · {name}"),
+            _ => "Question".to_owned(),
+        };
+        let mut lines: Vec<Line> = preview::wrap(&[head], width)
+            .into_iter()
+            .map(|row| Line::from(Span::styled(row.text, muted())))
+            .collect();
+        lines.extend(
+            preview::wrap(&form.question, width)
+                .into_iter()
+                .map(|row| Line::from(row.text)),
+        );
+        lines.push(Line::from(""));
+        let mut selected = 0..0;
+        let rows = form.choices.len() + usize::from(form.button.is_some());
+        for i in 0..rows {
+            let on = i == answer.choice;
+            if on {
+                selected.start = lines.len();
+            }
+            let mark = if on { "❯" } else { " " };
+            let (text, detail) = match form.choices.get(i) {
+                Some(choice) => {
+                    let label = match (&answer.typing, form.other == Some(i)) {
+                        (Some(typed), true) => format!("{typed}▏"),
+                        _ => choice.text.clone(),
+                    };
+                    let boxed = match choice.checked {
+                        Some(true) => format!("[✔] {label}"),
+                        Some(false) => format!("[ ] {label}"),
+                        None => label,
+                    };
+                    (format!("{mark} {}. {boxed}", i + 1), choice.detail.clone())
+                }
+                None => (
+                    format!("{mark} → {}", form.button.clone().unwrap_or_default()),
+                    Vec::new(),
+                ),
+            };
+            let style = if on {
+                Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::new()
+            };
+            for row in preview::wrap(&[text], width) {
+                lines.push(Line::from(Span::styled(row.text, style)));
+            }
+            let detail: Vec<String> = detail.iter().map(|d| format!("     {d}")).collect();
+            for row in preview::wrap(&detail, width) {
+                lines.push(Line::from(Span::styled(row.text, muted())));
+            }
+            if on {
+                selected.end = lines.len();
+            }
+        }
+        lines.push(Line::from(""));
+        let keys = if self.pressing {
+            "answering…"
+        } else if answer.typing.is_some() {
+            "type your answer · enter send · esc stop typing"
+        } else if form.multi {
+            "↑↓ choose · enter or 1-9 check · → next · ← back"
+        } else {
+            "↑↓ choose · enter or 1-9 answer · ← back"
+        };
+        lines.push(Line::from(Span::styled(keys, muted())));
+        let height = area.height as usize;
+        let mut skip = lines.len().saturating_sub(height);
+        if selected.start < skip {
+            skip = selected.start;
+        }
+        if selected.end > skip + height {
+            skip = selected.end.saturating_sub(height);
+        }
+        let mut lines = lines.split_off(skip.min(lines.len()));
+        lines.truncate(height);
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
+/// The row the tree highlights first on a form: where its cursor is.
+fn form_row(form: &preview::Form) -> usize {
+    match form.cursor {
+        preview::FormCursor::Choice(i) => i,
+        preview::FormCursor::Button => form.choices.len(),
+        preview::FormCursor::None => 0,
+    }
+}
+
+/// The real pane of `key`.
+fn zellij_pane((session, pane): &PaneKey) -> ZellijPane {
+    ZellijPane {
+        session: session.clone(),
+        pane: *pane,
+    }
+}
+
+/// `cockpit-tree question <session> <pane>`: the question of one pane as
+/// JSON, or null. Exit code 1 when the pane cannot be read, 2 on wrong
+/// arguments.
+fn question_command(args: &[String]) -> i32 {
+    let [session, pane] = args else {
+        eprintln!("usage: cockpit-tree question <session> <pane>");
+        return 2;
+    };
+    let Some(key) = pane_key(session, pane) else {
+        return 2;
+    };
+    match answer::read(&mut zellij_pane(&key)) {
+        Ok(asked) => {
+            if asked == Some(Asked::UnknownForm) {
+                eprintln!("cockpit-tree: cockpit cannot read this form, open the pane");
+            }
+            print_json(&asked.as_ref().and_then(zellij_cockpit::export::question));
+            0
+        }
+        Err(e) => {
+            eprintln!("cockpit-tree: cannot read pane {pane}: {e}");
+            1
+        }
+    }
+}
+
+/// `cockpit-tree answer <session> <pane> --seen <id> <number>`, or with
+/// `--next` or `--text <text>` in place of the number: one step of the
+/// answer, only while the pane shows question `id`. Prints what happened
+/// and the next question as JSON. Exit code 0: done. 1: not pressed. 2:
+/// wrong arguments. 3: a key was sent, but the result is not clear.
+fn answer_command(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: cockpit-tree answer <session> <pane> --seen <id> \
+                         (<number> | --next | --text <text>)";
+    let (session, pane, seen, step) = match args {
+        [session, pane, flag, seen, rest @ ..] if flag == "--seen" => {
+            let step = match rest {
+                [next] if next == "--next" => Some(Step::Next),
+                [flag, text] if flag == "--text" => Some(Step::Text(text.clone())),
+                [n] => n.parse().ok().map(Step::Choice),
+                _ => None,
+            };
+            match step {
+                Some(step) => (session, pane, seen, step),
+                None => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            }
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+    };
+    let Some(key) = pane_key(session, pane) else {
+        return 2;
+    };
+    let mut zellij = zellij_pane(&key);
+    let outcome = match answer::read(&mut zellij) {
+        Err(e) => Outcome {
+            pressed: false,
+            clear: true,
+            message: format!("not answered: cannot read the pane: {e}"),
+            now: None,
+        },
+        Ok(now) if now.as_ref().and_then(Asked::id).as_deref() != Some(seen.as_str()) => Outcome {
+            pressed: false,
+            clear: true,
+            message: "not answered: the question on screen changed, look again".to_owned(),
+            now,
+        },
+        Ok(Some(now)) => answer::answer(&mut zellij, &now, &step),
+        Ok(None) => unreachable!("an id was seen"),
+    };
+    print_json(&serde_json::json!({
+        "pressed": outcome.pressed,
+        "clear": outcome.clear,
+        "message": outcome.message,
+        "question": outcome.now.as_ref().and_then(zellij_cockpit::export::question),
+    }));
+    outcome.code()
+}
+
+/// The pane `pane` ("3" or "terminal_3") of `session`.
+fn pane_key(session: &str, pane: &str) -> Option<PaneKey> {
+    match pane.trim_start_matches("terminal_").parse() {
+        Ok(id) => Some((session.to_owned(), id)),
+        Err(_) => {
+            eprintln!("cockpit-tree: {pane:?} is no terminal pane id");
+            None
+        }
+    }
+}
+
+fn print_json(value: &impl serde::Serialize) {
+    let mut out = serde_json::to_string_pretty(value).unwrap_or_default();
+    out.push('\n');
+    let _ = std::io::stdout().write_all(out.as_bytes());
+}
+
 /// "tab · repo" for each pane. Tab names can come from the programs in the
 /// panes, so only printable text is kept.
 fn about(tree: &Tree) -> HashMap<PaneKey, String> {
@@ -1752,109 +2046,16 @@ fn about(tree: &Tree) -> HashMap<PaneKey, String> {
 
 /// The screen of a pane, cut to what is worth showing.
 fn read_pane(pane: &PaneKey) -> Result<PaneRead, String> {
-    let screen = dump_pane(pane, false)?;
+    let mut zellij = zellij_pane(pane);
+    let screen = zellij.dump(false, false)?;
     Ok(PaneRead {
         lines: preview::screen_lines(&screen),
-        dialog: dialog_in(pane, &screen)?,
+        asked: answer::read_from(&mut zellij, &screen)?,
     })
 }
 
-/// The dialog `screen` waits on. A long dialog in a short pane has its top
-/// scrolled off the screen: then it is read from the scrollback.
-fn dialog_in(pane: &PaneKey, screen: &str) -> Result<Option<preview::Dialog>, String> {
-    match preview::dialog(screen) {
-        // Its top is off the screen: the scrollback may still hold it. A
-        // program on the alternate screen, like Claude Code, leaves none, so
-        // the cut dialog is all there is.
-        Some(dialog) if dialog.cut => Ok(Some(
-            preview::dialog(&dump_pane(pane, true)?)
-                .filter(|full| !full.cut)
-                .unwrap_or(dialog),
-        )),
-        Some(dialog) => Ok(Some(dialog)),
-        None if preview::ends_like_a_dialog(screen) => Ok(preview::dialog(&dump_pane(pane, true)?)),
-        None => Ok(None),
-    }
-}
-
-/// The text on a pane's screen, with its scrollback when `full`.
-fn dump_pane((session, pane): &PaneKey, full: bool) -> Result<String, String> {
-    let pane = format!("terminal_{pane}");
-    let mut args = vec![
-        "--session",
-        session.as_str(),
-        "action",
-        "dump-screen",
-        "--pane-id",
-        pane.as_str(),
-    ];
-    if full {
-        args.push("--full");
-    }
-    process::run("zellij", &args, ZELLIJ_TIMEOUT)
-}
-
-/// How long to wait for a pane to show what an answer did.
+/// How long to wait for a closed pane to go.
 const SETTLE: Duration = Duration::from_secs(5);
-
-/// Press choice `number` in `pane`, only if it still shows `seen`: the
-/// question may have changed since you read it, and the key would then
-/// answer another one. zellij cannot read and press in one step, so this
-/// reads right before it presses. Returns what happened, as a message.
-fn press_choice(pane: &PaneKey, seen: &preview::Dialog, number: usize) -> Result<String, String> {
-    let (Some(choice), Some(keys)) = (
-        seen.choices.get(number.wrapping_sub(1)),
-        seen.keys_for(number),
-    ) else {
-        return Err(format!("there is no choice {number}"));
-    };
-    let now = dump_pane(pane, false)
-        .and_then(|screen| dialog_in(pane, &screen))
-        .map_err(|e| format!("not answered, cannot read the pane: {e}"))?;
-    if now.as_ref() != Some(seen) {
-        return Err("not answered: the question on screen changed, look again".to_owned());
-    }
-    let id = format!("terminal_{}", pane.1);
-    let mut args = vec![
-        "--session",
-        pane.0.as_str(),
-        "action",
-        "send-keys",
-        "--pane-id",
-        id.as_str(),
-    ];
-    args.extend(keys.iter().map(String::as_str));
-    if let Err(e) = process::run("zellij", &args, ZELLIJ_TIMEOUT) {
-        return Err(format!(
-            "cannot tell if choice {number} reached the pane, look at it: {e}"
-        ));
-    }
-    // Watch the pane until the question goes away. A slow pane or a failed
-    // read is not a failed answer: keep looking until SETTLE.
-    let deadline = Instant::now() + SETTLE;
-    let mut last = Err(String::new());
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(300));
-        last = dump_pane(pane, false).and_then(|screen| dialog_in(pane, &screen));
-        match &last {
-            Ok(None) => return Ok(format!("answered \"{choice}\"")),
-            Ok(Some(other)) if other != seen => {
-                return Ok(format!(
-                    "answered \"{choice}\", and it asks something else now"
-                ));
-            }
-            _ => {}
-        }
-    }
-    match last {
-        Err(e) => Err(format!(
-            "chose {number}, but cannot read the pane to check: {e}"
-        )),
-        _ => Err(format!(
-            "chose {number}, but the question is still on screen"
-        )),
-    }
-}
 
 /// Whether `pane` of `session` is the pane the tree runs in.
 fn own_pane(session: &str, pane: u32) -> bool {

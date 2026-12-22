@@ -73,6 +73,10 @@ pub mod setup;
 #[cfg(feature = "native")]
 pub mod map;
 
+/// Answering a pane's question from `cockpit-tree`, safely.
+#[cfg(feature = "native")]
+pub mod answer;
+
 /// The JSON report of `cockpit-tree --json`.
 #[cfg(feature = "native")]
 pub mod export;

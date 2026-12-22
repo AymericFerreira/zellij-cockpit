@@ -1,0 +1,43 @@
+
+[m [38;5;174m[49m[29m[28m[27m[25m[22m[24m[22m[23m▐[38;5;174m[48;5;16m[29m[28m[27m[25m[22m[24m[22m[23m▛███▛█[m   [39m[49m[29m[28m[27m[25m[1m[24m[22m[1m[23mClaude Code [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23mv2.1.354
+[38;5;174m[49m[29m[28m[27m[25m[22m[24m[22m[23m▝▜[38;5;174m[48;5;16m[29m[28m[27m[25m[22m[24m[22m[23m█████[38;5;174m[49m[29m[28m[27m[25m[22m[24m[22m[23m█▀  [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23mHaiku 5.5
+[38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m [38;5;174m[49m[29m[28m[27m[25m[22m[24m[22m[23m▝▝   ▝▝   [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m/tmp/demo-project/proj
+
+
+[38;5;248m[48;5;236m[29m[28m[27m[25m[22m[24m[22m[23m❯ [38;5;231m[48;5;236m[29m[28m[27m[25m[22m[24m[22m[23mUse the AskUserQuestion tool once, with 3 questions: favorite color (single choice: red, green, blue), pizza toppings (multi select: cheese, [39m[48;5;236m[29m[28m[27m[25m[22m[24m[22m[23m     
+[39m[48;5;236m[29m[28m[27m[25m[22m[24m[22m[23m  [38;5;231m[48;5;236m[29m[28m[27m[25m[22m[24m[22m[23molives, ham), and size (single choice: small, large). Do nothing else.[39m[48;5;236m[29m[28m[27m[25m[22m[24m[22m[23m                                                                            
+
+[38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m● [mAnswered Claude's questions:
+[m  [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m⎿  · What is your favorite color? → Blue
+[m     [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m· Which pizza toppings do you want? Pick all that apply. → Cheese, Ham
+[m     [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m· What size do you want? → Medium
+
+[38;5;231m[49m[29m[28m[27m[25m[22m[24m[22m[23m● [mYour answers:
+
+[m  - Favorite color: Blue
+[m  - Pizza toppings: Cheese and Ham
+[m  - Size: Medium
+
+[m  Medium was not one of the options I offered, so this answer came in as a custom reply. I did nothing else, as you asked.
+
+[38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m✻ Churned for 3s · done 8:51 PM
+
+[38;5;248m[48;5;236m[29m[28m[27m[25m[22m[24m[22m[23m❯ [38;5;231m[48;5;236m[29m[28m[27m[25m[22m[24m[22m[23mUse the AskUserQuestion tool once, with only 1 question: pizza toppings (multi select: cheese, olives, ham). Do nothing else.[39m[48;5;236m[29m[28m[27m[25m[22m[24m[22m[23m                     
+
+
+
+[m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[m  [39m[49m[29m[28m[27m[25m[1m[24m[22m[1m[23mAsk [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m· [mToppings
+
+[m  Which pizza toppings do you want? Pick all that apply.
+[m  [38;5;153m[49m[29m[28m[27m[25m[22m[24m[22m[23m❯ [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m1. [m[ ] [38;5;153m[49m[29m[28m[27m[25m[22m[24m[22m[23mCheese
+[m           [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23mCheese topping.
+[38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m    2. [38;5;114m[49m[29m[28m[27m[25m[22m[24m[22m[23m[✔][m Olives
+[m           [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23mOlives topping.
+[m    [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m3. [m[ ] Ham
+[m           [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23mHam topping.
+[38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m    4. [m[ ] [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23mType something else
+[m       [39m[49m[29m[28m[27m[25m[1m[24m[22m[1m[23mSubmit
+
+[m  [38;5;248m[49m[29m[28m[27m[25m[22m[24m[22m[23m↑/↓ to navigate · space to toggle · esc to cancel
+[38;5;244m[49m[29m[28m[27m[25m[22m[24m[22m[23m──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── Demo title rule check ─[m

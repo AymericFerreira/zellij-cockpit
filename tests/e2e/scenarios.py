@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -352,6 +353,192 @@ def answer_dialog_beside_a_panel(w: World) -> None:
     )
     w.wait_screen('answered "Yes"')
     input_box_is_cut(w, "Rate limiter work")
+
+
+# A question form with three questions: a choice, boxes, and a choice that
+# gets typed text.
+FORM = [
+    ("form", "Color|Pick a color"),
+    ("option", "Red|The color red."),
+    ("option", "Blue|The color blue."),
+    ("formmulti", "Toppings|Which toppings?"),
+    ("option", "Cheese|Cheese topping."),
+    ("option", "Ham|Ham topping."),
+    ("option", "Olives|Olive topping."),
+    ("form", "Size|Which size?"),
+    ("option", "Small|A small pizza."),
+    ("option", "Large|A large pizza."),
+]
+SUBMITTED = "form submitted Color=Blue Toppings=Cheese,Olives Size=Medium"
+
+
+def form_office(w: World, form: list[tuple[str, str]]) -> Agent:
+    """The office, with the install guide's agent on a question form."""
+    office(w)
+    guide = next(a for t in w.tabs for a in t.agents if a.scene.title == GUIDE)
+    guide.scene.form = form
+    guide.scene.name = "Pizza order"
+    return guide
+
+
+def keys_typed(w: World) -> list[str]:
+    """The keys the fake claudes got, as `typed <hex>` lines."""
+    return [l.split(" typed ", 1)[1] for l in w.claude_log.read_text().splitlines() if " typed " in l]
+
+
+def cue(w: World, session: str, keys: list[tuple[str, str]]) -> None:
+    """Play a cue in the fake claude of `session`, and wait for it."""
+    sessions = w.home / ".claude" / "sessions"
+    pid = next(
+        int(f.stem)
+        for f in sessions.glob("*.json")
+        if json.loads(f.read_text()).get("sessionId") == session
+    )
+    played = w.claude_log.read_text().count(f"cue {session}")
+    (w.root / "cues").mkdir(exist_ok=True)
+    (w.root / "cues" / session).write_text("".join(f"{k} {v}\n" for k, v in keys))
+    os.kill(pid, signal.SIGUSR1)
+    w.wait(
+        lambda: w.claude_log.read_text().count(f"cue {session}") > played,
+        10,
+        "the fake claude to play the cue",
+    )
+
+
+def open_form(w: World) -> str:
+    """Select the agent with the form, and open it with →."""
+    w.select("Rewrite the install")
+    w.wait_match(r"ashgrove-docs · ashgrove-docs · → answer")
+    w.keys("Right")
+    return w.wait_screen("Question 1 of 3 · Color")
+
+
+@scenario
+def answer_form(w: World) -> None:
+    """`→` answers a question form one step at a time, up to "Submit answers".
+
+    A digit picks a color, digits check two boxes, → presses "Next", and
+    "Type something else" types the size. The review tab waits: only 1
+    submits, and nothing presses Esc."""
+    form_office(w, FORM)
+    w.start()
+    screen = open_form(w)
+    check("Pick a color" in screen, "the question is not shown")
+    check("The color blue." in screen, "the descriptions are not shown")
+    w.type("2")
+    screen = w.wait_screen("Question 2 of 3 · Toppings")
+    check('answered "Blue"' in screen, "the tree does not say what it answered")
+    w.type("1")
+    w.wait_screen('checked "Cheese"')
+    w.type("3")
+    w.wait_screen('checked "Olives"')
+    screen = w.wait_screen("[✔] Olives")
+    check("[✔] Cheese" in screen and "[ ] Ham" in screen, "the boxes are wrong")
+    w.keys("Right")
+    w.wait_screen("Question 3 of 3 · Size")
+    w.type("3")
+    w.wait_screen("type your answer · enter send")
+    w.type("Medium")
+    w.wait_screen("Medium▏")
+    w.keys("Enter")
+    screen = w.wait_screen("Your answers")
+    check("Size:      Medium" in screen, "the review tab does not show the text")
+    check(SUBMITTED not in w.claude_log.read_text(), "the form was submitted on its own")
+    w.type("1")
+    w.wait(lambda: SUBMITTED in w.claude_log.read_text(), 10, "the form to be submitted")
+    w.wait_screen('answered "Submit answers"')
+    log = w.claude_log.read_text()
+    check("form cancelled" not in log, "the form was cancelled")
+    typed = keys_typed(w)
+    check("1b" in typed, f"no arrow reached the pane: {typed}")
+    check(
+        all(typed[i + 1 : i + 2] == ["5b42"] for i, k in enumerate(typed) if k == "1b"),
+        f"Esc reached the pane: {typed}",
+    )
+
+
+@scenario
+def answer_form_stale(w: World) -> None:
+    """A form that changed after `→` read it gets no key: "not answered"."""
+    form_office(w, FORM)
+    w.start()
+    open_form(w)
+    cue(w, "c-live-e", [("form", "Color|Pick a colour"), ("option", "Red|"), ("option", "Blue|")])
+    before = keys_typed(w)
+    w.type("2")
+    screen = flat(w.wait_screen("not answered"))
+    check("the question on screen changed" in screen, f"wrong message: {screen}")
+    time.sleep(1)
+    check(keys_typed(w) == before, f"a key reached the pane: {keys_typed(w)}")
+
+
+@scenario
+def answer_form_stale_text(w: World) -> None:
+    """The form goes away while its text is typed: Enter is not pressed,
+    and the tree says the text was not sent."""
+    form_office(w, FORM + [("formvanish", "")])
+    w.start()
+    open_form(w)
+    w.type("2")
+    w.wait_screen("Question 2 of 3 · Toppings")
+    w.type("1")
+    w.wait_screen('checked "Cheese"')
+    w.keys("Right")
+    w.wait_screen("Question 3 of 3 · Size")
+    w.type("3")
+    w.wait_screen("type your answer · enter send")
+    w.type("Medium")
+    enters = keys_typed(w).count("0d")
+    w.keys("Enter")
+    screen = flat(w.wait_screen("was not sent", timeout=15))
+    check("Claude's input box" in screen, f"wrong message: {screen}")
+    time.sleep(1)
+    check(keys_typed(w).count("0d") == enters, "Enter reached the pane")
+    check("4d" in keys_typed(w), "the text was not typed")
+
+
+@scenario
+def answer_form_commands(w: World) -> None:
+    """`cockpit-tree question` and `cockpit-tree answer --seen <id>` answer a
+    form; an old id presses nothing and exits with 1."""
+    form_office(w, FORM)
+    w.start()
+    pane = str(w.pane(GUIDE)["id"])
+    tree = str(w.bin / "cockpit-tree")
+
+    def question() -> dict:
+        out = w.run([tree, "question", w.session, pane])
+        check(out.returncode == 0, f"question failed: {out.stderr}")
+        return json.loads(out.stdout)
+
+    def answer(seen: str, *step: str) -> tuple[int, dict]:
+        out = w.run([tree, "answer", w.session, pane, "--seen", seen, *step])
+        return out.returncode, json.loads(out.stdout)
+
+    asked = w.wait(lambda: question(), 10, "the form to show")
+    check(asked["lines"] == ["Pick a color"], f"wrong question: {asked}")
+    check(asked["form"]["question"] == 1 and asked["form"]["questions"] == 3, f"{asked}")
+    check(asked["free_text"], "the question takes no text")
+    code, out = answer(asked["id"], "2")
+    check(code == 0 and out["message"] == 'answered "Blue"', f"{code} {out}")
+    check(out["question"]["form"]["question"] == 2, f"not on question 2: {out}")
+    before = keys_typed(w)
+    code, old = answer(asked["id"], "2")
+    check(code == 1 and not old["pressed"], f"an old id answered: {code} {old}")
+    check(keys_typed(w) == before, "a key reached the pane with an old id")
+    toppings = out["question"]
+    code, out = answer(toppings["id"], "1")
+    check(code == 0 and out["message"] == 'checked "Cheese"', f"{code} {out}")
+    code, out = answer(out["question"]["id"], "3")
+    check(code == 0, f"{code} {out}")
+    code, out = answer(out["question"]["id"], "--next")
+    check(code == 0 and out["question"]["form"]["question"] == 3, f"{code} {out}")
+    code, out = answer(out["question"]["id"], "--text", "Medium")
+    check(code == 0 and out["question"]["form"]["review"], f"{code} {out}")
+    check(SUBMITTED not in w.claude_log.read_text(), "the form was submitted on its own")
+    code, out = answer(out["question"]["id"], "1")
+    check(code == 0 and out["question"] is None, f"{code} {out}")
+    check(SUBMITTED in w.claude_log.read_text(), "the answers did not reach claude")
 
 
 def flat(screen: str) -> str:
