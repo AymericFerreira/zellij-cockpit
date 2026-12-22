@@ -133,7 +133,7 @@ pub fn neighbour(rows: &[Row], at: usize) -> Option<usize> {
     let pane = |i: usize| {
         rows.get(i)
             .and_then(|r| r.target.as_ref())
-            .map(|t| (&t.session, t.pane))
+            .and_then(|t| t.pane.as_ref())
     };
     let gone = pane(at);
     let other = |i: &usize| pane(*i).is_some_and(|p| Some(p) != gone);
@@ -311,8 +311,7 @@ mod tests {
         let row = |session: &str, pane: u32, url: Option<&str>| Row {
             spans: Vec::new(),
             target: Some(crate::tree::Target {
-                session: session.to_owned(),
-                pane,
+                pane: Some((session.to_owned(), pane)),
                 url: url.map(str::to_owned),
             }),
         };

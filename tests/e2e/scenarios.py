@@ -16,11 +16,11 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fixture import DARK, ENV, GUIDE, RATE, RETRY, office, pr_url, tag
-from kit import REPO, Agent, Failure, Scene, World, flock, kdl, marked
+from fixture import DARK, ENV, GUIDE, OWNER, RATE, RETRY, office, pr_url, tag
+from kit import REPO, Agent, Failure, Scene, World, flock, kdl, marked, open_pr
 
 SCENARIOS: dict[str, Callable[[World], None]] = {}
 
@@ -962,6 +962,98 @@ def board_status_off(w: World) -> None:
     w.type("y")
     w.wait_screen("select a PR row first")
     check(opened(w) == [], f"b opened something: {opened(w)}")
+
+
+def poke_list(w: World) -> None:
+    """Make the open PR list due now, as `poke` does for tags: refresh asks
+    for it at most once a minute."""
+    cache = w.cache / "zellij-cockpit"
+    path = cache / "open-prs.json"
+    with flock(cache / "prs" / ".lock"):
+        data = json.loads(path.read_text()) if path.exists() else {}
+        data["asked_ms"] = 0
+        tmp = cache / ".open-prs.json.poke"
+        tmp.write_text(json.dumps(data))
+        tmp.chmod(0o600)
+        tmp.replace(path)
+
+
+def days_ago(days: int) -> str:
+    when = datetime.now(timezone.utc) - timedelta(days=days)
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@scenario
+def open_prs_without_pane(w: World) -> None:
+    """Your open PRs that no pane holds show in their own group, where `o`
+    opens them. A PR with no change for 30 days shows only after `z`."""
+    office(w)
+    w.start()
+    # Hide the preview, so every row of the tree fits on screen.
+    w.type("p")
+    w.pr_answer(212, ci="PENDING")
+    tag(w, GUIDE, "ashgrove-docs", 212)
+    w.wait_screen("PR #212 CI…", 15)
+    owner = OWNER
+    listed = [
+        open_pr(pr_url("ashgrove-docs", 212), 212, "Rewrite the guide",
+                f"{owner}/ashgrove-docs", days_ago(0), ci="PENDING"),
+        open_pr(pr_url("copperfox-api", 300), 300, "Cache the token",
+                f"{owner}/copperfox-api", days_ago(1), ci="SUCCESS",
+                review="APPROVED"),
+        open_pr(pr_url("mossgate-web", 301), 301, "Old menu idea",
+                f"{owner}/mossgate-web", days_ago(40), draft=True),
+    ]
+    w.open_prs(listed)
+    poke_list(w)
+    w.run(["cockpit-pr", "refresh"], timeout=60)
+
+    tree = once(w)
+    check(tree.count("PR #212") == 1, f"#212 does not show once:\n{tree}")
+    group = tree[tree.find("open PRs without a pane") :]
+    check(
+        "2 open PRs without a pane" in tree and "PR #212" not in group,
+        f"#212 is in the group, or the group is wrong:\n{tree}",
+    )
+    check(
+        "PR #300 CI✓ ✓ready  Cache the token" in group,
+        f"#300 is not in the group:\n{tree}",
+    )
+    check("PR #301" not in tree, f"#301 shows, with no change for 40 days:\n{tree}")
+    check("▸ 1 with no change for 30 days" in group, f"no fold row:\n{tree}")
+
+    report = json.loads(w.run(["cockpit-tree", "--json"], timeout=30).stdout)
+    got = [(p["number"], p["folded"]) for p in report["open_prs_without_pane"]]
+    check(got == [(300, False), (301, True)], f"--json lists {got}")
+
+    w.wait_screen("2 open PRs without a pane", 15)
+    check("PR #301" not in w.screen(), "the tree shows #301 before z")
+    w.type("z")
+    w.wait_screen("PR #301 draft  Old menu idea")
+
+    # `o` opens a PR without a pane. A key that needs a pane says it has none.
+    w.type("/")
+    w.type("Cache the token")
+    w.keys("Enter")
+    w.type("G")
+    w.keys("Enter")
+    w.wait_screen("this PR has no pane")
+    w.type("o")
+    w.wait(lambda: len(opened(w)) == 1, 10, "o to open #300")
+    url = pr_url("copperfox-api", 300)
+    check(opened(w) == [url], f"o opened {opened(w)}, not {url}")
+    w.clear_filter()
+
+    # #300 and #301 are merged: the group goes.
+    w.open_prs(listed[:1])
+    poke_list(w)
+    w.run(["cockpit-pr", "refresh"], timeout=60)
+    w.wait_gone("open PRs without a pane", 15)
+    tree = once(w)
+    check(
+        "without a pane" not in tree and "PR #212" in tree,
+        f"the group stays, or #212 left:\n{tree}",
+    )
 
 
 @scenario

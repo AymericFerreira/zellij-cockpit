@@ -30,6 +30,9 @@ pub struct Report {
     pub sessions: Vec<Session>,
     pub repos: Vec<Repo>,
     pub panes: Vec<Pane>,
+    /// Your open PRs on GitHub that no pane shows, from the list
+    /// `cockpit-pr refresh` saves. The folded ones too.
+    pub open_prs_without_pane: Vec<OpenPr>,
     pub errors: Vec<Error>,
 }
 
@@ -126,6 +129,19 @@ pub struct Pr {
     pub draft: Option<bool>,
     /// Unresolved review threads, plus comments waiting for the author.
     pub comments: Option<u32>,
+}
+
+/// An open PR of yours that no pane shows.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct OpenPr {
+    #[serde(flatten)]
+    pub pr: Pr,
+    pub title: String,
+    /// GitHub's "last updated" time.
+    pub updated_at: String,
+    pub updated_unix: u64,
+    /// No change for more than 30 days: the text view hides it under `z`.
+    pub folded: bool,
 }
 
 /// A numbered dialog, like Claude Code's permission prompt.
@@ -258,6 +274,20 @@ where
             })
             .collect(),
         panes,
+        open_prs_without_pane: tree
+            .paneless
+            .prs
+            .iter()
+            .map(|p| (p, false))
+            .chain(tree.paneless.folded.iter().map(|p| (p, true)))
+            .map(|(p, folded)| OpenPr {
+                pr: pr(&p.pr),
+                title: p.title.clone(),
+                updated_at: time(tz, p.updated_ms),
+                updated_unix: p.updated_ms / 1000,
+                folded,
+            })
+            .collect(),
     }
 }
 
@@ -468,7 +498,31 @@ mod tests {
                 error: Some("cannot read session broken: timed out".into()),
             },
         ];
-        (tree::fold(repos, NOW, &montreal()), sessions)
+        let mut tree = tree::fold(repos, NOW, &montreal());
+        // #453 shows under its pane. #500 has no pane, and #20 had no
+        // change for 40 days.
+        let open = |n: u64, badges: &str, days: u64| crate::pr::OpenPr {
+            pr: crate::pr::Pr {
+                badges: badges.into(),
+                checked: true,
+                ..crate::pr::Pr::new(format!("https://github.com/you/api/pull/{n}"), n)
+            },
+            repo: "you/api".into(),
+            title: format!("title {n}"),
+            updated_ms: NOW - days * 24 * 3600 * 1000,
+        };
+        let list = crate::pr::OpenPrs {
+            checked_ms: NOW,
+            asked_ms: NOW,
+            total: 3,
+            prs: vec![
+                open(453, "CI✗", 0),
+                open(500, "CI✓ ✓ready", 1),
+                open(20, "draft", 40),
+            ],
+        };
+        tree::add_open_prs(&mut tree, &list, NOW);
+        (tree, sessions)
     }
 
     fn build(questions: Option<&HashMap<(String, u32), Dialog>>) -> serde_json::Value {
@@ -558,6 +612,22 @@ mod tests {
         let mut waiting = waiting;
         waiting["prs"] = prs;
         want["panes"] = json!([waiting, done, old]);
+        want["open_prs_without_pane"] = json!([
+            {"number": 500, "url": "https://github.com/you/api/pull/500",
+             "github_repo": "you/api", "badges": "CI✓ ✓ready", "checked": true,
+             "ci": "passed", "review": "approved", "ready": true,
+             "conflict": false, "draft": false, "comments": 0,
+             "title": "title 500",
+             "updated_at": "2026-12-01T10:00:00-05:00",
+             "updated_unix": 1_796_137_200u64, "folded": false},
+            {"number": 20, "url": "https://github.com/you/api/pull/20",
+             "github_repo": "you/api", "badges": "draft", "checked": true,
+             "ci": null, "review": null, "ready": false,
+             "conflict": false, "draft": true, "comments": 0,
+             "title": "title 20",
+             "updated_at": "2026-10-23T10:00:00-05:00",
+             "updated_unix": 1_792_767_600u64, "folded": true}
+        ]);
         assert_eq!(got, want);
     }
 

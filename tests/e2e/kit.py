@@ -221,6 +221,57 @@ def kdl(s: str) -> str:
 # ------------------------------------------------------------------ world
 
 
+def pr_object(
+    *,
+    state: str = "OPEN",
+    ci: str | None = None,
+    review: str | None = None,
+    threads: int = 0,
+    draft: bool = False,
+    conflict: bool = False,
+) -> dict:
+    """The fields of a PR that src/pr.rs reads for its badges."""
+    return {
+        "state": state,
+        "isDraft": draft,
+        "mergeable": "CONFLICTING" if conflict else "MERGEABLE",
+        "mergeStateStatus": "CLEAN"
+        if review == "APPROVED" and ci == "SUCCESS"
+        else "BLOCKED",
+        "reviewDecision": review,
+        "author": {"login": "dev"},
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "committedDate": "2026-11-30T15:00:00Z",
+                        "author": {"user": {"login": "dev"}},
+                        "committer": {"user": {"login": "dev"}},
+                        "statusCheckRollup": {"state": ci} if ci else None,
+                    }
+                }
+            ]
+        },
+        "latestReviews": {"nodes": [{"state": review}] if review else []},
+        "reviews": {"nodes": []},
+        "reviewThreads": {"nodes": [{"isResolved": False}] * threads},
+        "comments": {"nodes": []},
+    }
+
+
+def open_pr(url: str, number: int, title: str, repo: str, updated: str, **badges) -> dict:
+    """One PR of the open PR list: `repo` is `owner/name`, `updated` is
+    GitHub's `updatedAt`, and `badges` go to `pr_object`."""
+    return {
+        "url": url,
+        "number": number,
+        "title": title,
+        "updatedAt": updated,
+        "repository": {"nameWithOwner": repo},
+        **pr_object(**badges),
+    }
+
+
 class World:
     """A throwaway zellij world. Use it as a context manager: leaving the
     `with` block always cleans up, also on an error or Ctrl+C."""
@@ -521,35 +572,26 @@ class World:
     ) -> None:
         """What the fake gh says about PR `number`: the `pullRequest` object
         of STATUS_QUERY in src/pr.rs."""
-        answer = {
-            "state": state,
-            "isDraft": draft,
-            "mergeable": "CONFLICTING" if conflict else "MERGEABLE",
-            "mergeStateStatus": "CLEAN"
-            if review == "APPROVED" and ci == "SUCCESS"
-            else "BLOCKED",
-            "reviewDecision": review,
-            "author": {"login": "dev"},
-            "commits": {
-                "nodes": [
-                    {
-                        "commit": {
-                            "committedDate": "2026-11-30T15:00:00Z",
-                            "author": {"user": {"login": "dev"}},
-                            "committer": {"user": {"login": "dev"}},
-                            "statusCheckRollup": {"state": ci} if ci else None,
-                        }
-                    }
-                ]
-            },
-            "latestReviews": {"nodes": [{"state": review}] if review else []},
-            "reviews": {"nodes": []},
-            "reviewThreads": {"nodes": [{"isResolved": False}] * threads},
-            "comments": {"nodes": []},
-        }
+        answer = pr_object(
+            state=state,
+            ci=ci,
+            review=review,
+            threads=threads,
+            draft=draft,
+            conflict=conflict,
+        )
         tmp = self.gh_dir / f".pr-{number}.json"
         tmp.write_text(json.dumps(answer))
         tmp.replace(self.gh_dir / f"pr-{number}.json")
+
+    def open_prs(self, prs: list[dict]) -> None:
+        """What the fake gh says about your open PRs: the
+        `{totalCount, nodes}` of OPEN_PRS_QUERY in src/pr.rs. Each PR is an
+        `open_pr` dict."""
+        answer = {"totalCount": len(prs), "nodes": prs}
+        tmp = self.gh_dir / ".open-prs.json"
+        tmp.write_text(json.dumps(answer))
+        tmp.replace(self.gh_dir / "open-prs.json")
 
     def popup_config(self) -> str:
         """With `popup`: the cockpit theme, full frames, and the Alt t and

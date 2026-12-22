@@ -707,11 +707,10 @@ pub fn pane_name(base: &str, prs: &[Pr]) -> String {
     format!("{tags} · {base}")
 }
 
-/// GraphQL query for one PR. Variables: `owner`, `name`, `number`.
-pub const STATUS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      state isDraft mergeable mergeStateStatus reviewDecision
+/// The fields `summarize` reads, shared by `STATUS_QUERY` and `OPEN_PRS_QUERY`.
+macro_rules! badge_fields {
+    () => {
+        "state isDraft mergeable mergeStateStatus reviewDecision
       author { login }
       commits(last: 1) { nodes { commit {
         oid committedDate author { user { login } } committer { user { login } }
@@ -721,9 +720,141 @@ pub const STATUS_QUERY: &str = "query($owner: String!, $name: String!, $number: 
       reviews(last: 100) { nodes { submittedAt author { login } } }
       reviewThreads(first: 100) { nodes { isResolved } }
       comments(last: 100) { nodes { createdAt author { login __typename } } }
+"
+    };
+}
+
+/// GraphQL query for one PR. Variables: `owner`, `name`, `number`.
+pub const STATUS_QUERY: &str = concat!(
+    "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      ",
+    badge_fields!(),
+    "    }
+  }
+}"
+);
+
+/// How many open PRs `OPEN_PRS_QUERY` asks for: the ones that changed last.
+pub const OPEN_PRS_MAX: usize = 50;
+
+/// GraphQL query for every open PR you wrote, in every repo, the last
+/// changed first. `--jq .data.viewer.pullRequests` gives what `open_prs`
+/// reads. It costs 3 of the 5000 points GitHub gives per hour.
+pub const OPEN_PRS_QUERY: &str = concat!(
+    "query {
+  viewer {
+    pullRequests(first: 50, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      totalCount
+      nodes {
+      url number title updatedAt repository { nameWithOwner }
+      ",
+    badge_fields!(),
+    "      }
     }
   }
-}";
+}"
+);
+
+/// Your open PRs on GitHub, as `cockpit-pr refresh` saves them in
+/// `open_prs_path()`. The tree shows the ones no pane holds.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
+pub struct OpenPrs {
+    /// When `gh` was asked for this list, in Unix milliseconds. 0: never
+    /// answered. An answer asked for before this one is older: it is dropped.
+    #[serde(default)]
+    pub checked_ms: u64,
+    /// When a refresh last asked `gh`, answered or not, in Unix
+    /// milliseconds. A refresh asks at most once a minute.
+    #[serde(default)]
+    pub asked_ms: u64,
+    /// How many open PRs you have. More than `prs` holds when you have more
+    /// than `OPEN_PRS_MAX`.
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub prs: Vec<OpenPr>,
+}
+
+/// One open PR of the list.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
+pub struct OpenPr {
+    /// The URL, number, badges and last known values, as a tag keeps them.
+    pub pr: Pr,
+    /// `owner/name`.
+    pub repo: String,
+    pub title: String,
+    /// GitHub's "last updated" time, in Unix milliseconds. A new comment or
+    /// commit moves it.
+    pub updated_ms: u64,
+}
+
+impl OpenPrs {
+    /// True when the list holds `url`. GitHub writes the same URL in the
+    /// same case, but a URL typed by hand may differ.
+    pub fn has(&self, url: &str) -> bool {
+        self.prs.iter().any(|p| p.pr.url.eq_ignore_ascii_case(url))
+    }
+}
+
+/// Turn the answer to `OPEN_PRS_QUERY` (`{totalCount, nodes}`) into the
+/// list, with the badges of `summarize`. `before` is the list saved so far:
+/// each PR keeps its last known values from it, as a tag does. `asked_ms`
+/// is when `gh` was asked. None when the answer has no list at all.
+/// A node that is not an open PR with a plain GitHub URL is left out.
+pub fn open_prs(answer: &serde_json::Value, before: &OpenPrs, asked_ms: u64) -> Option<OpenPrs> {
+    let nodes = answer["nodes"].as_array()?;
+    let prs = nodes
+        .iter()
+        .filter_map(|node| {
+            let url = node["url"].as_str()?;
+            let number = node["number"].as_u64()?;
+            let parsed = parse_pr_url(url)?;
+            if parsed.number != number {
+                return None;
+            }
+            let known = before
+                .prs
+                .iter()
+                .find(|p| p.pr.url.eq_ignore_ascii_case(url))
+                .map(|p| p.pr.known_values())
+                .unwrap_or_default();
+            let status = summarize(node, &known)?;
+            if status.finished {
+                return None;
+            }
+            let updated_ms = time(&node["updatedAt"])
+                .and_then(|t| u64::try_from(t.timestamp_millis()).ok())
+                .unwrap_or(0);
+            Some(OpenPr {
+                pr: Pr {
+                    url: parsed.url,
+                    number,
+                    badges: status.badges,
+                    checked: true,
+                    known: status.known,
+                    asked_at: asked_ms,
+                },
+                repo: node["repository"]["nameWithOwner"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+                title: node["title"].as_str().unwrap_or("").to_owned(),
+                updated_ms,
+            })
+        })
+        .collect::<Vec<_>>();
+    Some(OpenPrs {
+        checked_ms: asked_ms,
+        asked_ms: before.asked_ms,
+        total: answer["totalCount"]
+            .as_u64()
+            .unwrap_or(prs.len() as u64)
+            .max(prs.len() as u64),
+        prs,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PrStatus {
@@ -966,6 +1097,16 @@ pub fn tags_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// The list of your open PRs, `open-prs.json` in `cache_dir()`. It is not in
+/// `tags_dir()`: `refresh` deletes any file there that is not a tag.
+pub fn open_prs_path() -> Option<PathBuf> {
+    Some(cache_dir()?.join("open-prs.json"))
+}
+
+pub fn load_open_prs(path: &Path) -> Option<OpenPrs> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -997,6 +1138,11 @@ pub fn load(path: &Path) -> Option<PaneTag> {
 /// exist yet, so a planted file or symlink makes the save fail instead of
 /// writing through it.
 pub fn save(path: &Path, tag: &PaneTag) -> std::io::Result<()> {
+    save_json(path, tag)
+}
+
+/// Save any value as `save` saves a tag.
+pub fn save_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU32, Ordering};
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -1008,7 +1154,7 @@ pub fn save(path: &Path, tag: &PaneTag) -> std::io::Result<()> {
     ));
     let mut file = private_file(fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
     let written = file
-        .write_all(serde_json::to_string_pretty(tag)?.as_bytes())
+        .write_all(serde_json::to_string_pretty(value)?.as_bytes())
         .and_then(|_| file.sync_all())
         .and_then(|_| fs::rename(&tmp, path));
     if written.is_err() {
@@ -1101,6 +1247,105 @@ mod tests {
 
     fn pr(n: u64) -> Pr {
         Pr::new(format!("https://github.com/o/r/pull/{n}"), n)
+    }
+
+    fn open_list_answer() -> serde_json::Value {
+        serde_json::from_str(include_str!("testdata/open-prs.json")).unwrap()
+    }
+
+    #[test]
+    fn the_open_pr_list_reads_the_graphql_answer() {
+        let list = open_prs(&open_list_answer(), &OpenPrs::default(), 1_000).unwrap();
+        let rows: Vec<(u64, &str, &str, &str)> = list
+            .prs
+            .iter()
+            .map(|p| {
+                (
+                    p.pr.number,
+                    p.repo.as_str(),
+                    p.title.as_str(),
+                    p.pr.badges.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    481,
+                    "fernlight-labs/copperfox-api",
+                    "Change the clock only when idle",
+                    "CI…"
+                ),
+                (
+                    477,
+                    "fernlight-labs/copperfox-api",
+                    "A stop writes the saves",
+                    "CI✓ ✓ready 💬1"
+                ),
+                (
+                    12,
+                    "fernlight-labs/mossgate-web",
+                    "New config page",
+                    "draft"
+                ),
+            ]
+        );
+        let first = &list.prs[0];
+        assert_eq!(
+            first.pr.url,
+            "https://github.com/fernlight-labs/copperfox-api/pull/481"
+        );
+        assert!(first.pr.checked);
+        assert_eq!(first.pr.asked_at, 1_000);
+        // 2026-12-22T16:16:36Z
+        assert_eq!(first.updated_ms, 1_797_956_196_000);
+        assert_eq!(list.total, 3);
+        assert_eq!(list.checked_ms, 1_000);
+    }
+
+    #[test]
+    fn the_open_pr_list_keeps_the_last_known_values() {
+        // GitHub still computes the merge state of #12: it says UNKNOWN.
+        // The conflict it found before stays.
+        let mut before = open_prs(&open_list_answer(), &OpenPrs::default(), 1_000).unwrap();
+        before.prs[2].pr.known.mergeable = Some("CONFLICTING".into());
+        before.asked_ms = 1_500;
+        let list = open_prs(&open_list_answer(), &before, 2_000).unwrap();
+        assert_eq!(list.prs[2].pr.badges, "⚠conflict draft");
+        assert_eq!(list.asked_ms, 1_500);
+        assert_eq!(list.checked_ms, 2_000);
+        // Without what came before, nothing is known.
+        let fresh = open_prs(&open_list_answer(), &OpenPrs::default(), 2_000).unwrap();
+        assert_eq!(fresh.prs[2].pr.badges, "draft");
+    }
+
+    #[test]
+    fn the_open_pr_list_skips_what_is_not_an_open_pr() {
+        let mut answer = open_list_answer();
+        answer["nodes"][0]["state"] = "MERGED".into();
+        answer["nodes"][1]["url"] = "javascript:alert(1)".into();
+        answer["nodes"][2]["number"] = 13.into();
+        answer["totalCount"] = 70.into();
+        let list = open_prs(&answer, &OpenPrs::default(), 1).unwrap();
+        assert!(list.prs.is_empty());
+        // More PRs than the list holds: the total says so.
+        assert_eq!(list.total, 70);
+        assert_eq!(
+            open_prs(&serde_json::json!({}), &OpenPrs::default(), 1),
+            None
+        );
+    }
+
+    #[test]
+    fn the_open_pr_query_asks_for_the_badge_fields() {
+        for query in [STATUS_QUERY, OPEN_PRS_QUERY] {
+            for field in ["mergeStateStatus", "statusCheckRollup", "reviewThreads"] {
+                assert!(query.contains(field), "{field} missing");
+            }
+        }
+        assert!(OPEN_PRS_QUERY.contains(&format!("first: {OPEN_PRS_MAX}")));
+        assert!(OPEN_PRS_QUERY.contains("nameWithOwner"));
     }
 
     #[test]

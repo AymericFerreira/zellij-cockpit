@@ -124,7 +124,14 @@ work  7 agents · 1 needs you
 │  └─ ◐ #195  PR #195 implementation status
 │        working: Running scenario S1 in the arm64 container · 4s  claude
 │        PR #453 CI✓ 💬1  https://github.com/you/Zenith/pull/453
-└─ ▸ 3 idle for more than a day
+├─ ▸ 3 idle for more than a day
+└─ 4 open PRs without a pane
+   ├─ you/api
+   │  ├─ PR #481 CI…  Change the clock only when idle
+   │  └─ PR #477 CI✓ ✓ready  A stop writes the saves
+   ├─ you/docs
+   │  └─ PR #12 draft  New config page
+   └─ ▸ 1 with no change for 30 days
 ```
 
 - **Repos** come from each pane's folder. A worktree groups with its main checkout.
@@ -149,6 +156,20 @@ work  7 agents · 1 needs you
   After a session restart, zellij forgets when a pane went idle.
   The tree then uses the time the agent itself reported.
   A pane with neither time never folds.
+- **Open PRs without a pane** go in their own group at the very bottom, grouped by GitHub repo.
+  These are all the open PRs you wrote on GitHub, in every repo, that no pane in the tree shows.
+  A PR whose pane holds its tag shows under that pane only.
+  A row shows the PR number, its badges and its title.
+  `cockpit-pr refresh` saves the list, see [How it works](#how-it-works): the tree never calls GitHub.
+  When the list is older than 5 minutes, the group row adds `checked 12m ago`.
+  The list holds the 50 open PRs that changed last. With more, the group row says `50 of 63`.
+  PRs with no change for more than 30 days fold behind the last row of the group.
+  The time is GitHub's "last updated", so a new comment or commit brings a PR back in view.
+  `z` shows them, together with the idle panes.
+  The count in the group row includes the folded PRs.
+  On these rows, `o` opens the PR, `y` copies its link, and `m` opens its map.
+  `Enter`, `x`, `→`, `n`, `R` and `b` say `this PR has no pane`.
+  The preview shows the PR's title and its link.
 
 Beside the tree, a preview shows the last lines of the selected pane.
 You can read what an agent asks, or the permission it waits for, without jumping to it.
@@ -199,7 +220,7 @@ It refreshes every 2 seconds. Keys:
 | `→` | answer the question the selected pane waits on; `←` goes back |
 | `n` | open a new tab with a new Claude Code conversation in the selected row's repo |
 | `R` | list the past Claude Code conversations of the selected row's repo, to resume one in a new tab; `Esc` goes back |
-| `z` | show or hide the panes idle for more than a day |
+| `z` | show or hide the panes idle for more than a day, and the open PRs with no change for 30 days |
 | `/` | filter the panes, see below |
 | `r` | refresh now |
 | `q` or `Esc` | quit; with a filter, `Esc` clears it first |
@@ -268,6 +289,7 @@ It opens the PR where `o` does, and copies its link too.
 Each press opens the next ready PR, in the order of the tree, and the first one again after the last.
 The footer says which one it opened, for example `opened #57 driftnote-cli, 1 of 2 ready`.
 It looks at every pane: the panes idle for more than a day, and the panes a filter hides, count too.
+The open PRs without a pane count too, after the PRs of the panes, folded or not.
 With no ready PR, the footer says `no PR is ready to merge`.
 A PR is ready when its last check said so: the tree reads the [PR tags](#what-it-shows), it does not ask GitHub.
 
@@ -277,8 +299,9 @@ A pane stays when the text is in its repo name or folder, its session, tab, titl
 Case does not matter.
 The tree keeps the repo line above each pane that stays, with the pane's PR and task lines.
 Panes idle for more than a day show too, under their row, when they match.
+An open PR without a pane stays when the text is in its number, its repo, its title or its link, folded or not.
 The line at the top still counts every pane, so it still tells you when a pane needs you.
-The footer shows the filter and how many panes match, such as `/zen  3 of 9`.
+The footer shows the filter and how many panes and open PRs without a pane match, such as `/zen  3 of 9`.
 `Backspace` edits the filter, `Enter` keeps it and gives the keys back to the tree, and `Esc` clears it.
 Press `/` again to edit a filter you kept.
 While you type, every key goes to the filter: `q` or `o` types a letter, it does not quit or open a PR.
@@ -497,6 +520,16 @@ Without it, every `question` is `null`, and `questions_read` is `false`.
       "prs": [], "question": null
     }
   ],
+  "open_prs_without_pane": [
+    {
+      "number": 12, "url": "https://github.com/you/docs/pull/12", "github_repo": "you/docs",
+      "badges": "draft", "checked": true,
+      "ci": null, "review": null, "ready": false,
+      "conflict": false, "draft": true, "comments": 0,
+      "title": "New config page",
+      "updated_at": "2026-11-30T10:12:00-05:00", "updated_unix": 1796051520, "folded": false
+    }
+  ],
   "errors": []
 }
 ```
@@ -543,6 +576,11 @@ The fields:
     A long command or file is cut after 12 lines, with a `…` line.
     Each of the `choices` has the `number` to press and its `text`.
     `selected` is the number the cursor is on.
+- `open_prs_without_pane`: your open PRs on GitHub that no pane shows, as the tree's group shows them, the folded ones last.
+  Each has the fields of a pane's PR, and also:
+  - `title`.
+  - `updated_at` and `updated_unix`: GitHub's "last updated" time.
+  - `folded`: no change for more than 30 days, so the text view hides it under `z`.
     `question` is `null` when the pane shows no numbered question.
     It is `null` for now too when the pane shows a question form of Claude Code's AskUserQuestion tool.
 - `errors`: what could not be read, each with its `session`, its `pane_id` when only one pane failed, and a `message`.
@@ -890,7 +928,7 @@ If one of them changes, or zellij moves, run `just autosave` again.
 ## How it works
 
 No always-on daemon.
-The only long-running process is the PR watcher, and it stops once no pane is tagged.
+The only long-running process is the PR watcher, and it stops once no pane is tagged and you have no open PR.
 Four pieces:
 
 ```
@@ -928,10 +966,20 @@ Four pieces:
     A title the program set, like Claude Code's, shows again and keeps changing with the program.
     To tell the two apart, `opened` reads `zellij action dump-layout`, which lists the panes that have a name.
     When a PR changes in a way worth knowing about, it runs your [notify hook](#pr-notifications), if you have one.
-  - `cockpit-pr watch` runs `refresh` every 20 seconds while any pane is tagged, so CI
+    It also saves the list of all your open PRs, in every repo, at most once a minute.
+    That is one more GraphQL call, on `viewer.pullRequests`, for the 50 PRs that changed last.
+    It costs 3 of the 5000 points GitHub gives per hour.
+    When `gh` fails, the old list stays.
+    The tree shows the PRs of this list that no pane shows.
+    When the list is missing or older than 3 minutes, the tree starts `cockpit-pr refresh` itself, at most once a minute.
+    That covers the time after a reboot, before any Claude session stops.
+    `--once` and `--json` only read the list: they never start a refresh.
+    Only PRs on a pane send notify events.
+  - `cockpit-pr watch` runs `refresh` every 20 seconds while any pane is tagged or you have an open PR, so CI
     results show up even when no Claude session is busy. `opened` and `refresh` start it.
-    Only one runs at a time, and it stops by itself once no tag is left.
+    Only one runs at a time, and it stops by itself once no tag and no open PR is left.
   - It keeps one small JSON file per tagged pane in `~/.cache/zellij-cockpit/prs/`,
+    the list of your open PRs in `~/.cache/zellij-cockpit/open-prs.json`,
     and logs what it does to `~/.cache/zellij-cockpit/pr.log`.
     When several panes hold the same PR, each refresh writes the same PR state to all of them.
     An answer from `gh` that is older than the one already saved is dropped,
