@@ -1520,7 +1520,7 @@ impl App {
         // The shortest one leaves room for a filter.
         let room = (footer.width as usize).saturating_sub(Line::from(spans.clone()).width());
         let board = self.snapshot.as_ref().is_some_and(|s| s.board_links);
-        let tree = tree_helps(self.map.is_some(), board);
+        let keys = key_helps(self.ready_only, self.map.is_some(), board);
         let helps: &[&str] = if self.resume.is_some() {
             &["↑↓ choose · enter resume in a new tab · esc back"]
         } else if self.typing {
@@ -1528,12 +1528,8 @@ impl App {
         } else if failing.is_some() {
             // No pane to act on: only these keys do something.
             &["r try now · q quit"]
-        } else if self.ready_only && self.map.is_some() {
-            READY_HELPS_MAP
-        } else if self.ready_only {
-            READY_HELPS
         } else {
-            &tree
+            &keys
         };
         spans.push(Span::styled(fit_help(helps, room), muted()));
         let text = Line::from(spans);
@@ -1689,19 +1685,19 @@ const TREE_HELP_BOARD: &str = "↑↓ move · enter jump · → answer · n new 
 /// The longest of `TREE_HELPS_MAP` with `b`.
 const TREE_HELP_MAP_BOARD: &str = "↑↓ move · enter jump · → answer · n new Claude · R resume · o open PR · m map · b board · O next ready · y copy link · x close · p preview · z folded · / filter · r refresh · q quit";
 
-/// The keys of the tree, longest first: with `m` when `map_url` is set,
-/// and with `b` in the longest when the status file has a board link.
-fn tree_helps(map: bool, board: bool) -> Vec<&'static str> {
-    let mut helps = if map { TREE_HELPS_MAP } else { TREE_HELPS }.to_vec();
+/// The keys of the tree, or of the view with only the ready PRs, longest
+/// first: with `m` when `map_url` is set, and with `b` on top when the
+/// status file has a board link.
+fn key_helps(ready: bool, map: bool, board: bool) -> Vec<&'static str> {
+    let (helps, with_b) = match (ready, map) {
+        (false, false) => (TREE_HELPS, TREE_HELP_BOARD),
+        (false, true) => (TREE_HELPS_MAP, TREE_HELP_MAP_BOARD),
+        (true, false) => (READY_HELPS, READY_HELP_BOARD),
+        (true, true) => (READY_HELPS_MAP, READY_HELP_MAP_BOARD),
+    };
+    let mut helps = helps.to_vec();
     if board {
-        helps.insert(
-            0,
-            if map {
-                TREE_HELP_MAP_BOARD
-            } else {
-                TREE_HELP_BOARD
-            },
-        );
+        helps.insert(0, with_b);
     }
     helps
 }
@@ -1718,6 +1714,13 @@ const READY_HELPS_MAP: &[&str] = &[
     "↑↓ move · o open PR · m map · O next ready · y copy · enter jump · / filter · q quit",
     "↑↓ move · o open · m map · O next · enter jump · q quit",
 ];
+
+/// The longest of `READY_HELPS` with `b`, on top of the others.
+const READY_HELP_BOARD: &str =
+    "↑↓ move · o open PR · b board · O next ready · y copy · enter jump · / filter · q quit";
+
+/// The longest of `READY_HELPS_MAP` with `b`.
+const READY_HELP_MAP_BOARD: &str = "↑↓ move · o open PR · m map · b board · O next ready · y copy · enter jump · / filter · q quit";
 
 /// "2 ready PRs · esc all", in the footer of the view with only the ready
 /// PRs.
@@ -2326,8 +2329,8 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, READY_HELPS, READY_HELPS_MAP, TREE_HELP_BOARD, TREE_HELPS, TREE_HELPS_MAP, fit_help,
-        launch, tree_helps,
+        App, READY_HELP_BOARD, READY_HELPS, READY_HELPS_MAP, TREE_HELP_BOARD, TREE_HELPS,
+        TREE_HELPS_MAP, fit_help, key_helps, launch,
     };
     use ratatui::text::Line;
     use std::process::Command;
@@ -2395,9 +2398,9 @@ mod tests {
 
     #[test]
     fn b_shows_only_in_the_longest_help() {
-        for map in [false, true] {
-            let with = tree_helps(map, true);
-            let without = tree_helps(map, false);
+        for (ready, map) in [(false, false), (false, true), (true, false), (true, true)] {
+            let with = key_helps(ready, map, true);
+            let without = key_helps(ready, map, false);
             assert!(with[0].contains("b board"), "{}", with[0]);
             assert_eq!(with[1..], without[..]);
             assert!(without.iter().all(|h| !h.contains("b board")));
@@ -2408,15 +2411,23 @@ mod tests {
             assert_eq!(with[0].replace(" · b board", ""), without[0]);
         }
         // A whole 180-column terminal shows `b` without `m`.
-        assert_eq!(fit_help(&tree_helps(false, true), 180), TREE_HELP_BOARD);
+        assert_eq!(
+            fit_help(&key_helps(false, false, true), 180),
+            TREE_HELP_BOARD
+        );
+        // The ready view shows `b` in a whole 100-column terminal.
+        assert_eq!(
+            fit_help(&key_helps(true, false, true), 100),
+            READY_HELP_BOARD
+        );
     }
 
     #[test]
     fn b_in_the_help_never_pushes_out_a_key() {
         // At any width, the help with `b` is the help without it, or the
         // same with `b` added.
-        for map in [false, true] {
-            let (with, without) = (tree_helps(map, true), tree_helps(map, false));
+        for (ready, map) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (with, without) = (key_helps(ready, map, true), key_helps(ready, map, false));
             for room in 0..=200 {
                 let (a, b) = (fit_help(&with, room), fit_help(&without, room));
                 assert!(

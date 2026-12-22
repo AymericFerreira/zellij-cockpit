@@ -94,14 +94,40 @@ pub fn age(updated: u64, now: u64) -> Age {
     }
 }
 
+/// The largest status file cockpit reads, in KiB. The tree reads it every
+/// 2 seconds and the bar every 3: a huge file would slow both.
+pub const MAX_KIB: u64 = 256;
+
 /// Read the status file at `path`, at `now` in Unix seconds. Ok(None): no
-/// file.
+/// file. A file above `MAX_KIB` is refused before it is read.
 pub fn load(path: &Path, now: u64) -> Result<Option<Status>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text, now).map(Some),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let max = MAX_KIB * 1024;
+    let too_big = |bytes: u64| {
+        format!(
+            "status.json is too big ({} KiB, at most {MAX_KIB})",
+            bytes.div_ceil(1024)
+        )
+    };
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    if size > max {
+        return Err(too_big(size));
     }
+    // The file may grow between the check and the read: read one byte past
+    // the limit at most.
+    let mut text = String::new();
+    file.take(max + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > max {
+        return Err(too_big(text.len() as u64));
+    }
+    parse(&text, now).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -374,5 +400,23 @@ mod tests {
         assert_eq!(parse(&text(NOW + FRESH_SECS + 1), NOW).unwrap_err(), why);
         // Milliseconds, by mistake.
         assert_eq!(parse(&text(NOW * 1000), NOW).unwrap_err(), why);
+    }
+
+    #[test]
+    fn a_file_too_big_is_refused() {
+        let dir = std::env::temp_dir().join(format!("cockpit-status-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("status.json");
+        let good = format!(r#"{{ "version": 1, "updated": {NOW} }}"#);
+        // Padded with spaces to exactly the limit: still read.
+        let at_limit = good.clone() + &" ".repeat((MAX_KIB * 1024) as usize - good.len());
+        std::fs::write(&path, &at_limit).unwrap();
+        assert!(load(&path, NOW).unwrap().is_some());
+        std::fs::write(&path, format!("{at_limit}{}", " ".repeat(1024))).unwrap();
+        assert_eq!(
+            load(&path, NOW).unwrap_err(),
+            "status.json is too big (257 KiB, at most 256)"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

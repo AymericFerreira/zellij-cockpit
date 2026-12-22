@@ -943,11 +943,24 @@ def board_status_off(w: World) -> None:
     check("b board" not in screen, f"the help offers b without a file:\n{screen}")
     check("need you" not in once(w), "--once shows a status text")
     w.select(RETRY)
-    # The tree reads keys in order: once `y` answered, `b` had its turn.
+
+    def footer() -> str:
+        return next(l for l in w.screen().splitlines() if f"/{RETRY}" in l)
+
+    # `b` alone: the next key would replace a message from it, so watch the
+    # footer for a while first. The tree draws a message as soon as it
+    # handles the key. Wait for the footer of a kept filter first.
+    w.wait_screen("1 of 5 · esc clear")
+    before = footer()
     w.type("b")
+    end = time.monotonic() + 2
+    while time.monotonic() < end:
+        now = footer()
+        check(now == before, f"b changed the footer:\n{before}\n{now}")
+        time.sleep(0.1)
+    # The tree reads keys in order: once `y` answered, `b` had its turn.
     w.type("y")
     w.wait_screen("select a PR row first")
-    check("board" not in w.screen(), f"b said something:\n{w.screen()}")
     check(opened(w) == [], f"b opened something: {opened(w)}")
 
 

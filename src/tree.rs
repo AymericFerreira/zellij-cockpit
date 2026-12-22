@@ -1314,7 +1314,8 @@ mod tests {
         });
         let rows = super::rows(&tree, false, false, NOW);
         assert_eq!(rows[1].text(), "├─ zenith  /w/zenith  2 need you  25m old");
-        assert!(rows[1].spans[4..].iter().all(|s| s.tone != Tone::Yellow));
+        let tones: Vec<Tone> = rows[1].spans[4..].iter().map(|s| s.tone).collect();
+        assert_eq!(tones, vec![Tone::Plain, Tone::Dim, Tone::Dim]);
         // The filter keeps it.
         let rows = rows_matching(&tree, "title 3", false, false, NOW);
         assert!(
