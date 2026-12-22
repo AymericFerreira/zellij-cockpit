@@ -33,6 +33,13 @@ pub struct Report {
     /// Your open PRs on GitHub that no pane shows, from the list
     /// `cockpit-pr refresh` saves. The folded ones too.
     pub open_prs_without_pane: Vec<OpenPr>,
+    /// When `cockpit-pr` last got the list from GitHub. Null when it never
+    /// did: then nobody knows whether you have open PRs.
+    pub open_prs_checked_at: Option<String>,
+    pub open_prs_checked_unix: Option<u64>,
+    /// How many open PRs GitHub had beyond the ones the list holds. They
+    /// can be missing from `open_prs_without_pane`.
+    pub open_prs_left_out: u64,
     pub errors: Vec<Error>,
 }
 
@@ -206,6 +213,7 @@ where
         now_ms,
         questions,
     } = *input;
+    let checked = Some(tree.paneless.checked_ms).filter(|&ms| ms > 0);
     let folded_ids: Vec<(&str, u32)> = tree
         .folded
         .iter()
@@ -288,6 +296,9 @@ where
                 folded,
             })
             .collect(),
+        open_prs_checked_at: checked.map(|ms| time(tz, ms)),
+        open_prs_checked_unix: checked.map(|ms| ms / 1000),
+        open_prs_left_out: tree.paneless.left_out,
     }
 }
 
@@ -628,6 +639,9 @@ mod tests {
              "updated_at": "2026-10-23T10:00:00-05:00",
              "updated_unix": 1_792_767_600u64, "folded": true}
         ]);
+        want["open_prs_checked_at"] = json!("2026-12-02T10:00:00-05:00");
+        want["open_prs_checked_unix"] = json!(1_796_223_600u64);
+        want["open_prs_left_out"] = json!(0);
         assert_eq!(got, want);
     }
 
@@ -699,6 +713,10 @@ mod tests {
         assert_eq!(got["panes"], json!([]));
         assert_eq!(got["sessions"], json!([]));
         assert_eq!(got["questions_read"], json!(true));
+        // No list was read: null says nobody knows, an empty list alone would not.
+        assert_eq!(got["open_prs_without_pane"], json!([]));
+        assert_eq!(got["open_prs_checked_at"], json!(null));
+        assert_eq!(got["open_prs_checked_unix"], json!(null));
         assert_eq!(
             got["errors"],
             json!([{"session": null, "pane_id": null,

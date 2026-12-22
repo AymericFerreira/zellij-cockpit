@@ -530,6 +530,8 @@ Without it, every `question` is `null`, and `questions_read` is `false`.
       "updated_at": "2026-11-30T10:12:00-05:00", "updated_unix": 1796051520, "folded": false
     }
   ],
+  "open_prs_checked_at": "2026-12-02T16:22:30-05:00", "open_prs_checked_unix": 1796246550,
+  "open_prs_left_out": 0,
   "errors": []
 }
 ```
@@ -576,13 +578,18 @@ The fields:
     A long command or file is cut after 12 lines, with a `…` line.
     Each of the `choices` has the `number` to press and its `text`.
     `selected` is the number the cursor is on.
-- `open_prs_without_pane`: your open PRs on GitHub that no pane shows, as the tree's group shows them, the folded ones last.
+    `question` is `null` when the pane shows no numbered question.
+    It is `null` for now too when the pane shows a question form of Claude Code's AskUserQuestion tool.
+- `open_prs_without_pane`: your open PRs on GitHub that no pane shows, in the order the tree shows them, the folded ones last.
+  The tree shows them by repo name, and in each repo the last changed first.
   Each has the fields of a pane's PR, and also:
   - `title`.
   - `updated_at` and `updated_unix`: GitHub's "last updated" time.
   - `folded`: no change for more than 30 days, so the text view hides it under `z`.
-    `question` is `null` when the pane shows no numbered question.
-    It is `null` for now too when the pane shows a question form of Claude Code's AskUserQuestion tool.
+- `open_prs_checked_at` and `open_prs_checked_unix`: when `cockpit-pr` last got the list of your open PRs from GitHub.
+  They are `null` when it never did. Then `open_prs_without_pane` is empty because nobody looked, not because you have no open PR.
+- `open_prs_left_out`: how many open PRs GitHub had beyond the 50 the list holds.
+  These can be missing from `open_prs_without_pane`.
 - `errors`: what could not be read, each with its `session`, its `pane_id` when only one pane failed, and a `message`.
   `session` is `null` when the sessions could not be listed at all.
   A session that could not be read has no panes in the report.

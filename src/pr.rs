@@ -790,14 +790,6 @@ pub struct OpenPr {
     pub updated_ms: u64,
 }
 
-impl OpenPrs {
-    /// True when the list holds `url`. GitHub writes the same URL in the
-    /// same case, but a URL typed by hand may differ.
-    pub fn has(&self, url: &str) -> bool {
-        self.prs.iter().any(|p| p.pr.url.eq_ignore_ascii_case(url))
-    }
-}
-
 /// Turn the answer to `OPEN_PRS_QUERY` (`{totalCount, nodes}`) into the
 /// list, with the badges of `summarize`. `before` is the list saved so far:
 /// each PR keeps its last known values from it, as a tag does. `asked_ms`

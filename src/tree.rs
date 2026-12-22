@@ -332,7 +332,7 @@ pub const OPEN_PRS_OLD_MS: u64 = 5 * 60 * 1000;
 /// `cockpit-pr refresh` saves. See `add_open_prs`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Paneless {
-    /// Changed in the last 30 days, the last changed first.
+    /// Changed in the last 30 days, in the order the tree shows them.
     pub prs: Vec<OpenPr>,
     /// No change for more than 30 days: they fold behind one row.
     pub folded: Vec<OpenPr>,
@@ -356,6 +356,8 @@ impl Paneless {
 /// Put the open PRs of `list` that no pane shows into the tree's group of
 /// open PRs without a pane. A PR shows under its pane only. A PR with no
 /// change for more than 30 days folds. A list never answered adds nothing.
+/// The PRs go by repo name, ignoring case, and in a repo the last changed
+/// first: the order the tree shows them in.
 pub fn add_open_prs(tree: &mut Tree, list: &OpenPrs, now_ms: u64) {
     if list.checked_ms == 0 {
         return;
@@ -370,6 +372,14 @@ pub fn add_open_prs(tree: &mut Tree, list: &OpenPrs, now_ms: u64) {
         .filter(|p| !shown.contains(&p.pr.url.to_lowercase()))
         .cloned()
         .partition(|p| now_ms.saturating_sub(p.updated_ms) > PR_FOLD_AFTER_MS);
+    // The order the tree shows them in, so `O` and `--json` follow it too.
+    let order = |a: &OpenPr, b: &OpenPr| {
+        (a.repo.to_lowercase(), std::cmp::Reverse(a.updated_ms))
+            .cmp(&(b.repo.to_lowercase(), std::cmp::Reverse(b.updated_ms)))
+    };
+    let (mut prs, mut folded) = (prs, folded);
+    prs.sort_by(order);
+    folded.sort_by(order);
     tree.paneless = Paneless {
         prs,
         folded,
@@ -645,13 +655,12 @@ fn rows_of(
 ///    └─ ▸ 2 with no change for 30 days
 /// ```
 fn paneless_rows(out: &mut Vec<Row>, group: &Paneless, show_folded: bool, now_ms: u64) {
-    let count = group.prs.len() + group.folded.len();
-    let prs = if count == 1 { "PR" } else { "PRs" };
+    let count = (group.prs.len() + group.folded.len()) as u64;
+    let all = count + group.left_out;
+    // The noun goes with the number just before it.
+    let prs = if all == 1 { "PR" } else { "PRs" };
     let says = if group.left_out > 0 {
-        format!(
-            "{count} of {} open {prs} without a pane",
-            count as u64 + group.left_out
-        )
+        format!("{count} of {all} open {prs} without a pane")
     } else {
         format!("{count} open {prs} without a pane")
     };
@@ -687,7 +696,7 @@ fn paneless_rows(out: &mut Vec<Row>, group: &Paneless, show_folded: bool, now_ms
 }
 
 /// Open PRs grouped by their GitHub repo, the repos by name. Each repo
-/// keeps the PRs in list order, the last changed first. `last`: nothing
+/// keeps the PRs in the order of `prs`, the last changed first. `last`: nothing
 /// comes after them under the same row.
 fn pr_repo_rows(out: &mut Vec<Row>, prs: &[OpenPr], lead: &str, last: bool) {
     let mut repos: Vec<&str> = Vec::new();
@@ -806,7 +815,13 @@ pub fn filter(tree: &Tree, query: &str) -> Tree {
         paneless: Paneless {
             prs: keep_prs(&tree.paneless.prs),
             folded: keep_prs(&tree.paneless.folded),
-            ..tree.paneless.clone()
+            checked_ms: tree.paneless.checked_ms,
+            // "1 of 14" would count PRs the filter hides.
+            left_out: if query.trim().is_empty() {
+                tree.paneless.left_out
+            } else {
+                0
+            },
         },
     }
 }
@@ -1061,7 +1076,9 @@ pub fn only_ready(tree: &Tree) -> Tree {
                 .cloned()
                 .collect(),
             folded: Vec::new(),
-            ..tree.paneless.clone()
+            checked_ms: tree.paneless.checked_ms,
+            // Only ready PRs show, so "1 of 63" would count other PRs.
+            left_out: 0,
         },
     }
 }
@@ -2115,8 +2132,6 @@ mod tests {
         assert_eq!(rows[2].text(), "   └─ ? tab 1  title 1");
     }
 
-    /// Old panes in three repos, as of Wednesday 10:00. Pane 4 went idle an
-    /// hour ago, the others on Monday.
     const DAY: u64 = 24 * 60 * 60 * 1000;
 
     /// An open PR in `repo` that last changed `ago_ms` before `now`.
@@ -2258,15 +2273,49 @@ mod tests {
             vec![
                 "work  0 agents",
                 "├─ no coding agent is running in zellij",
-                "└─ 1 of 63 open PR without a pane · checked 12m ago",
+                "└─ 1 of 63 open PRs without a pane · checked 12m ago",
                 "   └─ o/api",
                 "      └─ PR #481 CI…  title 481",
             ]
         );
+        // A filter and the ready view leave the PRs the list could not hold
+        // out of the count: they may not match.
+        assert_eq!(
+            rows_matching(&tree, "481", false, false, NOW)[1].text(),
+            "└─ 1 open PR without a pane · checked 12m ago"
+        );
+        assert_eq!(only_ready(&tree).paneless.left_out, 0);
         // A list never answered adds nothing.
         let mut tree = Tree::default();
         add_open_prs(&mut tree, &open_list(list.prs.clone(), 0), NOW);
         assert!(tree.paneless.is_empty());
+    }
+
+    #[test]
+    fn open_prs_keep_the_order_of_the_tree_everywhere() {
+        // GitHub lists them by last change. The tree shows them by repo,
+        // and `O` must step through them in that same order.
+        let mut tree = Tree::default();
+        let list = open_list(
+            vec![
+                open_pr("o/zeta", 1, "✓ready", NOW, 0),
+                open_pr("o/alpha", 3, "✓ready", NOW, DAY / 2),
+                open_pr("o/Beta", 4, "✓ready", NOW, DAY),
+                open_pr("o/alpha", 2, "✓ready", NOW, 2 * DAY),
+            ],
+            NOW,
+        );
+        add_open_prs(&mut tree, &list, NOW);
+        let shown: Vec<u64> = rows(&tree, false, false, NOW)
+            .iter()
+            .filter_map(|r| r.target.as_ref()?.url.as_ref())
+            .filter_map(|url| url.rsplit('/').next()?.parse().ok())
+            .collect();
+        assert_eq!(shown, vec![3, 2, 4, 1]);
+        let ready: Vec<u64> = ready_prs(&tree).iter().map(|r| r.number).collect();
+        assert_eq!(ready, shown);
+        let kept: Vec<u64> = tree.paneless.prs.iter().map(|p| p.pr.number).collect();
+        assert_eq!(kept, shown);
     }
 
     #[test]
@@ -2314,6 +2363,8 @@ mod tests {
         );
     }
 
+    /// Old panes in three repos, as of Wednesday 10:00. Pane 4 went idle an
+    /// hour ago, the others on Monday.
     fn old_panes() -> (Vec<Repo>, u64) {
         let tz = est();
         let now = at(&tz, WED, 10, 0);

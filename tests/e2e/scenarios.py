@@ -1007,6 +1007,14 @@ def open_prs_without_pane(w: World) -> None:
     w.open_prs(listed)
     poke_list(w)
     w.run(["cockpit-pr", "refresh"], timeout=60)
+    # The watcher may have taken the list between the poke and this
+    # refresh: wait until a refresh saved the new one.
+    saved = w.cache / "zellij-cockpit" / "open-prs.json"
+    w.wait(
+        lambda: saved.exists() and "/pull/300" in saved.read_text(),
+        30,
+        "the list with #300 to be saved",
+    )
 
     tree = once(w)
     check(tree.count("PR #212") == 1, f"#212 does not show once:\n{tree}")
