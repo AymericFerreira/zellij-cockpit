@@ -19,8 +19,8 @@ use zellij_tile::prelude::*;
 
 use zellij_cockpit::activity::{PaneRun, Tracker};
 use zellij_cockpit::bar::{
-    Attn, TabView, fit_title, human_duration, muted, tab_at, tab_attention, tab_chips, visible_len,
-    window_label,
+    Attn, TabView, board_segment, fit_title, human_duration, muted, tab_at, tab_attention,
+    tab_chips, visible_len, window_label,
 };
 use zellij_cockpit::config::DisplayConfig;
 use zellij_cockpit::types::{Metrics, ProviderUsage};
@@ -275,6 +275,9 @@ impl State {
     fn metric_segments(&self) -> Vec<String> {
         let m = &self.metrics;
         let mut segs = Vec::new();
+
+        // First, so it is the last one dropped when room is short.
+        segs.extend(board_segment(m.board.as_ref()));
 
         let thresholds = &self.display.thresholds;
 

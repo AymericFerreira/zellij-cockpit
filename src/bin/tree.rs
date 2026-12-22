@@ -57,6 +57,7 @@ use zellij_cockpit::pr::{self, PaneTag};
 use zellij_cockpit::preview;
 use zellij_cockpit::process;
 use zellij_cockpit::restart;
+use zellij_cockpit::status;
 use zellij_cockpit::tree::{self, Closes, Pane, Row, Target, Tone, Tree};
 
 const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,7 +90,7 @@ fn main() {
     if once || !std::io::stdout().is_terminal() {
         match Reader::default().read() {
             Ok(snapshot) => {
-                for e in &snapshot.errors {
+                for e in snapshot.errors.iter().chain(&snapshot.status_error) {
                     eprintln!("cockpit-tree: {e}");
                 }
                 // Not a single session could be read: an empty tree would
@@ -140,6 +141,12 @@ struct Snapshot {
     errors: Vec<String>,
     /// Each session listed, and why it could not be read.
     sessions: Vec<zellij_cockpit::export::SessionRead>,
+    /// The status file shows: `b` opens a repo's board page.
+    board: bool,
+    /// Some repo has a board link: the help shows `b`.
+    board_links: bool,
+    /// Why the status file could not be read.
+    status_error: Option<String>,
 }
 
 impl Snapshot {
@@ -200,12 +207,27 @@ impl Reader {
             Some(root)
         });
         // Weekends are counted out in the local time zone.
+        let mut tree = tree::fold(repos, now, &chrono::Local);
+        // Read each time: another program rewrites it.
+        let secs = now / 1000;
+        let (found, status_error) = match status::file().map(|path| status::load(&path, secs)) {
+            Some(Ok(found)) => (found, None),
+            Some(Err(e)) => (None, Some(format!("status.json: {e}"))),
+            None => (None, None),
+        };
+        let found = found.filter(|s| s.shown(secs));
+        if let Some(found) = &found {
+            tree::add_board(&mut tree, |path| found.note(path, secs));
+        }
         Ok(Snapshot {
-            tree: tree::fold(repos, now, &chrono::Local),
+            tree,
             many_sessions: sessions.len() > 1,
             now,
             errors,
             sessions: reads,
+            board: found.is_some(),
+            board_links: found.is_some_and(|s| s.has_links(secs)),
+            status_error,
         })
     }
 }
@@ -524,9 +546,10 @@ enum Done {
         worked: bool,
         message: String,
     },
-    /// A PR's map page opened in a browser, or why not. `asked`: the
-    /// number of keys pressed when `m` asked for it, see `App::keys`.
-    Map {
+    /// A PR's map page or a repo's board page opened in a browser, or why
+    /// not. `asked`: the number of keys pressed when `m` or `b` asked for
+    /// it, see `App::keys`.
+    Link {
         asked: u64,
         message: String,
     },
@@ -680,7 +703,7 @@ impl App {
                         self.message = Some(message);
                     }
                     // The popup stays: you may still want to open the PR.
-                    Done::Map { asked, message } => self.map_done(asked, message),
+                    Done::Link { asked, message } => self.link_done(asked, message),
                     Done::Answer(pane, outcome) => self.answered(pane, *outcome),
                     Done::Tab { worked, message } => {
                         self.opening = false;
@@ -788,6 +811,7 @@ impl App {
                     KeyCode::Char('m') if self.map_error.is_some() => {
                         self.message = self.map_error.clone();
                     }
+                    KeyCode::Char('b') if self.board_on() => self.open_board(&done),
                     KeyCode::Char('O') => self.open_next_ready(&done),
                     KeyCode::Char('y') => self.copy_link(),
                     KeyCode::Char('x') => self.ask_close(),
@@ -1353,17 +1377,61 @@ impl App {
                 Ok(Some(ip)) => format!("opened {url} on {ip}"),
                 Err(e) => format!("map: {e}"),
             };
-            let _ = done.send(Done::Map { asked, message });
+            let _ = done.send(Done::Link { asked, message });
         });
     }
 
-    /// What `m` asked for is done. `asked`: `keys` when `m` asked. A key
+    /// What `m` or `b` asked for is done. `asked`: `keys` when it asked. A key
     /// pressed since then may have put its own message in the footer: that
     /// newer one stays.
-    fn map_done(&mut self, asked: u64, message: String) {
+    fn link_done(&mut self, asked: u64, message: String) {
         if asked == self.keys || self.message.is_none() {
             self.message = Some(message);
         }
+    }
+
+    /// The status file shows, so `b` does something.
+    fn board_on(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.board)
+    }
+
+    /// `b`: open the board page of the selected row's repo, from the status
+    /// file. Like `o`, it opens here or on the computer you are attached
+    /// from. See `status`.
+    fn open_board(&mut self, done: &mpsc::Sender<Done>) {
+        let repo = match self.selected_repo() {
+            Ok(repo) => repo,
+            Err(e) => {
+                self.message = Some(e);
+                return;
+            }
+        };
+        let url = self.snapshot.as_ref().and_then(|s| {
+            s.tree
+                .repos
+                .iter()
+                .chain(&s.tree.folded)
+                .find(|r| r.path == repo.path)
+                .and_then(|r| r.board.as_ref())
+                .and_then(|note| note.url.clone())
+        });
+        let Some(url) = url else {
+            self.message = Some(preview::printable(&format!(
+                "no board link for {}",
+                repo.name
+            )));
+            return;
+        };
+        let done = done.clone();
+        let asked = self.keys;
+        std::thread::spawn(move || {
+            let message = match open_here_or_there(&url) {
+                Ok(None) => format!("opened {url}"),
+                Ok(Some(ip)) => format!("opened {url} on {ip}"),
+                Err(e) => format!("board: {e}"),
+            };
+            let _ = done.send(Done::Link { asked, message });
+        });
     }
 
     /// `O`: open the next PR that is ready to merge, without moving to it.
@@ -1531,6 +1599,12 @@ impl App {
                 Style::new().fg(Color::Red),
             ));
         }
+        if let Some(e) = self.snapshot.as_ref().and_then(|s| s.status_error.as_ref()) {
+            spans.push(Span::styled(
+                format!("{}   ", one_line(e)),
+                Style::new().fg(Color::Red),
+            ));
+        }
         if self.ready_only {
             let count = self
                 .snapshot
@@ -1544,6 +1618,8 @@ impl App {
         // The short help still fits a floating pane in an 80-column terminal.
         // The shortest one leaves room for a filter.
         let room = (footer.width as usize).saturating_sub(Line::from(spans.clone()).width());
+        let board = self.snapshot.as_ref().is_some_and(|s| s.board_links);
+        let keys = key_helps(self.ready_only, self.map.is_some(), board);
         let helps: &[&str] = if self.resume.is_some() {
             &["↑↓ choose · enter resume in a new tab · esc back"]
         } else if self.typing {
@@ -1551,14 +1627,8 @@ impl App {
         } else if failing.is_some() {
             // No pane to act on: only these keys do something.
             &["r try now · q quit"]
-        } else if self.ready_only && self.map.is_some() {
-            READY_HELPS_MAP
-        } else if self.ready_only {
-            READY_HELPS
-        } else if self.map.is_some() {
-            TREE_HELPS_MAP
         } else {
-            TREE_HELPS
+            &keys
         };
         spans.push(Span::styled(fit_help(helps, room), muted()));
         let text = Line::from(spans);
@@ -1708,6 +1778,30 @@ const TREE_HELPS_MAP: &[&str] = &[
     "↑↓ move · enter jump · / filter · q quit",
 ];
 
+/// The longest of `TREE_HELPS` with `b`, when the status file has a board
+/// link. It comes on top of the others, so `b` never costs a help a key.
+const TREE_HELP_BOARD: &str = "↑↓ move · enter jump · → answer · n new Claude · R resume · o open PR · b board · O next ready · y copy link · x close · p preview · z folded · / filter · r refresh · q quit";
+
+/// The longest of `TREE_HELPS_MAP` with `b`.
+const TREE_HELP_MAP_BOARD: &str = "↑↓ move · enter jump · → answer · n new Claude · R resume · o open PR · m map · b board · O next ready · y copy link · x close · p preview · z folded · / filter · r refresh · q quit";
+
+/// The keys of the tree, or of the view with only the ready PRs, longest
+/// first: with `m` when `map_url` is set, and with `b` on top when the
+/// status file has a board link.
+fn key_helps(ready: bool, map: bool, board: bool) -> Vec<&'static str> {
+    let (helps, with_b) = match (ready, map) {
+        (false, false) => (TREE_HELPS, TREE_HELP_BOARD),
+        (false, true) => (TREE_HELPS_MAP, TREE_HELP_MAP_BOARD),
+        (true, false) => (READY_HELPS, READY_HELP_BOARD),
+        (true, true) => (READY_HELPS_MAP, READY_HELP_MAP_BOARD),
+    };
+    let mut helps = helps.to_vec();
+    if board {
+        helps.insert(0, with_b);
+    }
+    helps
+}
+
 /// The keys of the view with only the ready PRs. `esc` goes back to the
 /// whole tree.
 const READY_HELPS: &[&str] = &[
@@ -1720,6 +1814,13 @@ const READY_HELPS_MAP: &[&str] = &[
     "↑↓ move · o open PR · m map · O next ready · y copy · enter jump · / filter · q quit",
     "↑↓ move · o open · m map · O next · enter jump · q quit",
 ];
+
+/// The longest of `READY_HELPS` with `b`, on top of the others.
+const READY_HELP_BOARD: &str =
+    "↑↓ move · o open PR · b board · O next ready · y copy · enter jump · / filter · q quit";
+
+/// The longest of `READY_HELPS_MAP` with `b`.
+const READY_HELP_MAP_BOARD: &str = "↑↓ move · o open PR · m map · b board · O next ready · y copy · enter jump · / filter · q quit";
 
 /// "2 ready PRs · esc all", in the footer of the view with only the ready
 /// PRs.
@@ -2449,8 +2550,9 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Answer, App, Asked, KeyCode, KeyEvent, KeyModifiers, Outcome, READY_HELPS, READY_HELPS_MAP,
-        TREE_HELPS, TREE_HELPS_MAP, fit_help, launch, mpsc, preview,
+        Answer, App, Asked, KeyCode, KeyEvent, KeyModifiers, Outcome, READY_HELP_BOARD,
+        READY_HELPS, READY_HELPS_MAP, TREE_HELP_BOARD, TREE_HELPS, TREE_HELPS_MAP, fit_help,
+        key_helps, launch, mpsc, preview,
     };
     use ratatui::text::Line;
     use std::process::Command;
@@ -2560,18 +2662,18 @@ mod tests {
             ..App::default()
         };
         // `m` was asked at key 0: a key came since, with its own message.
-        app.map_done(0, "opened http://localhost:8080/map/w/1".to_owned());
+        app.link_done(0, "opened http://localhost:8080/map/w/1".to_owned());
         assert_eq!(app.message.as_deref(), Some("copied the link"));
         // A key came since, but the footer is empty: the result shows.
         app.message = None;
-        app.map_done(0, "opened http://localhost:8080/map/w/1".to_owned());
+        app.link_done(0, "opened http://localhost:8080/map/w/1".to_owned());
         assert_eq!(
             app.message.as_deref(),
             Some("opened http://localhost:8080/map/w/1")
         );
         // No key since: the result shows, whatever the footer says.
         app.message = Some("still reading the zellij sessions".to_owned());
-        app.map_done(1, "map: cannot open it: xdg-open exit status: 3".to_owned());
+        app.link_done(1, "map: cannot open it: xdg-open exit status: 3".to_owned());
         assert_eq!(
             app.message.as_deref(),
             Some("map: cannot open it: xdg-open exit status: 3")
@@ -2591,6 +2693,48 @@ mod tests {
         assert_eq!(fit_help(READY_HELPS, 80), READY_HELPS[0]);
         // With `m`, a whole 180-column terminal still shows the longest.
         assert_eq!(fit_help(TREE_HELPS_MAP, 180), TREE_HELPS_MAP[0]);
+    }
+
+    #[test]
+    fn b_shows_only_in_the_longest_help() {
+        for (ready, map) in [(false, false), (false, true), (true, false), (true, true)] {
+            let with = key_helps(ready, map, true);
+            let without = key_helps(ready, map, false);
+            assert!(with[0].contains("b board"), "{}", with[0]);
+            assert_eq!(with[1..], without[..]);
+            assert!(without.iter().all(|h| !h.contains("b board")));
+            // The 80-column help is the same with or without `b`.
+            assert_eq!(fit_help(&with, 80), fit_help(&without, 80));
+            assert_eq!(fit_help(&with, 70), fit_help(&without, 70));
+            // Apart from `b`, the longest help is the one without it.
+            assert_eq!(with[0].replace(" · b board", ""), without[0]);
+        }
+        // A whole 180-column terminal shows `b` without `m`.
+        assert_eq!(
+            fit_help(&key_helps(false, false, true), 180),
+            TREE_HELP_BOARD
+        );
+        // The ready view shows `b` in a whole 100-column terminal.
+        assert_eq!(
+            fit_help(&key_helps(true, false, true), 100),
+            READY_HELP_BOARD
+        );
+    }
+
+    #[test]
+    fn b_in_the_help_never_pushes_out_a_key() {
+        // At any width, the help with `b` is the help without it, or the
+        // same with `b` added.
+        for (ready, map) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (with, without) = (key_helps(ready, map, true), key_helps(ready, map, false));
+            for room in 0..=200 {
+                let (a, b) = (fit_help(&with, room), fit_help(&without, room));
+                assert!(
+                    a == b || a.replace(" · b board", "") == b,
+                    "{room} columns: {a} | {b}"
+                );
+            }
+        }
     }
 
     #[test]

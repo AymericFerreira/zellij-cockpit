@@ -76,7 +76,8 @@ def run_tests(names: list[str], keep: bool) -> int:
         return 2
     for root in kit.sweep_stale():
         print(f"cleaned a world left by a dead run: {root}")
-    build = kit.build()
+    # With the bar: some scenarios check what it shows.
+    build = kit.build(wasm=True)
     print(f"zellij: {build.zellij}")
     chosen = names or list(SCENARIOS)
     results = []

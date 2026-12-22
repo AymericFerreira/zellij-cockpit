@@ -25,8 +25,8 @@ use sysinfo::System;
 
 use zellij_cockpit::alert::{self, Pending, Provider};
 use zellij_cockpit::system::{CpuUsage, MemUsage};
-use zellij_cockpit::types::{Metrics, ProviderUsage};
-use zellij_cockpit::{claude, codex, config, pr, process, tree};
+use zellij_cockpit::types::{Board, Metrics, ProviderUsage};
+use zellij_cockpit::{claude, codex, config, pr, process, status, tree};
 
 /// How long a local log scan stays fresh.
 const LOGS_TTL: i64 = 30;
@@ -154,9 +154,19 @@ fn main() {
         mem_pressure: mem.pressure,
         claude: usage.claude,
         codex: usage.codex,
+        board: board_now(),
     };
 
     println!("{}", serde_json::to_string(&metrics).unwrap_or_default());
+}
+
+/// The bar's count from the status file, when it is fresh. A file that
+/// cannot be read shows no count: the tree's footer says why.
+fn board_now() -> Option<Board> {
+    let path = status::file()?;
+    let now = u64::try_from(now_epoch()).unwrap_or(0);
+    let status = status::load(&path, now).ok()??;
+    status.bar_now(now)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

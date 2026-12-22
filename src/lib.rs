@@ -77,6 +77,10 @@ pub mod map;
 #[cfg(feature = "native")]
 pub mod answer;
 
+/// The status file: a text on each repo row, and a count for the bar.
+#[cfg(feature = "native")]
+pub mod status;
+
 /// The JSON report of `cockpit-tree --json`.
 #[cfg(feature = "native")]
 pub mod export;
