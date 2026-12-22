@@ -681,28 +681,7 @@ impl App {
                     }
                     // The popup stays: you may still want to open the PR.
                     Done::Map { asked, message } => self.map_done(asked, message),
-                    Done::Answer(pane, outcome) => {
-                        // Answered or not, the question you saw is gone or
-                        // out of date: read the pane again now, and show it.
-                        // A form that asks its next question stays open,
-                        // read again from the screen.
-                        self.pressing = false;
-                        self.answering = match outcome.now {
-                            Some(Asked::Form(form))
-                                if self.answering.as_ref().is_some_and(|a| a.pane == pane) =>
-                            {
-                                Some(Answer {
-                                    pane,
-                                    choice: form_row(&form),
-                                    asked: Asked::Form(form),
-                                    typing: None,
-                                })
-                            }
-                            _ => None,
-                        };
-                        self.previewing = None;
-                        self.message = Some(outcome.message);
-                    }
+                    Done::Answer(pane, outcome) => self.answered(pane, *outcome),
                     Done::Tab { worked, message } => {
                         self.opening = false;
                         // The new tab has focus, so the popup has nothing left to do.
@@ -1079,6 +1058,36 @@ impl App {
             _ => Step::Choice(answer.choice + 1),
         };
         self.press(step, done);
+    }
+
+    /// A step of the answer is over. Answered or not, the question you saw
+    /// is gone or out of date: read the pane again now, and show it. A form
+    /// stays open, read again from the screen. On the same question, the
+    /// highlight stays where it was: a box pressed does not move Claude's
+    /// cursor. A new question starts at Claude's cursor.
+    fn answered(&mut self, pane: PaneKey, outcome: Outcome) {
+        self.pressing = false;
+        let old = self.answering.take().filter(|a| a.pane == pane);
+        self.answering = match (outcome.now, old) {
+            (Some(Asked::Form(form)), Some(old)) => {
+                let rows = form.choices.len() + usize::from(form.button.is_some());
+                let choice = match &old.asked {
+                    Asked::Form(seen) if seen.same_question(&form) => {
+                        old.choice.min(rows.saturating_sub(1))
+                    }
+                    _ => form_row(&form),
+                };
+                Some(Answer {
+                    pane,
+                    choice,
+                    asked: Asked::Form(form),
+                    typing: None,
+                })
+            }
+            _ => None,
+        };
+        self.previewing = None;
+        self.message = Some(outcome.message);
     }
 
     /// Do one step of the answer in the pane, on a thread.
@@ -1900,8 +1909,12 @@ impl App {
             "answering…"
         } else if answer.typing.is_some() {
             "type your answer · enter send · esc stop typing"
-        } else if form.multi {
-            "↑↓ choose · enter or 1-9 check · → next · ← back"
+        } else if let Some(button) = form.button.as_deref().filter(|_| form.multi) {
+            // "Submit" on a form with one question sends the answers at once.
+            &format!(
+                "↑↓ choose · enter or 1-9 check · → {} · ← back",
+                button.to_lowercase()
+            )
         } else {
             "↑↓ choose · enter or 1-9 answer · ← back"
         };
@@ -2436,7 +2449,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Answer, App, Asked, KeyCode, KeyEvent, KeyModifiers, READY_HELPS, READY_HELPS_MAP,
+        Answer, App, Asked, KeyCode, KeyEvent, KeyModifiers, Outcome, READY_HELPS, READY_HELPS_MAP,
         TREE_HELPS, TREE_HELPS_MAP, fit_help, launch, mpsc, preview,
     };
     use ratatui::text::Line;
@@ -2467,6 +2480,57 @@ mod tests {
         assert!(!app.pressing);
         assert_eq!(app.answering.as_ref().map(|a| a.choice), Some(0));
         assert!(got.try_recv().is_err());
+    }
+
+    /// Down to Ham, then Enter checks it: Claude's cursor stays on the
+    /// first box, but the highlight stays on Ham, so a second Enter does
+    /// not check Cheese.
+    #[test]
+    fn the_highlight_stays_after_a_box_is_checked() {
+        let screen = include_str!("../testdata/form3-checked-claude-2.1.354-title-rule.ansi");
+        let before = screen.replacen("[✔]\u{1b}[m Ham", "[ ]\u{1b}[m Ham", 1);
+        let (seen, now) = (
+            preview::form(&before).unwrap(),
+            preview::form(screen).unwrap(),
+        );
+        assert_eq!(now.cursor, preview::FormCursor::Choice(0));
+        let pane = ("s".to_owned(), 1);
+        let mut app = App {
+            answering: Some(Answer {
+                pane: pane.clone(),
+                asked: Asked::Form(seen),
+                choice: 0,
+                typing: None,
+            }),
+            ..App::default()
+        };
+        let (done, _got) = mpsc::channel();
+        for _ in 0..2 {
+            app.answer_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &done);
+        }
+        app.pressing = true;
+        app.answered(
+            pane.clone(),
+            Outcome {
+                pressed: true,
+                clear: true,
+                message: "checked \"Ham\"".to_owned(),
+                now: Some(Asked::Form(now.clone())),
+            },
+        );
+        assert_eq!(app.answering.as_ref().map(|a| a.choice), Some(2));
+        // A new question starts at Claude's cursor.
+        let color = include_str!("../testdata/form3-color-claude-2.1.354-title-rule.ansi");
+        app.answered(
+            pane,
+            Outcome {
+                pressed: true,
+                clear: true,
+                message: String::new(),
+                now: Some(Asked::Form(preview::form(color).unwrap())),
+            },
+        );
+        assert_eq!(app.answering.as_ref().map(|a| a.choice), Some(0));
     }
 
     #[test]

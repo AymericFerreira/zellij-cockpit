@@ -14,7 +14,7 @@
 //!   submitted on our own: "Submit answers" is a choice like any other.
 //! - After the key, watch the pane up to `SETTLE` and say what happened.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::preview::{self, Dialog, Field, Form, FormCursor};
 use crate::process;
@@ -54,14 +54,19 @@ pub trait Pane {
     fn write(&mut self, text: &str) -> Result<(), String>;
     /// Wait a moment before the next read.
     fn pause(&mut self, time: Duration);
+    /// The time now. Tests use a fake clock.
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// The longest text that `Step::Text` types.
 pub const MAX_TEXT: usize = 300;
 
-/// How long to watch a pane after a key: `SETTLE_READS` reads, `POLL` apart.
+/// How long to watch a pane after a key, with reads `POLL` apart. No read
+/// starts after it, even when zellij is slow to answer.
+const SETTLE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(300);
-const SETTLE_READS: usize = 17;
 /// How long a move of the cursor or typed text can take to show.
 const SHOW_READS: usize = 7;
 
@@ -238,6 +243,12 @@ impl Outcome {
         }
     }
 
+    /// The same outcome, with what the pane asks now.
+    fn with_now(mut self, now: Option<Asked>) -> Outcome {
+        self.now = now;
+        self
+    }
+
     fn unclear(message: String, now: Option<Asked>) -> Outcome {
         Outcome {
             pressed: true,
@@ -262,7 +273,9 @@ impl Outcome {
 pub fn answer(pane: &mut impl Pane, seen: &Asked, step: &Step) -> Outcome {
     match (seen, step) {
         (Asked::Dialog(dialog), Step::Choice(n)) => press_choice(pane, dialog, *n),
-        (Asked::Dialog(_), _) => Outcome::not_pressed("a permission dialog takes a number"),
+        (Asked::Dialog(_), _) => {
+            Outcome::not_pressed("a permission dialog takes a number").with_now(Some(seen.clone()))
+        }
         (Asked::Form(form), step) => form_step(pane, form, step),
         (Asked::UnknownForm, _) => {
             Outcome::not_pressed("cockpit cannot read this form, open the pane")
@@ -278,15 +291,17 @@ fn press_choice(pane: &mut impl Pane, seen: &Dialog, number: usize) -> Outcome {
         seen.choices.get(number.wrapping_sub(1)),
         seen.keys_for(number),
     ) else {
-        return Outcome::refused(format!("there is no choice {number}"));
+        return Outcome::refused(format!("there is no choice {number}"))
+            .with_now(Some(Asked::Dialog(seen.clone())));
     };
     match pane
         .dump(false, false)
-        .and_then(|screen| dialog_in(pane, &screen))
+        .and_then(|screen| read_from(pane, &screen))
     {
         Err(e) => return Outcome::refused(format!("not answered, cannot read the pane: {e}")),
-        Ok(now) if now.as_ref() != Some(seen) => {
-            return Outcome::not_pressed("the question on screen changed, look again");
+        Ok(now) if now != Some(Asked::Dialog(seen.clone())) => {
+            return Outcome::not_pressed("the question on screen changed, look again")
+                .with_now(now);
         }
         Ok(_) => {}
     }
@@ -299,7 +314,8 @@ fn press_choice(pane: &mut impl Pane, seen: &Dialog, number: usize) -> Outcome {
     // Watch the pane until the question goes away. A slow pane or a failed
     // read is not a failed answer: keep looking until SETTLE.
     let mut last = Err(String::new());
-    for _ in 0..SETTLE_READS {
+    let deadline = pane.now() + SETTLE;
+    while pane.now() < deadline {
         pane.pause(POLL);
         // A question form can come next, so read it too.
         let now = pane
@@ -368,49 +384,64 @@ fn squashed(text: &str) -> String {
 
 /// One step on a question form, see `Step`.
 fn form_step(pane: &mut impl Pane, seen: &Form, step: &Step) -> Outcome {
-    // What the step needs from the question, before any read.
+    if let Some(refused) = refuse(seen, step) {
+        // The pane was read right before: it still shows the question.
+        return refused.with_now(Some(Asked::Form(seen.clone())));
+    }
+    form_keys(pane, seen, step)
+}
+
+/// Why `step` cannot be done on `seen`, from what it shows. None: it can.
+fn refuse(seen: &Form, step: &Step) -> Option<Outcome> {
     let last = seen.choices.len();
+    let no = |message: String| Some(Outcome::not_pressed(message));
     match step {
         Step::Choice(n) => {
             if !(1..=last).contains(n) {
-                return Outcome::not_pressed(format!("there is no choice {n}"));
+                return no(format!("there is no choice {n}"));
             }
             if seen.other == Some(n - 1) {
-                return Outcome::not_pressed(format!(
+                return no(format!(
                     "choice {n} takes text: type it with \"{}\"",
                     seen.choices[n - 1].text
                 ));
             }
             if seen.multi && seen.choices[n - 1].text == preview::OTHER {
-                return Outcome::not_pressed("open the pane to type an answer here");
+                return no("open the pane to type an answer here".to_owned());
             }
             // In a text field or on the button, a digit would be typed.
             if !(seen.keys.contains("to select") || seen.keys.contains("to toggle")) {
-                return Outcome::not_pressed("the cursor is not on a choice, open the pane");
+                return no("the cursor is not on a choice, open the pane".to_owned());
             }
         }
         Step::Next => {
             if seen.button.is_none() || cursor_row(seen).is_none() {
-                return Outcome::not_pressed("this question has no Next button");
+                return no("this question has no Next button".to_owned());
             }
         }
         Step::Text(text) => {
             if let Err(e) = check_text(text) {
-                return Outcome::not_pressed(e);
+                return no(e);
             }
             if seen.other.is_none() || cursor_row(seen).is_none() {
-                return Outcome::not_pressed("this question takes no typed answer");
+                return no("this question takes no typed answer".to_owned());
             }
             if !seen.styled {
-                return Outcome::not_pressed("cannot see the text field, open the pane");
+                return no("cannot see the text field, open the pane".to_owned());
             }
         }
     }
+    None
+}
+
+/// The keys of `step` on `seen`, each read and checked right before.
+fn form_keys(pane: &mut impl Pane, seen: &Form, step: &Step) -> Outcome {
     // Right before the first key: the pane must show the exact form.
     match read_form(pane) {
         Err(e) => return Outcome::not_pressed(format!("cannot read the pane: {e}")),
         Ok(now) if now.as_ref() != Some(seen) => {
-            return Outcome::not_pressed("the question on screen changed, look again");
+            return Outcome::not_pressed("the question on screen changed, look again")
+                .with_now(now.map(Asked::Form));
         }
         Ok(_) => {}
     }
@@ -539,13 +570,16 @@ fn move_to(
         )));
     }
     let mut now = None;
+    // A half drawn screen or a failed read can come first: read again
+    // until SHOW_READS is over. Another question stops it.
     for _ in 0..SHOW_READS {
         pane.pause(POLL);
         now = read_form(pane).ok().flatten();
         match &now {
             Some(f) if f.same_question(seen) && there(f) => return Ok(()),
             Some(f) if f.same_question(seen) => {}
-            _ => break,
+            Some(_) => break,
+            None => {}
         }
     }
     Err(Box::new(Outcome::unclear(
@@ -564,15 +598,22 @@ fn settle(
 ) -> Outcome {
     let mut last: Result<Option<Asked>, String> = Err(String::new());
     // A redraw can be read half done: a form cockpit cannot read counts
-    // only when it is still there at the end.
-    for _ in 0..SETTLE_READS {
+    // only when it is still there at the end, and a screen with no
+    // question only when the next read shows none either.
+    let mut gone_once = false;
+    let deadline = pane.now() + SETTLE;
+    while pane.now() < deadline {
         pane.pause(POLL);
         last = read(pane);
         let form = match &last {
             Ok(Some(Asked::Form(f))) => Some(f),
             Ok(Some(Asked::UnknownForm)) | Err(_) => continue,
+            Ok(None) if !std::mem::replace(&mut gone_once, true) => continue,
             Ok(_) => None,
         };
+        if !matches!(last, Ok(None)) {
+            gone_once = false;
+        }
         if let Some(message) = did(form) {
             let now = last.ok().flatten();
             let message = match &now {
@@ -608,6 +649,10 @@ mod tests {
         sent: Vec<String>,
         /// After this many sends, the screens move on to `after`.
         after: Option<(usize, Vec<String>)>,
+        /// A fake clock: `pause` moves it, and each read takes `read_time`.
+        start: Instant,
+        clock: Duration,
+        read_time: Duration,
     }
 
     impl Fake {
@@ -617,6 +662,9 @@ mod tests {
                 reads: 0,
                 sent: Vec::new(),
                 after: None,
+                start: Instant::now(),
+                clock: Duration::ZERO,
+                read_time: Duration::ZERO,
             }
         }
 
@@ -629,6 +677,7 @@ mod tests {
 
     impl Pane for Fake {
         fn dump(&mut self, _full: bool, _ansi: bool) -> Result<String, String> {
+            self.clock += self.read_time;
             if let Some((sends, screens)) = &self.after
                 && self.sent.len() >= *sends
             {
@@ -651,7 +700,13 @@ mod tests {
             Ok(())
         }
 
-        fn pause(&mut self, _time: Duration) {}
+        fn pause(&mut self, time: Duration) {
+            self.clock += time;
+        }
+
+        fn now(&mut self) -> Instant {
+            self.start + self.clock
+        }
     }
 
     const COLOR: &str = include_str!("testdata/form3-color-claude-2.1.354-title-rule.ansi");
@@ -774,6 +829,9 @@ mod tests {
         }
         fn pause(&mut self, time: Duration) {
             self.pane.pause(time)
+        }
+        fn now(&mut self) -> Instant {
+            self.pane.now()
         }
     }
 
@@ -1092,6 +1150,73 @@ mod tests {
         );
         assert_eq!(pane.pane.sent, ["text:Medium", "Enter"], "{out:?}");
         assert_eq!(out.code(), 0);
+    }
+
+    /// The watch after a key stops starting reads SETTLE after the key,
+    /// even when each read is slow.
+    #[test]
+    fn the_watch_ends_on_time_with_a_slow_pane() {
+        for seen in [
+            Asked::Form(form(COLOR)),
+            Asked::Dialog(preview::dialog(DIALOG).unwrap()),
+        ] {
+            let screen = if matches!(seen, Asked::Form(_)) {
+                COLOR
+            } else {
+                DIALOG
+            };
+            let mut pane = Fake::new(&[screen]);
+            pane.read_time = Duration::from_secs(4);
+            let out = answer(&mut pane, &seen, &Step::Choice(1));
+            assert_eq!(out.code(), 3, "{out:?}");
+            // The check before the key, then reads until 5 s after it.
+            assert!(pane.clock < Duration::from_secs(16), "{:?}", pane.clock);
+            assert!(pane.reads <= 6, "{} reads", pane.reads);
+        }
+    }
+
+    /// One read with no question can be a half drawn screen: read again.
+    #[test]
+    fn one_read_with_no_question_is_read_again() {
+        let mut pane = Fake::new(&[COLOR]).then(1, &[GONE, TOPPINGS]);
+        let out = answer(&mut pane, &Asked::Form(form(COLOR)), &Step::Choice(3));
+        assert_eq!(out.message, "answered \"Blue\"");
+        assert_eq!(out.now, Some(Asked::Form(form(TOPPINGS))));
+    }
+
+    /// After the moves to Next, a half drawn screen is read again.
+    #[test]
+    fn a_half_drawn_screen_after_the_moves_is_read_again() {
+        let on_next = include_str!("testdata/form3-on-next-claude-2.1.354-title-rule.txt").replace(
+            "  Ask  Color ✔   Toppings ✔   Size   Submit",
+            "  Ask  Color ✔  \u{1b}[7m Toppings ✔ \u{1b}[m  Size   Submit",
+        );
+        let half: String = on_next.lines().take(20).collect::<Vec<_>>().join("\n");
+        let mut pane = StepThrough {
+            pane: Fake::new(&[CHECKED]).then(1, &[&half, &on_next]),
+            later: Some((2, GONE.to_owned())),
+        };
+        let out = answer(&mut pane, &Asked::Form(form(CHECKED)), &Step::Next);
+        assert_eq!(pane.pane.sent, ["Down Down Down Down", "Enter"], "{out:?}");
+    }
+
+    /// A step refused while the pane still shows the question gives it
+    /// back, so a script and the tree keep it.
+    #[test]
+    fn a_refused_step_keeps_the_question() {
+        let mut pane = Fake::new(&[EMPTY]);
+        let out = answer(&mut pane, &Asked::Form(form(EMPTY)), &Step::Choice(1));
+        assert!(!out.pressed);
+        assert_eq!(out.now, Some(Asked::Form(form(EMPTY))));
+        // Changed: the question now on screen.
+        let mut pane = Fake::new(&[TOPPINGS]);
+        let out = answer(&mut pane, &Asked::Form(form(COLOR)), &Step::Choice(1));
+        assert!(!out.pressed);
+        assert_eq!(out.now, Some(Asked::Form(form(TOPPINGS))));
+        let dialog = preview::dialog(DIALOG).unwrap();
+        let mut pane = Fake::new(&[DIALOG]);
+        let out = answer(&mut pane, &Asked::Dialog(dialog.clone()), &Step::Choice(9));
+        assert_eq!(out.now, Some(Asked::Dialog(dialog)));
     }
 
     #[test]

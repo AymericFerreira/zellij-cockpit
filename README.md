@@ -178,6 +178,9 @@ Each key goes to the pane at once, and the view stays open on the next question,
 
 - On a question with one answer, a number or `Enter` picks the choice, and the form opens the next question.
 - On a question with boxes, a number or `Enter` checks or unchecks a box, and `→` presses "Next".
+- A form with one question has no last tab.
+  There, a number on a question with one answer sends the answer at once.
+  On a question with boxes, `→` presses "Submit", which sends the answers at once.
 - On "Type something else", `Enter` opens a text field in the tree.
   Type one line, then `Enter` sends it, and `Esc` stops typing without sending anything.
 - The last tab lists your answers, with "Submit answers" and "Cancel".

@@ -970,23 +970,39 @@ fn form_tabs(cells: &[Cell]) -> Option<(Vec<FormTab>, Option<usize>)> {
     if !rest.starts_with("  ") {
         return None;
     }
-    let tabs: Vec<FormTab> = rest
-        .split("  ")
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(tab)
+    // Each name with where it is on the line, in characters: two tabs can
+    // have the same name, so the open one is found by its place.
+    let start = line.chars().count() - rest.chars().count();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut blanks = 2;
+    for (i, c) in rest.chars().enumerate() {
+        if c == ' ' {
+            blanks += 1;
+        } else {
+            if blanks >= 2 {
+                spans.push((start + i, start + i));
+            }
+            blanks = 0;
+            if let Some(span) = spans.last_mut() {
+                span.1 = start + i + 1;
+            }
+        }
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let tabs: Vec<FormTab> = spans
+        .iter()
+        .map(|&(from, to)| tab(&chars[from..to].iter().collect::<String>()))
         .collect();
     if tabs.len() < 2 || tabs.last()?.name != "Submit" {
         return None;
     }
-    let reversed: String = cells
-        .iter()
-        .filter(|cell| cell.reverse)
-        .map(|cell| cell.c)
-        .collect();
-    let open = match reversed.trim() {
-        "" => None,
-        name => Some(tabs.iter().position(|t| t.name == tab(name).name)?),
+    let open = match cells.iter().position(|cell| cell.reverse && cell.c != ' ') {
+        None => None,
+        Some(at) => Some(
+            spans
+                .iter()
+                .position(|&(from, to)| (from..to).contains(&at))?,
+        ),
     };
     Some((tabs, open))
 }
@@ -2245,6 +2261,22 @@ mod tests {
         );
         assert_ne!(padded, FORM_EMPTY);
         assert_eq!(form(&padded).unwrap().field, Field::Empty);
+    }
+
+    /// Two tabs with the same name: the open one is found by its place.
+    #[test]
+    fn the_open_tab_is_found_by_its_place() {
+        let plain = strip_ansi(FORM_COLOR);
+        let twice = plain.replacen(
+            "  Ask  Color   Toppings   Size   Submit",
+            "  Ask  Color  \u{1b}[7m Color \u{1b}[m  Size   Submit",
+            1,
+        );
+        assert_ne!(twice, plain);
+        let f = form(&twice).unwrap();
+        assert_eq!(tab_names(&f)[..2], [("Color", false), ("Color", false)]);
+        assert_eq!(f.open, Some(1));
+        assert_eq!(f.number(), Some((2, 3)));
     }
 
     #[test]
