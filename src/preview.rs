@@ -824,11 +824,13 @@ pub fn form(dump: &str) -> Option<Form> {
                         None => (None, label),
                     },
                 };
-                // The placeholder of an empty field is dim, typed text is not.
+                // The placeholder of an empty field is dim, typed text is
+                // not. Skip the padding after it, like before a side panel.
                 other_dim = label == OTHER
                     && lines[i]
                         .iter()
                         .rev()
+                        .skip_while(|cell| cell.c.is_whitespace())
                         .take(OTHER.chars().count())
                         .all(|cell| cell.dim);
                 choices.push(FormChoice {
@@ -1982,6 +1984,35 @@ mod tests {
     const FORM_NARROW_NEXT: &str =
         include_str!("testdata/form2-narrow-on-next-claude-2.1.354-title-rule.ansi");
 
+    /// A form in one line: the tabs with ✔, the question, each choice with
+    /// its box and description, and the button.
+    fn summary(form: &Form) -> String {
+        let tabs: Vec<String> = form
+            .tabs
+            .iter()
+            .map(|t| format!("{}{}", t.name, if t.answered { " ✔" } else { "" }))
+            .collect();
+        let choices: Vec<String> = form
+            .choices
+            .iter()
+            .map(|c| {
+                let boxed = match c.checked {
+                    Some(true) => "[✔] ",
+                    Some(false) => "[ ] ",
+                    None => "",
+                };
+                format!("{boxed}{} ({})", c.text, c.detail.join(" "))
+            })
+            .collect();
+        format!(
+            "tabs: {} | {} | {} | button: {}",
+            tabs.join(", "),
+            form.question.join(" / "),
+            choices.join("; "),
+            form.button.as_deref().unwrap_or("-")
+        )
+    }
+
     fn texts(form: &Form) -> Vec<(&str, Option<bool>)> {
         form.choices
             .iter()
@@ -1997,37 +2028,94 @@ mod tests {
     }
 
     /// Every real form screen reads, with and without the title rule under
-    /// it, and with and without its styles. Each 2.1.354 screen was read
-    /// with `dump-screen --ansi`.
+    /// it, and with and without its styles: the tabs and their ✔, the
+    /// question, each choice with its box and description, and the button.
+    /// Each 2.1.354 screen was read with `dump-screen --ansi`.
     #[test]
     fn reads_every_real_form_screen() {
-        for screen in [
-            include_str!("testdata/form-claude-2.1.346-title-rule.txt"),
-            include_str!("testdata/form-multi-claude-2.1.346-title-rule.txt"),
-            include_str!("testdata/form-other-claude-2.1.346-title-rule.txt"),
-            include_str!("testdata/form-submit-claude-2.1.346-title-rule.txt"),
-            include_str!("testdata/form-single-claude-2.1.346-title-rule.txt"),
-            include_str!("testdata/form-narrow-claude-2.1.346-title-rule.txt"),
-            FORM_COLOR,
-            FORM_TOPPINGS,
-            FORM_CHECKED,
-            FORM_ON_NEXT,
-            FORM_SIZE,
-            FORM_EMPTY,
-            FORM_TEXT,
-            FORM_REVIEW,
-            FORM_REVIEW_PLAIN,
-            FORM_ONE_MULTI,
-            include_str!("testdata/form1-multi-on-submit-claude-2.1.354-title-rule.txt"),
-            include_str!("testdata/form3-multi-other-claude-2.1.354-title-rule.txt"),
-            FORM_NARROW_NEXT,
+        for (screen, want) in [
+            (
+                include_str!("testdata/form-claude-2.1.346-title-rule.txt"),
+                "tabs: Color, Toppings, Submit | What is your favorite color? | Red (The color red.); Green (The color green.); Blue (The color blue.); Type something else () | button: -",
+            ),
+            (
+                include_str!("testdata/form-multi-claude-2.1.346-title-rule.txt"),
+                "tabs: Color, Toppings, Submit | Which pizza toppings do you like? | [ ] Cheese (Cheese topping.); [ ] Olives (Olive topping.); [ ] Ham (Ham topping.); [ ] Type something else () | button: Next",
+            ),
+            (
+                include_str!("testdata/form-other-claude-2.1.346-title-rule.txt"),
+                "tabs: Color, Toppings, Submit | What is your favorite color? | Red (The color red.); Green (The color green.); Blue (The color blue.); Type something else () | button: -",
+            ),
+            (
+                include_str!("testdata/form-submit-claude-2.1.346-title-rule.txt"),
+                "tabs: Color, Toppings, Submit | Color:     Not answered / Toppings:  Not answered | Submit answers (); Cancel () | button: -",
+            ),
+            (
+                include_str!("testdata/form-single-claude-2.1.346-title-rule.txt"),
+                "tabs: Color | What is your favorite color? | Red (The color red.); Green (The color green.); Blue (The color blue.); Type something else () | button: -",
+            ),
+            (
+                include_str!("testdata/form-narrow-claude-2.1.346-title-rule.txt"),
+                "tabs: Color, Toppings, Submit | What is your favorite color? | Red (The color red.); Green (The color green.); Blue (The color blue.); Type something else () | button: -",
+            ),
+            (
+                FORM_COLOR,
+                "tabs: Color, Toppings, Size, Submit | What is your favorite color? | Red (The color red.); Green (The color green.); Blue (The color blue.); Type something else () | button: -",
+            ),
+            (
+                FORM_TOPPINGS,
+                "tabs: Color ✔, Toppings, Size, Submit | Which pizza toppings do you want? Pick all that apply. | [ ] Cheese (Cheese topping.); [ ] Olives (Olives topping.); [ ] Ham (Ham topping.); [ ] Type something else () | button: Next",
+            ),
+            (
+                FORM_CHECKED,
+                "tabs: Color ✔, Toppings ✔, Size, Submit | Which pizza toppings do you want? Pick all that apply. | [✔] Cheese (Cheese topping.); [ ] Olives (Olives topping.); [✔] Ham (Ham topping.); [ ] Type something else () | button: Next",
+            ),
+            (
+                FORM_ON_NEXT,
+                "tabs: Color ✔, Toppings ✔, Size, Submit | Which pizza toppings do you want? Pick all that apply. | [✔] Cheese (Cheese topping.); [ ] Olives (Olives topping.); [✔] Ham (Ham topping.); [ ] Type something else () | button: Next",
+            ),
+            (
+                FORM_SIZE,
+                "tabs: Color ✔, Toppings ✔, Size, Submit | What size do you want? | Small (A small size.); Large (A large size.); Type something else () | button: -",
+            ),
+            (
+                FORM_EMPTY,
+                "tabs: Color ✔, Toppings ✔, Size, Submit | What size do you want? | Small (A small size.); Large (A large size.); Type something else () | button: -",
+            ),
+            (
+                FORM_TEXT,
+                "tabs: Color ✔, Toppings ✔, Size, Submit | What size do you want? | Small (A small size.); Large (A large size.); Medium () | button: -",
+            ),
+            (
+                FORM_REVIEW,
+                "tabs: Color ✔, Toppings ✔, Size ✔, Submit | Color:     Blue / Toppings:  Cheese, Ham / Size:      Medium | Submit answers (); Cancel () | button: -",
+            ),
+            (
+                FORM_REVIEW_PLAIN,
+                "tabs: Color ✔, Toppings ✔, Size ✔, Submit | Color:     Blue / Toppings:  Cheese, Ham / Size:      Medium | Submit answers (); Cancel () | button: -",
+            ),
+            (
+                FORM_ONE_MULTI,
+                "tabs: Toppings | Which pizza toppings do you want? Pick all that apply. | [ ] Cheese (Cheese topping.); [✔] Olives (Olives topping.); [ ] Ham (Ham topping.); [ ] Type something else () | button: Submit",
+            ),
+            (
+                include_str!("testdata/form1-multi-on-submit-claude-2.1.354-title-rule.txt"),
+                "tabs: Toppings | Which pizza toppings do you want? Pick all that apply. | [ ] Cheese (Cheese topping.); [✔] Olives (Olives topping.); [ ] Ham (Ham topping.); [ ] Type something else () | button: Submit",
+            ),
+            (
+                include_str!("testdata/form3-multi-other-claude-2.1.354-title-rule.txt"),
+                "tabs: Color ✔, Toppings ✔, Size, Submit | Which pizza toppings do you want? Pick all that apply. | [✔] Cheese (Cheese topping.); [ ] Olives (Olives topping.); [✔] Ham (Ham topping.); [ ] Type something else () | button: Next",
+            ),
+            (
+                FORM_NARROW_NEXT,
+                "tabs: Toppings ✔, Size, Submit | Which pizza toppings do you want? Pick all / that apply. | [✔] Cheese (Cheese topping.); [ ] Olives (Olives topping.); [ ] Ham (Ham topping.); [ ] Type something else () | button: Next",
+            ),
         ] {
             let lines: Vec<&str> = screen.trim_end().lines().collect();
             let without_title = lines[..lines.len() - 1].join("\n");
             for screen in [screen.to_owned(), without_title, strip_ansi(screen)] {
                 let form = form(&screen).unwrap_or_else(|| panic!("no form in:\n{screen}"));
-                assert!(!form.question.is_empty());
-                assert!(form.choices.len() >= 2);
+                assert_eq!(summary(&form), want);
                 // Not a permission dialog either.
                 assert_eq!(dialog(&screen), None);
             }
@@ -2119,6 +2207,19 @@ mod tests {
         assert_eq!(form(&strip_ansi(FORM_EMPTY)).unwrap().field, Field::Unknown);
         // Not on it: no field.
         assert_eq!(form(FORM_SIZE).unwrap().field, Field::Closed);
+    }
+
+    /// Padding after the field, like before a side panel, is not part of
+    /// it: the field is still empty.
+    #[test]
+    fn an_empty_field_with_padding_after_it_is_empty() {
+        let padded = FORM_EMPTY.replacen(
+            "Type something else\n",
+            "Type something else\u{1b}[m                    \n",
+            1,
+        );
+        assert_ne!(padded, FORM_EMPTY);
+        assert_eq!(form(&padded).unwrap().field, Field::Empty);
     }
 
     #[test]

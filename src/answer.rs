@@ -225,10 +225,15 @@ pub struct Outcome {
 
 impl Outcome {
     fn not_pressed(message: impl Into<String>) -> Outcome {
+        Outcome::refused(format!("not answered: {}", message.into()))
+    }
+
+    /// Nothing was pressed, and `message` says why, as it is.
+    fn refused(message: String) -> Outcome {
         Outcome {
             pressed: false,
             clear: true,
-            message: format!("not answered: {}", message.into()),
+            message,
             now: None,
         }
     }
@@ -273,13 +278,13 @@ fn press_choice(pane: &mut impl Pane, seen: &Dialog, number: usize) -> Outcome {
         seen.choices.get(number.wrapping_sub(1)),
         seen.keys_for(number),
     ) else {
-        return Outcome::not_pressed(format!("there is no choice {number}"));
+        return Outcome::refused(format!("there is no choice {number}"));
     };
     match pane
         .dump(false, false)
         .and_then(|screen| dialog_in(pane, &screen))
     {
-        Err(e) => return Outcome::not_pressed(format!("cannot read the pane: {e}")),
+        Err(e) => return Outcome::refused(format!("not answered, cannot read the pane: {e}")),
         Ok(now) if now.as_ref() != Some(seen) => {
             return Outcome::not_pressed("the question on screen changed, look again");
         }
@@ -547,6 +552,8 @@ fn move_to(
 /// happened, or `SETTLE` is over.
 fn settle(pane: &mut impl Pane, did: impl Fn(Option<&Form>) -> Option<String>) -> Outcome {
     let mut last: Result<Option<Asked>, String> = Err(String::new());
+    // A redraw can be read half done: a form cockpit cannot read counts
+    // only when it is still there at the end.
     for _ in 0..SETTLE_READS {
         pane.pause(POLL);
         last = read(pane);
@@ -567,6 +574,9 @@ fn settle(pane: &mut impl Pane, did: impl Fn(Option<&Form>) -> Option<String>) -
     let now = last.as_ref().ok().cloned().flatten();
     let message = match last {
         Err(e) => format!("pressed, but cannot read the pane to check: {e}"),
+        Ok(Some(Asked::UnknownForm)) => {
+            "pressed, and it shows a form cockpit cannot read now, open the pane".to_owned()
+        }
         Ok(_) => "pressed, but the question is still on screen".to_owned(),
     };
     Outcome::unclear(message, now)
@@ -966,6 +976,55 @@ mod tests {
         let mut pane = Fake::new(&[TOPPINGS]);
         let out = answer(&mut pane, &Asked::Form(form(TOPPINGS)), &Step::Choice(4));
         assert!(!out.pressed && pane.sent.is_empty());
+    }
+
+    /// After the key, a form that cockpit cannot read: say so.
+    #[test]
+    fn a_form_cockpit_cannot_read_after_the_key_says_so() {
+        let unknown = COLOR.replacen("Ask ", "Xsk ", 1);
+        assert_eq!(preview::form(&unknown), None);
+        assert!(preview::ends_like_a_form(&unknown));
+        let mut pane = Fake::new(&[COLOR]).then(1, &[&unknown]);
+        let out = answer(&mut pane, &Asked::Form(form(COLOR)), &Step::Choice(2));
+        assert_eq!(pane.sent, ["2"]);
+        assert_eq!(
+            out.message,
+            "pressed, and it shows a form cockpit cannot read now, open the pane"
+        );
+        assert_eq!(out.code(), 3);
+        assert_eq!(out.now, Some(Asked::UnknownForm));
+    }
+
+    /// The permission dialog messages are the ones the tree showed before
+    /// forms.
+    #[test]
+    fn a_dialog_keeps_its_messages() {
+        let dialog = preview::dialog(DIALOG).unwrap();
+        let mut pane = Fake::new(&[DIALOG]);
+        let out = answer(&mut pane, &Asked::Dialog(dialog.clone()), &Step::Choice(9));
+        assert_eq!(out.message, "there is no choice 9");
+        let mut pane = Fake::new(&[COLOR]);
+        let out = answer(&mut pane, &Asked::Dialog(dialog.clone()), &Step::Choice(1));
+        assert_eq!(
+            out.message,
+            "not answered: the question on screen changed, look again"
+        );
+        struct Broken;
+        impl Pane for Broken {
+            fn dump(&mut self, _: bool, _: bool) -> Result<String, String> {
+                Err("no server".to_owned())
+            }
+            fn send_keys(&mut self, _: &[String]) -> Result<(), String> {
+                panic!("a key was sent")
+            }
+            fn write(&mut self, _: &str) -> Result<(), String> {
+                panic!("text was typed")
+            }
+            fn pause(&mut self, _: Duration) {}
+        }
+        let out = answer(&mut Broken, &Asked::Dialog(dialog), &Step::Choice(1));
+        assert_eq!(out.message, "not answered, cannot read the pane: no server");
+        assert_eq!(out.code(), 1);
     }
 
     #[test]

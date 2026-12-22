@@ -386,6 +386,12 @@ def keys_typed(w: World) -> list[str]:
     return [l.split(" typed ", 1)[1] for l in w.claude_log.read_text().splitlines() if " typed " in l]
 
 
+def enter_count(w: World) -> int:
+    """How many Enter keys the fake claudes got. The terminal can turn
+    Enter into a newline, so both count."""
+    return sum(k in ("0a", "0d") for k in keys_typed(w))
+
+
 def cue(w: World, session: str, keys: list[tuple[str, str]]) -> None:
     """Play a cue in the fake claude of `session`, and wait for it."""
     sessions = w.home / ".claude" / "sessions"
@@ -488,12 +494,14 @@ def answer_form_stale_text(w: World) -> None:
     w.type("3")
     w.wait_screen("type your answer · enter send")
     w.type("Medium")
-    enters = keys_typed(w).count("0d")
+    enters = enter_count(w)
+    # "Next" pressed Enter: the count sees Enter.
+    check(enters > 0, f"no Enter in the log: {keys_typed(w)}")
     w.keys("Enter")
     screen = flat(w.wait_screen("was not sent", timeout=15))
     check("Claude's input box" in screen, f"wrong message: {screen}")
     time.sleep(1)
-    check(keys_typed(w).count("0d") == enters, "Enter reached the pane")
+    check(enter_count(w) == enters, "Enter reached the pane")
     check("4d" in keys_typed(w), "the text was not typed")
 
 
@@ -525,6 +533,9 @@ def answer_form_commands(w: World) -> None:
     before = keys_typed(w)
     code, old = answer(asked["id"], "2")
     check(code == 1 and not old["pressed"], f"an old id answered: {code} {old}")
+    # Text that looks like a flag of the tree is text.
+    code, flag = answer(asked["id"], "--text", "--open-ready")
+    check(code == 1 and not flag["pressed"], f"a flag as text: {code} {flag}")
     check(keys_typed(w) == before, "a key reached the pane with an old id")
     toppings = out["question"]
     code, out = answer(toppings["id"], "1")

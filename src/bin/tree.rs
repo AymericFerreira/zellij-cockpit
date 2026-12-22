@@ -66,6 +66,12 @@ const REFRESH_EVERY: Duration = Duration::from_secs(2);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // First: the text of `answer --text` can look like any flag.
+    match args.first().map(String::as_str) {
+        Some("question") => std::process::exit(question_command(&args[1..])),
+        Some("answer") => std::process::exit(answer_command(&args[1..])),
+        _ => {}
+    }
     let once = args.iter().any(|a| a == "--once");
     let open_ready = args.iter().any(|a| a == "--open-ready");
     let popup = open_ready || args.iter().any(|a| a == "--popup");
@@ -76,11 +82,6 @@ fn main() {
             "cockpit-tree: --open-ready needs a terminal: it shows the tree when no PR or several PRs are ready"
         );
         std::process::exit(2);
-    }
-    match args.first().map(String::as_str) {
-        Some("question") => std::process::exit(question_command(&args[1..])),
-        Some("answer") => std::process::exit(answer_command(&args[1..])),
-        _ => {}
     }
     if let Some(code) = json_mode(&args) {
         std::process::exit(code);
@@ -1019,6 +1020,12 @@ impl App {
             }
             return;
         }
+        // A digit picks a choice, never the button after them.
+        let choices = match &answer.asked {
+            Asked::Form(form) => form.choices.len(),
+            Asked::Dialog(dialog) => dialog.choices.len(),
+            Asked::UnknownForm => 0,
+        };
         let rows = match &answer.asked {
             Asked::Form(form) => form.choices.len() + usize::from(form.button.is_some()),
             Asked::Dialog(dialog) => dialog.choices.len(),
@@ -1028,7 +1035,7 @@ impl App {
             KeyCode::Char(c) => c
                 .to_digit(10)
                 .map(|d| d as usize)
-                .filter(|d| (1..=rows.min(9)).contains(d)),
+                .filter(|d| (1..=choices.min(9)).contains(d)),
             _ => None,
         };
         match key.code {
@@ -2428,10 +2435,39 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, READY_HELPS, READY_HELPS_MAP, TREE_HELPS, TREE_HELPS_MAP, fit_help, launch};
+    use super::{
+        Answer, App, Asked, KeyCode, KeyEvent, KeyModifiers, READY_HELPS, READY_HELPS_MAP,
+        TREE_HELPS, TREE_HELPS_MAP, fit_help, launch, mpsc, preview,
+    };
     use ratatui::text::Line;
     use std::process::Command;
     use std::time::{Duration, Instant};
+
+    /// A digit one past the last choice is not the button: on a form with
+    /// one question, "Submit" would send the answers.
+    #[test]
+    fn a_digit_past_the_last_choice_does_nothing() {
+        let screen = include_str!("../testdata/form3-checked-claude-2.1.354-title-rule.ansi");
+        let form = preview::form(screen).unwrap();
+        assert_eq!(
+            (form.choices.len(), form.button.as_deref()),
+            (4, Some("Next"))
+        );
+        let mut app = App {
+            answering: Some(Answer {
+                pane: ("s".to_owned(), 1),
+                asked: Asked::Form(form),
+                choice: 0,
+                typing: None,
+            }),
+            ..App::default()
+        };
+        let (done, got) = mpsc::channel();
+        app.answer_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE), &done);
+        assert!(!app.pressing);
+        assert_eq!(app.answering.as_ref().map(|a| a.choice), Some(0));
+        assert!(got.try_recv().is_err());
+    }
 
     #[test]
     fn an_opener_that_still_runs_counts_as_opened() {
