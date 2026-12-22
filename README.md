@@ -441,7 +441,7 @@ Old data:
 Write a temp file and rename it, so cockpit never reads half a file.
 Write it again every few minutes, even when nothing changed, so it stays fresh.
 The tree reads it at each refresh, and the bar every 3 seconds.
-If the file is not valid JSON, or its version is not 1, it counts as no file, and the tree's footer says why.
+If the file is not valid JSON, its version is not 1, or it is bigger than 256 KiB, it counts as no file, and the tree's footer says why.
 
 ### JSON for scripts
 

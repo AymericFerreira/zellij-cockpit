@@ -108,12 +108,7 @@ pub fn load(path: &Path, now: u64) -> Result<Option<Status>, String> {
         Err(e) => return Err(e.to_string()),
     };
     let max = MAX_KIB * 1024;
-    let too_big = |bytes: u64| {
-        format!(
-            "status.json is too big ({} KiB, at most {MAX_KIB})",
-            bytes.div_ceil(1024)
-        )
-    };
+    let too_big = |bytes: u64| format!("too big ({} KiB, at most {MAX_KIB})", bytes.div_ceil(1024));
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     if size > max {
         return Err(too_big(size));
@@ -415,7 +410,7 @@ mod tests {
         std::fs::write(&path, format!("{at_limit}{}", " ".repeat(1024))).unwrap();
         assert_eq!(
             load(&path, NOW).unwrap_err(),
-            "status.json is too big (257 KiB, at most 256)"
+            "too big (257 KiB, at most 256)"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
