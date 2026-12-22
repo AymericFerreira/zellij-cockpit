@@ -333,22 +333,40 @@ fn is_cancel_line(line: &str) -> bool {
 /// The keys line of a question form (AskUserQuestion). It ends with "esc to
 /// cancel" too, but its choices are not answered like a dialog's:
 /// "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel".
-/// It says "space to toggle" on a question with boxes, "enter to submit"
-/// on "Type something else", and "enter to confirm" on "Next". A narrow
-/// pane can leave only "enter to confirm · esc to cancel". A permission
-/// dialog says none of these.
-fn is_form_keys(line: &str) -> bool {
-    let line = line.to_lowercase();
+/// It says "space to toggle" on a question with boxes, and "enter to
+/// submit" on "Type something else". A permission dialog says none of
+/// these.
+///
+/// On "Next" it says "enter to confirm", and a narrow pane can leave only
+/// "enter to confirm · esc to cancel". Other numbered prompts can say that
+/// too, so it counts only under a form's tabs line: see `has_form_tabs`.
+/// `lines[from..]` are the keys lines.
+fn is_form_keys<S: AsRef<str>>(lines: &[S], from: usize) -> bool {
+    let keys: Vec<&str> = lines[from..].iter().map(|l| l.as_ref().trim()).collect();
+    let keys = keys.join(" ").to_lowercase();
     [
         "to navigate",
         "to switch",
         "to select",
         "to toggle",
         "to submit",
-        "to confirm",
     ]
     .iter()
-    .any(|keys| line.contains(keys))
+    .any(|k| keys.contains(k))
+        || (keys.contains("to confirm") && has_form_tabs(&lines[..from]))
+}
+
+/// The first line under the last `─` rule is a form's tabs line: "Ask  Color
+/// ✔   Toppings   Submit", or "Ask · Color".
+fn has_form_tabs<S: AsRef<str>>(lines: &[S]) -> bool {
+    let Some(rule) = lines.iter().rposition(|l| is_rule(l.as_ref().trim())) else {
+        return false;
+    };
+    lines[rule + 1..]
+        .iter()
+        .map(|l| l.as_ref().trim())
+        .find(|l| !l.is_empty())
+        .is_some_and(|l| l.starts_with("Ask  ") || l.starts_with("Ask ·"))
 }
 
 /// The rule with the session's name that Claude Code 2.1.346 draws when the
@@ -395,8 +413,7 @@ fn fit_named_rule(line: &str, width: usize) -> String {
 /// gone. A question form's keys line is no cancel line (see `is_form_keys`).
 fn cancel_line_at<S: AsRef<str>>(lines: &[S]) -> Option<usize> {
     let (from, at) = keys_lines_at(lines)?;
-    let keys: Vec<&str> = lines[from..=at].iter().map(|l| l.as_ref().trim()).collect();
-    (is_cancel_line(lines[at].as_ref()) && !is_form_keys(&keys.join(" "))).then_some(at)
+    (is_cancel_line(lines[at].as_ref()) && !is_form_keys(&lines[..=at], from)).then_some(at)
 }
 
 /// The keys lines at the end of a dialog or a form, as the range
@@ -757,9 +774,8 @@ pub fn ends_like_a_form(dump: &str) -> bool {
         .iter()
         .map(|l| l.trim().to_owned())
         .collect();
-    keys_lines_at(&lines).is_some_and(|(from, at)| {
-        is_cancel_line(&lines[at]) && is_form_keys(&lines[from..=at].join(" "))
-    })
+    keys_lines_at(&lines)
+        .is_some_and(|(from, at)| is_cancel_line(&lines[at]) && is_form_keys(&lines[..=at], from))
 }
 
 /// The question form at the bottom of a pane's screen, if it shows one
@@ -789,7 +805,7 @@ pub fn form(dump: &str) -> Option<Form> {
     let text: Vec<String> = lines.iter().map(|l| text_of(l).trim().to_owned()).collect();
     let (from, at) = keys_lines_at(&text)?;
     let keys = text[from..=at].join(" ");
-    if !is_cancel_line(&text[at]) || !is_form_keys(&keys) {
+    if !is_cancel_line(&text[at]) || !is_form_keys(&text[..=at], from) {
         return None;
     }
     let rule = text[..from].iter().rposition(|l| is_rule(l))?;
@@ -808,6 +824,15 @@ pub fn form(dump: &str) -> Option<Form> {
     let mut other_dim = false;
     for &i in &rest[first..] {
         let line = text[i].as_str();
+        // A preview box beside the choices would mix into them.
+        if line.chars().any(|c| {
+            matches!(
+                c,
+                '│' | '┃' | '┌' | '┐' | '└' | '┘' | '╭' | '╮' | '╰' | '╯' | '├' | '┤'
+            )
+        }) {
+            return None;
+        }
         let on = line.starts_with('❯');
         if button.is_some() {
             return None;
@@ -2281,6 +2306,43 @@ mod tests {
         assert_ne!(a.id, form(FORM_EMPTY).unwrap().id);
         let d = dialog(include_str!("testdata/dialog-claude-2.1.346.txt")).unwrap();
         assert_eq!(d.id(), d.clone().id());
+    }
+
+    /// A numbered prompt that says "Enter to confirm" without a form's tabs
+    /// line is still a dialog.
+    #[test]
+    fn enter_to_confirm_without_tabs_is_a_dialog() {
+        let screen = "\
+────────────────────────────────────────
+ Do you trust the files in this folder?
+
+ ❯ 1. Yes, proceed
+   2. No, exit
+
+ Enter to confirm · Esc to cancel
+";
+        let d = dialog(screen).expect("a dialog");
+        assert_eq!(d.choices, ["Yes, proceed", "No, exit"]);
+        assert!(!ends_like_a_form(screen));
+        assert_eq!(form(screen), None);
+    }
+
+    /// A form with a preview box beside its choices: cockpit does not read
+    /// it, so the tree says to open the pane.
+    #[test]
+    fn a_form_with_a_preview_box_is_not_read() {
+        let plain = strip_ansi(FORM_COLOR);
+        assert!(form(&plain).is_some());
+        let boxed = plain
+            .replacen("  ❯ 1. Red", "  ❯ 1. Red          ┌──────────┐", 1)
+            .replacen(
+                "       The color red.",
+                "       The color red. │ #ff0000  │",
+                1,
+            );
+        assert_ne!(boxed, plain);
+        assert_eq!(form(&boxed), None);
+        assert!(ends_like_a_form(&boxed));
     }
 
     #[test]

@@ -301,18 +301,22 @@ fn press_choice(pane: &mut impl Pane, seen: &Dialog, number: usize) -> Outcome {
     let mut last = Err(String::new());
     for _ in 0..SETTLE_READS {
         pane.pause(POLL);
-        last = pane
+        // A question form can come next, so read it too.
+        let now = pane
             .dump(false, false)
-            .and_then(|screen| dialog_in(pane, &screen));
-        match &last {
+            .and_then(|screen| read_from(pane, &screen));
+        match now {
             Ok(None) => return done(format!("answered \"{choice}\""), None),
-            Ok(Some(other)) if other != seen => {
+            Ok(Some(Asked::Dialog(other))) if other == *seen => {
+                last = Ok(Some(other));
+            }
+            Ok(Some(other)) => {
                 return done(
                     format!("answered \"{choice}\", and it asks something else now"),
-                    Some(Asked::Dialog(other.clone())),
+                    Some(other),
                 );
             }
-            _ => {}
+            Err(e) => last = Err(e),
         }
     }
     match last {
@@ -416,7 +420,7 @@ fn form_step(pane: &mut impl Pane, seen: &Form, step: &Step) -> Outcome {
                 return Outcome::unclear(format!("cannot tell if {n} reached the pane: {e}"), None);
             }
             let choice = &seen.choices[n - 1];
-            settle(pane, |now| match (choice.checked, now) {
+            settle(pane, seen, |now| match (choice.checked, now) {
                 // A box: the same question, with this box flipped.
                 (Some(was), Some(now)) if now.same_question(seen) => {
                     (now.choices[n - 1].checked == Some(!was)).then(|| {
@@ -444,7 +448,7 @@ fn form_step(pane: &mut impl Pane, seen: &Form, step: &Step) -> Outcome {
                     None,
                 );
             }
-            settle(pane, |now| {
+            settle(pane, seen, |now| {
                 left(now, seen).then(|| format!("pressed \"{button}\""))
             })
         }
@@ -464,7 +468,10 @@ fn form_step(pane: &mut impl Pane, seen: &Form, step: &Step) -> Outcome {
             // Enter only once the field of that question shows the text.
             let mut now = None;
             let mut shows = false;
+            // A half drawn screen or a failed read can come first: read
+            // again until SHOW_READS is over. Another question stops it.
             for _ in 0..SHOW_READS {
+                pane.pause(POLL);
                 now = read_form(pane).ok().flatten();
                 match &now {
                     Some(f) if f.same_question(seen) => {
@@ -475,9 +482,9 @@ fn form_step(pane: &mut impl Pane, seen: &Form, step: &Step) -> Outcome {
                             break;
                         }
                     }
-                    _ => break,
+                    Some(_) => break,
+                    None => {}
                 }
-                pane.pause(POLL);
             }
             if !shows {
                 return Outcome::unclear(
@@ -493,7 +500,7 @@ fn form_step(pane: &mut impl Pane, seen: &Form, step: &Step) -> Outcome {
                     None,
                 );
             }
-            settle(pane, |now| {
+            settle(pane, seen, |now| {
                 left(now, seen).then(|| format!("answered \"{text}\""))
             })
         }
@@ -550,7 +557,11 @@ fn move_to(
 
 /// Watch the pane after the last key of a step, until `did` says what
 /// happened, or `SETTLE` is over.
-fn settle(pane: &mut impl Pane, did: impl Fn(Option<&Form>) -> Option<String>) -> Outcome {
+fn settle(
+    pane: &mut impl Pane,
+    seen: &Form,
+    did: impl Fn(Option<&Form>) -> Option<String>,
+) -> Outcome {
     let mut last: Result<Option<Asked>, String> = Err(String::new());
     // A redraw can be read half done: a form cockpit cannot read counts
     // only when it is still there at the end.
@@ -577,7 +588,10 @@ fn settle(pane: &mut impl Pane, did: impl Fn(Option<&Form>) -> Option<String>) -
         Ok(Some(Asked::UnknownForm)) => {
             "pressed, and it shows a form cockpit cannot read now, open the pane".to_owned()
         }
-        Ok(_) => "pressed, but the question is still on screen".to_owned(),
+        Ok(Some(Asked::Form(f))) if f.same_question(seen) => {
+            "pressed, but the question is still on screen".to_owned()
+        }
+        Ok(_) => "pressed, but the question went away, look at the pane".to_owned(),
     };
     Outcome::unclear(message, now)
 }
@@ -1025,6 +1039,59 @@ mod tests {
         let out = answer(&mut Broken, &Asked::Dialog(dialog), &Step::Choice(1));
         assert_eq!(out.message, "not answered, cannot read the pane: no server");
         assert_eq!(out.code(), 1);
+    }
+
+    /// A permission dialog answered, then a question form: it says so,
+    /// and gives the form.
+    #[test]
+    fn a_form_after_a_dialog_is_the_next_question() {
+        let dialog = preview::dialog(DIALOG).unwrap();
+        let mut pane = Fake::new(&[DIALOG]).then(1, &[COLOR]);
+        let out = answer(&mut pane, &Asked::Dialog(dialog.clone()), &Step::Choice(1));
+        assert_eq!(
+            out.message,
+            format!(
+                "answered \"{}\", and it asks something else now",
+                dialog.choices[0]
+            )
+        );
+        assert_eq!(out.now, Some(Asked::Form(form(COLOR))));
+        assert_eq!(out.code(), 0);
+    }
+
+    /// A box pressed, then the question went: not clear, and it says so.
+    #[test]
+    fn a_toggle_whose_question_went_away_says_so() {
+        for after in [GONE, COLOR] {
+            let mut pane = Fake::new(&[CHECKED]).then(1, &[after]);
+            let out = answer(&mut pane, &Asked::Form(form(CHECKED)), &Step::Choice(2));
+            assert_eq!(pane.sent, ["2"]);
+            assert_eq!(
+                out.message,
+                "pressed, but the question went away, look at the pane"
+            );
+            assert_eq!(out.code(), 3);
+        }
+    }
+
+    /// A half drawn screen right after the text is read again, then the
+    /// text shows and Enter goes.
+    #[test]
+    fn a_half_drawn_screen_after_the_text_is_read_again() {
+        let typed = with_text("Medium");
+        let half: String = typed.lines().take(20).collect::<Vec<_>>().join("\n");
+        assert_eq!(preview::form(&half), None);
+        let mut pane = StepThrough {
+            pane: Fake::new(&[EMPTY]).then(1, &[&half, &typed]),
+            later: Some((2, GONE.to_owned())),
+        };
+        let out = answer(
+            &mut pane,
+            &Asked::Form(form(EMPTY)),
+            &Step::Text("Medium".to_owned()),
+        );
+        assert_eq!(pane.pane.sent, ["text:Medium", "Enter"], "{out:?}");
+        assert_eq!(out.code(), 0);
     }
 
     #[test]

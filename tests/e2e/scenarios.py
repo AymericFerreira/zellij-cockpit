@@ -502,7 +502,8 @@ def answer_form_stale_text(w: World) -> None:
     check("Claude's input box" in screen, f"wrong message: {screen}")
     time.sleep(1)
     check(enter_count(w) == enters, "Enter reached the pane")
-    check("4d" in keys_typed(w), "the text was not typed")
+    medium = " ".join(f"{b:02x}" for b in b"Medium")
+    check(medium in " ".join(keys_typed(w)), f"the text was not typed: {keys_typed(w)}")
 
 
 @scenario
