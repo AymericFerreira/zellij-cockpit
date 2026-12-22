@@ -192,6 +192,7 @@ It refreshes every 2 seconds. Keys:
 | `o` | open the selected PR in a browser, and copy its link: on your Mac when you are attached from it over SSH, on this computer otherwise |
 | `O` | open the next PR that is ready to merge, without moving to it, see below |
 | `m` | open the selected PR's map page, where `o` opens the PR. Only when you set `map_url`, see [Map page of a PR](#map-page-of-a-pr) |
+| `b` | open the board page of the selected row's repo, where `o` opens a PR. Only when a status file gives the link, see [Status file](#status-file) |
 | `y` | copy the selected PR's link |
 | `x` | close the selected pane, after you press `y` to confirm; on a PR row, its pane. This stops the agent in it. The footer says when its tab or session closes too. Any other key keeps the pane |
 | `p` | show or hide the preview |
@@ -392,6 +393,55 @@ If the file is wrong, the footer says why, and `m` stays off.
 cockpit never loads the page itself: it only gives the link to the browser.
 Over SSH, the page opens on your Mac, like a PR, so there `localhost` is the Mac.
 In the view of `--open-ready`, `m` keeps the floating pane open, so you can still open the PR with `o`.
+
+### Status file
+
+Another program, for example a task board, can tell cockpit what waits in each repo.
+It writes one small file, `~/.config/zellij-cockpit/status.json` (or `$XDG_CONFIG_HOME/zellij-cockpit/status.json`).
+cockpit only reads it.
+With no file, nothing changes.
+
+```json
+{
+  "version": 1,
+  "updated": 1797540300,
+  "bar": { "label": "tasks", "count": 57 },
+  "repos": {
+    "/home/me/src/shop": {
+      "text": "2 need you · 1 plan waits",
+      "url": "https://board.example.com/?show=shop"
+    }
+  }
+}
+```
+
+- `updated` is when the writer wrote the file, in Unix seconds.
+  A time more than 10 minutes in the future is an error, such as milliseconds by mistake.
+- `bar` is optional.
+  The bar shows `label count` as the first number on its right, such as `tasks 57`.
+  It is the last one the bar drops when room is short, and it is hidden at 0.
+- A key of `repos` is the main checkout of a repo, the folder the tree shows on its row.
+- `text` shows on the repo's row, in yellow.
+  It is cut to 40 characters.
+- `url` is optional.
+  `b` opens it for the selected row's repo, and a click on the text opens it too.
+  It must be a plain http or https link, or cockpit drops it.
+  With no link, `b` says `no board link for <repo>`.
+
+```
+├─ shop  ~/src/shop  2 need you · 1 plan waits
+```
+
+Old data:
+- Up to 10 minutes old, it shows as is.
+- From 10 minutes to 1 hour old, the row shows the text dim, with its age, such as `25m old`.
+  The bar hides its count.
+- Older than 1 hour, it shows nowhere, and `b` does nothing.
+
+Write a temp file and rename it, so cockpit never reads half a file.
+Write it again every few minutes, even when nothing changed, so it stays fresh.
+The tree reads it at each refresh, and the bar every 3 seconds.
+If the file is not valid JSON, its version is not 1, or it is bigger than 256 KiB, it counts as no file, and the tree's footer says why.
 
 ### JSON for scripts
 
@@ -1109,6 +1159,7 @@ just e2e answer_dialog --keep     # keep the folder of a failed scenario
 
 They run the real `cockpit-tree` and `cockpit-pr` in a throwaway zellij session, with fake repos and fake agents.
 They need Linux, zellij 0.46, tmux, a C compiler, Python 3.11 or newer, `just`, and `systemd-escape` from systemd.
+They also build the bar, so they need the `wasm32-wasip1` Rust target: `rustup target add wasm32-wasip1`.
 Set `ZELLIJ_BIN` when the zellij on your PATH is not 0.46.
 CI runs them in the `e2e` job.
 
