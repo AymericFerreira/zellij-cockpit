@@ -255,6 +255,8 @@ pub struct Repo {
     pub name: String,
     pub path: String,
     pub panes: Vec<Pane>,
+    /// What the status file says about this repo, shown on its row.
+    pub board: Option<crate::status::Note>,
 }
 
 impl Repo {
@@ -289,7 +291,12 @@ pub fn group(panes: Vec<Pane>, mut repo_of: impl FnMut(&str) -> Option<String>) 
                 .filter(|n| !n.is_empty())
                 .unwrap_or(&path)
                 .to_owned();
-            Repo { name, path, panes }
+            Repo {
+                name,
+                path,
+                panes,
+                board: None,
+            }
         })
         .collect();
     repos.sort_by(|a, b| {
@@ -673,6 +680,10 @@ fn repo_rows(
         ],
         target: None,
     });
+    if let Some(note) = &repo.board {
+        let row = out.last_mut().expect("the repo row was just pushed");
+        row.spans.extend(board_spans(note));
+    }
     for (i, pane) in repo.panes.iter().enumerate() {
         let (branch, inner) = guides(i + 1 == repo.panes.len());
         let place = if many_sessions {
@@ -861,6 +872,38 @@ fn shorten(text: &str, max: usize) -> String {
     }
     let cut: String = text.chars().take(max - 1).collect();
     format!("{}…", cut.trim_end())
+}
+
+/// The status file's text on a repo row: yellow, or dim with its age when
+/// the data is old. The text links to the repo's board page, like a PR
+/// number links to the PR.
+fn board_spans(note: &crate::status::Note) -> Vec<Span> {
+    if note.text.is_empty() {
+        return Vec::new();
+    }
+    let tone = if note.old.is_some() {
+        Tone::Dim
+    } else {
+        Tone::Yellow
+    };
+    let mut spans = vec![
+        span("  ", Tone::Plain),
+        Span {
+            link: note.url.clone(),
+            ..span(&note.text, tone)
+        },
+    ];
+    if let Some(old) = &note.old {
+        spans.push(span(format!("  {old}"), Tone::Dim));
+    }
+    spans
+}
+
+/// Put the status file's text on each repo, folded or not.
+pub fn add_board(tree: &mut Tree, note: impl Fn(&str) -> Option<crate::status::Note>) {
+    for repo in tree.repos.iter_mut().chain(tree.folded.iter_mut()) {
+        repo.board = note(&repo.path);
+    }
 }
 
 /// The branch for an item, and the stem its children hang from.
@@ -1234,6 +1277,51 @@ mod tests {
         tag.applied = "title 2".into();
         let repo_of = |cwd: &str| Some(cwd.to_owned());
         group(panes("s", &list, &[tag], NOW), repo_of)
+    }
+
+    #[test]
+    fn a_repo_row_shows_its_board_text() {
+        use crate::status::Note;
+        let mut tree = unfolded(sample());
+        add_board(&mut tree, |path| {
+            (path == "/w/zenith").then(|| Note {
+                text: "2 need you · 1 plan waits".to_owned(),
+                url: Some("https://board.example.com/?show=zenith".to_owned()),
+                old: None,
+            })
+        });
+        let rows = rows(&tree, false, false, NOW);
+        assert_eq!(
+            rows[1].text(),
+            "├─ zenith  /w/zenith  2 need you · 1 plan waits"
+        );
+        let text = rows[1].spans.last().unwrap();
+        assert_eq!(text.tone, Tone::Yellow);
+        assert_eq!(
+            text.link.as_deref(),
+            Some("https://board.example.com/?show=zenith")
+        );
+        // No other row gets it.
+        assert_eq!(rows[6].text(), "└─ probe  /w/probe");
+
+        // Old data shows dim, with its age.
+        add_board(&mut tree, |path| {
+            (path == "/w/zenith").then(|| Note {
+                text: "2 need you".to_owned(),
+                url: None,
+                old: Some("25m old".to_owned()),
+            })
+        });
+        let rows = super::rows(&tree, false, false, NOW);
+        assert_eq!(rows[1].text(), "├─ zenith  /w/zenith  2 need you  25m old");
+        assert!(rows[1].spans[4..].iter().all(|s| s.tone != Tone::Yellow));
+        // The filter keeps it.
+        let rows = rows_matching(&tree, "title 3", false, false, NOW);
+        assert!(
+            rows[1].text().ends_with("2 need you  25m old"),
+            "{:?}",
+            rows[1]
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ use colored::Colorize;
 
 use crate::activity::Tracker;
 use crate::config::{DisplayConfig, Glyphs};
+use crate::types::Board;
 
 /// What the bar needs to know about one tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,6 +246,19 @@ pub fn fit_title(title: &str, width: usize) -> Option<String> {
     let mut out = out.trim_end().to_owned();
     out.push('…');
     Some(out)
+}
+
+/// The first segment on the right of the bar: the status file's count,
+/// as "tasks 57". None at 0, or with no count. The label comes from another
+/// program, so it is cleaned and cut here too.
+pub fn board_segment(board: Option<&Board>) -> Option<String> {
+    let board = board.filter(|b| b.count > 0)?;
+    let label = fit_title(&board.label, 20).unwrap_or_else(|| "tasks".to_owned());
+    Some(format!(
+        "{} {}",
+        muted(&label),
+        board.count.to_string().bright_yellow().bold()
+    ))
 }
 
 #[cfg(test)]
@@ -568,5 +582,36 @@ mod tests {
     #[test]
     fn visible_len_counts_the_marker_as_one_column() {
         assert_eq!(visible_len(" edit ▶ "), 8);
+    }
+
+    fn board(label: &str, count: u64) -> Board {
+        Board {
+            label: label.to_owned(),
+            count,
+        }
+    }
+
+    #[test]
+    fn the_board_segment_shows_its_count() {
+        let seg = board_segment(Some(&board("tasks", 57))).unwrap();
+        assert_eq!(strip_colors(&seg), "tasks 57");
+        assert_eq!(visible_len(&seg), 8);
+    }
+
+    #[test]
+    fn the_board_segment_is_left_out_at_0() {
+        assert_eq!(board_segment(Some(&board("tasks", 0))), None);
+        assert_eq!(board_segment(None), None);
+    }
+
+    #[test]
+    fn the_board_label_is_cleaned_and_cut() {
+        let seg = board_segment(Some(&board("ta\x1b[2Jsks", 3))).unwrap();
+        assert_eq!(strip_colors(&seg), "ta[2Jsks 3");
+        let seg = board_segment(Some(&board(&"x".repeat(30), 3))).unwrap();
+        assert_eq!(strip_colors(&seg), format!("{}… 3", "x".repeat(19)));
+        // A label too short to keep still gives a count with a name.
+        let seg = board_segment(Some(&board("", 3))).unwrap();
+        assert_eq!(strip_colors(&seg), "tasks 3");
     }
 }

@@ -28,6 +28,19 @@ pub struct Metrics {
     pub claude: ProviderUsage,
     /// Codex CLI usage (from `~/.codex`).
     pub codex: ProviderUsage,
+    /// The count from the status file, such as the tasks that need you on
+    /// a task board. None: no file, or its data is not fresh.
+    #[serde(default)]
+    pub board: Option<Board>,
+}
+
+/// The count the bar shows first on its right, as "tasks 57".
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct Board {
+    /// The word before the count, such as "tasks".
+    pub label: String,
+    pub count: u64,
 }
 
 /// Per-coding-agent usage: calendar-day totals plus the active rate-limit window.

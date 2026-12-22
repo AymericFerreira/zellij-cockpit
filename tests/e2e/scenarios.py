@@ -846,6 +846,111 @@ def map_key_wrong_setting(w: World) -> None:
     check(opened(w) == [], f"m opened something with a wrong map_url: {opened(w)}")
 
 
+BOARD_URL = "https://board.example.com/?show=copperfox-api"
+
+
+def write_status(w: World, updated: int, text: str, url: str = BOARD_URL) -> None:
+    """Write the status file as a task board would: a count for the bar,
+    and a text and a link for copperfox-api. A temp file, then a rename."""
+    settings = w.config / "zellij-cockpit"
+    settings.mkdir(parents=True, exist_ok=True)
+    status = {
+        "version": 1,
+        "updated": updated,
+        "bar": {"label": "tasks", "count": 57},
+        "repos": {str(w.repo("copperfox-api")): {"text": text, "url": url}},
+    }
+    tmp = settings / "status.json.tmp"
+    tmp.write_text(json.dumps(status))
+    tmp.rename(settings / "status.json")
+
+
+def top_row(w: World) -> str:
+    return w.screen().splitlines()[0]
+
+
+def once(w: World) -> str:
+    out = w.run(["cockpit-tree", "--once"], timeout=30)
+    check(out.returncode == 0, f"cockpit-tree --once failed: {out.stderr}")
+    return out.stdout
+
+
+@scenario
+def board_status(w: World) -> None:
+    """With a status file, the repo row shows its text, the bar shows its
+    count, and `b` opens the repo's board page. Old data shows dim with its
+    age, then goes. A link that is not plain http opens nothing."""
+    office(w)
+    w.bar = True
+    text = "2 need you · 1 plan waits"
+    write_status(w, int(time.time()), text)
+    w.start()
+    w.wait(lambda: "tasks 57" in top_row(w), 15, "the bar to show tasks 57")
+    w.wait_screen("b board")
+
+    tree = once(w)
+    rows = [l for l in tree.splitlines() if text in l]
+    check(
+        len(rows) == 1 and re.search(r"─ copperfox-api  ~/code/copperfox-api  ", rows[0]),
+        f"the text is not on the copperfox-api row alone:\n{tree}",
+    )
+
+    w.select(RETRY)
+    w.type("b")
+    w.wait(lambda: len(opened(w)) == 1, 10, "b to open the board page")
+    check(opened(w) == [BOARD_URL], f"b opened {opened(w)}, not {BOARD_URL}")
+    w.wait_screen(f"opened {BOARD_URL}")
+
+    # A link that is not plain http: the text shows, the link is dropped.
+    write_status(w, int(time.time()), "3 need you", "javascript:alert(1)")
+    w.wait_screen("3 need you")
+    w.type("b")
+    w.wait_screen("no board link for copperfox-api")
+    check(opened(w) == [BOARD_URL], f"b opened an unsafe link: {opened(w)}")
+    # With no link left, the help leaves `b` out.
+    w.clear_filter()
+    screen = w.wait_screen("o open PR")
+    check("b board" not in screen, f"the help offers b with no link:\n{screen}")
+
+    # 25 minutes old: dim, with its age, and the bar hides its count. A few
+    # seconds past 25 minutes, so a slow check never reads 26.
+    write_status(w, int(time.time()) - 25 * 60 - 5, text)
+    w.wait_screen("25m old")
+    check("25m old" in once(w), "--once does not show the age")
+    w.wait(lambda: "tasks" not in top_row(w), 15, "the bar to hide old data")
+
+    # 2 hours old: gone everywhere.
+    write_status(w, int(time.time()) - 2 * 60 * 60, text)
+    w.wait_gone("25m old")
+    check(text not in once(w), "--once shows data 2 hours old")
+    check(text not in w.screen(), "the tree shows data 2 hours old")
+
+    # A broken file says why in the footer, and counts as no file.
+    (w.config / "zellij-cockpit" / "status.json").write_text("{")
+    w.wait_screen("status.json: not valid JSON")
+
+
+@scenario
+def board_status_off(w: World) -> None:
+    """With no status file, nothing changes: no text, no count on the bar,
+    no `b` in the help, and `b` does nothing."""
+    office(w)
+    w.bar = True
+    w.start()
+    w.wait(lambda: "CPU" in top_row(w), 15, "the bar to show its numbers")
+    check("tasks" not in top_row(w), f"the bar shows a count: {top_row(w)}")
+    screen = w.wait_screen("o open PR")
+    check("b board" not in screen, f"the help offers b without a file:\n{screen}")
+    check("need you" not in once(w), "--once shows a status text")
+    w.select(RETRY)
+    # The tree reads keys in order: once `y` answered, `b` had its turn.
+    w.type("b")
+    w.type("y")
+    w.wait_screen("select a PR row first")
+    check("board" not in w.screen(), f"b said something:\n{w.screen()}")
+    check(opened(w) == [], f"b opened something: {opened(w)}")
+
+
 @scenario
 def pr_tag_saved_before_rename(w: World) -> None:
     """A tree that sees a PR's new name on the pane shows the PR too.
