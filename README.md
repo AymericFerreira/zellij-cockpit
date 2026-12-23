@@ -157,8 +157,6 @@ On a narrow window, the preview goes under the tree.
 
 When the selected pane waits on a numbered choice, such as Claude Code's permission prompt, the preview title shows `→ answer`.
 Press `→` to see the question and its choices, pick one with `↑` `↓` and `Enter`, or press its number.
-The tree does not answer the question forms of Claude Code's AskUserQuestion tool yet.
-For a form, `→` says "this pane does not wait on a choice".
 The tree reads the pane again right before it presses the key, and presses it only if the same question is still on screen.
 Then it waits up to 5 seconds for the question to go away, and says what happened.
 zellij cannot read a pane and press a key in one step, so a new question that appears in the few milliseconds between that last read and the key press could still get it.
@@ -171,6 +169,36 @@ This also works when Claude Code shows a side panel on the right, like the one `
 The tree leaves the panel out of the preview, and still finds the question.
 
 ![An agent with the /diff panel open asks for permission, and the tree answers it](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/answer-panel.gif)
+
+#### Question forms
+
+Claude Code's AskUserQuestion tool shows a question form: one tab per question, then a tab to submit the answers.
+`→` shows it one question at a time, with "Question 2 of 3" on top, the choices, and their descriptions.
+Each key goes to the pane at once, and the view stays open on the next question, read again from the screen:
+
+- On a question with one answer, a number or `Enter` picks the choice, and the form opens the next question.
+- On a question with boxes, a number or `Enter` checks or unchecks a box, and `→` presses "Next".
+- A form with one question has no last tab.
+  There, a number on a question with one answer sends the answer at once.
+  On a question with boxes, `→` presses "Submit", which sends the answers at once.
+- On "Type something else", `Enter` opens a text field in the tree.
+  Type one line, then `Enter` sends it, and `Esc` stops typing without sending anything.
+- The last tab lists your answers, with "Submit answers" and "Cancel".
+  Nothing reaches Claude before you pick "Submit answers".
+- `←` closes the view and sends nothing.
+
+The same safety rules hold for each step:
+
+- The tree reads the pane right before each key, and presses only if it shows the exact question you saw.
+- The text goes only into the empty text field of that same question.
+  `Enter` is pressed only when the field shows the text.
+  If the form went away in between, the text can sit unsent in Claude's input box, and the tree says so.
+- The tree only ever presses numbers, `↑`, `↓` and `Enter`.
+  It never presses `Esc`, and it never submits the answers on its own.
+
+The tree reads a form with `zellij action dump-screen --ansi`: the open tab and an empty text field only show in the styles.
+If it does not fully know a form, it says to open the pane, and never guesses.
+"Type something else" on a question with boxes, going back to an earlier tab, and forms with a preview box also need the pane.
 
 PR links and the http and https links in the preview are clickable, also when the text is cut or wrapped.
 On a PR line, the `PR #453` label is part of the same link, so you can click the number too.
@@ -450,6 +478,7 @@ It is for scripts and assistants, for example to ask "what waits for me?" from a
 It only reads: it never sends keys, jumps, or changes a pane.
 
 `--json --questions` also reads the question each waiting pane shows, with its numbered choices.
+A question form shows its open question.
 That costs a `zellij action dump-screen` for each pane that needs you, and a second one when a long question scrolled off its screen.
 So it is off by default.
 Without it, every `question` is `null`, and `questions_read` is `false`.
@@ -481,9 +510,15 @@ Without it, every `question` is `null`, and `questions_read` is `false`.
         }
       ],
       "question": {
+        "id": "4d1c1a5e0f6b2c37",
         "lines": ["Bash command", "rm -rf build/cache", "Do you want to proceed?"],
-        "choices": [{ "number": 1, "text": "Yes" }, { "number": 2, "text": "No" }],
-        "selected": 1
+        "choices": [
+          { "number": 1, "text": "Yes", "detail": null, "checked": null },
+          { "number": 2, "text": "No", "detail": null, "checked": null }
+        ],
+        "selected": 1,
+        "form": null,
+        "free_text": false
       }
     },
     {
@@ -539,12 +574,21 @@ The fields:
     All these fields are `null` until `cockpit-pr` got an answer from GitHub.
     Then `checked` is true, and `ci` or `review` is `null` only when there is no CI or no review decision.
   - `question`: the numbered question a pane that needs you shows, with `--questions`.
+    `id` names this exact question: see `cockpit-tree answer` below.
     `lines` holds its title, the command or the file, and the question.
     A long command or file is cut after 12 lines, with a `…` line.
     Each of the `choices` has the `number` to press and its `text`.
-    `selected` is the number the cursor is on.
-    `question` is `null` when the pane shows no numbered question.
-    It is `null` for now too when the pane shows a question form of Claude Code's AskUserQuestion tool.
+    On a question form, `detail` is the description under a choice, and `checked` says if its box is checked.
+    Both are `null` when there is none.
+    `selected` is the number the cursor is on, or 0 when it is on no choice.
+    `free_text` is true when the question takes typed text, with "Type something else".
+    `form` is `null` for a permission dialog.
+    For a question form, it has the `tabs`, each with its `name` and whether it is `answered`.
+    It also has the open `question` number and how many `questions` there are.
+    `review` is true on the last tab, which lists the answers.
+    `multi` is true on a question with boxes, and `button` is "Next", or "Submit" in a form with one question.
+    `on_button` says the cursor is on it, and `text` holds the text of the open text field.
+    `question` is `null` when the pane shows no numbered question, or a form that cockpit cannot fully read.
 - `errors`: what could not be read, each with its `session`, its `pane_id` when only one pane failed, and a `message`.
   `session` is `null` when the sessions could not be listed at all.
   A session that could not be read has no panes in the report.
@@ -566,6 +610,40 @@ work/api: Fix the login page - Do you want to proceed?
 ```
 
 ![cockpit-tree --json piped to jq: the repos, then the question an agent waits on](https://raw.githubusercontent.com/AymericFerreira/zellij-cockpit/media/json.gif)
+
+### Answering from a script
+
+Two commands read and answer the question of one pane, with the same safety rules as the tree.
+
+`cockpit-tree question <session> <pane>` prints the pane's `question` as JSON, like `--json --questions` does, or `null`.
+
+`cockpit-tree answer <session> <pane> --seen <id> <number>` does one step of the answer.
+`<id>` is the `id` of the question you saw.
+The command presses nothing when the pane shows another question now.
+In place of the number:
+
+- `--next` presses "Next" on a question with boxes.
+- `--text "<text>"` types one line, at most 300 characters, into "Type something else", then presses `Enter`.
+
+It prints what happened and the next question as JSON:
+
+```json
+{
+  "pressed": true,
+  "clear": true,
+  "message": "answered \"Blue\"",
+  "question": { "id": "9a0e3b1f5c2d7e48", "lines": ["Which toppings?"], "...": "..." }
+}
+```
+
+The exit code is 0 when the step is done, and 1 when nothing was pressed.
+It is 3 when a key was sent but the result is not clear: look at the pane.
+It is 2 for wrong arguments.
+
+```sh
+id=$(cockpit-tree question work 3 | jq -r .id)
+cockpit-tree answer work 3 --seen "$id" 2
+```
 
 ## PR notifications
 

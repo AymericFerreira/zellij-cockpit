@@ -333,10 +333,17 @@ fn is_cancel_line(line: &str) -> bool {
 /// The keys line of a question form (AskUserQuestion). It ends with "esc to
 /// cancel" too, but its choices are not answered like a dialog's:
 /// "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel".
-/// It says "space to toggle" on a question with boxes, and "enter to submit"
-/// on "Type something else". A permission dialog says none of these.
-fn is_form_keys(line: &str) -> bool {
-    let line = line.to_lowercase();
+/// It says "space to toggle" on a question with boxes, and "enter to
+/// submit" on "Type something else". A permission dialog says none of
+/// these.
+///
+/// On "Next" it says "enter to confirm", and a narrow pane can leave only
+/// "enter to confirm · esc to cancel". Other numbered prompts can say that
+/// too, so it counts only under a form's tabs line: see `has_form_tabs`.
+/// `lines[from..]` are the keys lines.
+fn is_form_keys<S: AsRef<str>>(lines: &[S], from: usize) -> bool {
+    let keys: Vec<&str> = lines[from..].iter().map(|l| l.as_ref().trim()).collect();
+    let keys = keys.join(" ").to_lowercase();
     [
         "to navigate",
         "to switch",
@@ -345,7 +352,21 @@ fn is_form_keys(line: &str) -> bool {
         "to submit",
     ]
     .iter()
-    .any(|keys| line.contains(keys))
+    .any(|k| keys.contains(k))
+        || (keys.contains("to confirm") && has_form_tabs(&lines[..from]))
+}
+
+/// The first line under the last `─` rule is a form's tabs line: "Ask  Color
+/// ✔   Toppings   Submit", or "Ask · Color".
+fn has_form_tabs<S: AsRef<str>>(lines: &[S]) -> bool {
+    let Some(rule) = lines.iter().rposition(|l| is_rule(l.as_ref().trim())) else {
+        return false;
+    };
+    lines[rule + 1..]
+        .iter()
+        .map(|l| l.as_ref().trim())
+        .find(|l| !l.is_empty())
+        .is_some_and(|l| l.starts_with("Ask  ") || l.starts_with("Ask ·"))
 }
 
 /// The rule with the session's name that Claude Code 2.1.346 draws when the
@@ -391,6 +412,14 @@ fn fit_named_rule(line: &str, width: usize) -> String {
 /// Anything else, like the input box or more output, means the dialog is
 /// gone. A question form's keys line is no cancel line (see `is_form_keys`).
 fn cancel_line_at<S: AsRef<str>>(lines: &[S]) -> Option<usize> {
+    let (from, at) = keys_lines_at(lines)?;
+    (is_cancel_line(lines[at].as_ref()) && !is_form_keys(&lines[..=at], from)).then_some(at)
+}
+
+/// The keys lines at the end of a dialog or a form, as the range
+/// `from..=at`. Under them can be blank lines, plain rules, and one rule
+/// with the session's name, like Claude Code draws.
+fn keys_lines_at<S: AsRef<str>>(lines: &[S]) -> Option<(usize, usize)> {
     let mut named = false;
     let at = lines.iter().rposition(|l| {
         let l = l.as_ref().trim();
@@ -413,8 +442,7 @@ fn cancel_line_at<S: AsRef<str>>(lines: &[S]) -> Option<usize> {
             l.is_empty() || choice(l).is_some()
         })
         .map_or(0, |b| b + 1);
-    let keys: Vec<&str> = lines[from..=at].iter().map(|l| l.as_ref().trim()).collect();
-    (is_cancel_line(lines[at].as_ref()) && !is_form_keys(&keys.join(" "))).then_some(at)
+    Some((from, at))
 }
 
 /// The dialog at the bottom of a pane's screen, if it waits on one.
@@ -558,6 +586,510 @@ fn choice(line: &str) -> Option<(usize, &str)> {
     let rest = line[digits..].strip_prefix('.')?;
     let text = rest.trim_start();
     (text.len() < rest.len() && !text.is_empty()).then_some((number, text))
+}
+
+// ---- Question forms
+
+/// A character on screen, and how it was drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cell {
+    c: char,
+    /// Reverse video: Claude Code draws the open tab of a form like this.
+    reverse: bool,
+    /// Dim: the "Type something else" placeholder of an empty text field.
+    dim: bool,
+}
+
+/// The lines of `dump`, with escape sequences read and taken out. `dump`
+/// comes from `zellij action dump-screen --ansi`, or without `--ansi`, then
+/// nothing is reverse or dim. Only `printable` characters are kept.
+fn styled_lines(dump: &str) -> Vec<Vec<Cell>> {
+    let mut out = Vec::new();
+    let (mut reverse, mut dim) = (false, false);
+    for line in dump.lines() {
+        let mut cells = Vec::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\u{1b}' {
+                if printable(c.encode_utf8(&mut [0; 4])).is_empty() {
+                    continue;
+                }
+                cells.push(Cell { c, reverse, dim });
+                continue;
+            }
+            match chars.next() {
+                // CSI: parameters, then a final byte from @ to ~.
+                Some('[') => {
+                    let mut params = String::new();
+                    for p in chars.by_ref() {
+                        if ('@'..='~').contains(&p) {
+                            if p == 'm' {
+                                sgr(&params, &mut reverse, &mut dim);
+                            }
+                            break;
+                        }
+                        params.push(p);
+                    }
+                }
+                // OSC, like a link: up to BEL or ESC \.
+                Some(']') => {
+                    while let Some(p) = chars.next() {
+                        if p == '\u{7}' || (p == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(cells);
+    }
+    out
+}
+
+/// Apply the SGR parameters `params` ("1;7", "38;5;153", "") to the styles
+/// a form needs.
+fn sgr(params: &str, reverse: &mut bool, dim: &mut bool) {
+    let mut codes = params
+        .split([';', ':'])
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    while let Some(code) = codes.next() {
+        match code {
+            0 => (*reverse, *dim) = (false, false),
+            2 => *dim = true,
+            22 => *dim = false,
+            7 => *reverse = true,
+            27 => *reverse = false,
+            // A colour: skip its arguments.
+            38 | 48 | 58 => match codes.next() {
+                Some(5) => {
+                    codes.next();
+                }
+                Some(2) => {
+                    codes.nth(2);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// `dump` without its escape sequences, like `dump-screen` without `--ansi`
+/// gives it.
+pub fn strip_ansi(dump: &str) -> String {
+    let lines: Vec<String> = styled_lines(dump)
+        .iter()
+        .map(|cells| cells.iter().map(|cell| cell.c).collect())
+        .collect();
+    lines.join("\n")
+}
+
+/// The text of a line of cells.
+fn text_of(cells: &[Cell]) -> String {
+    cells.iter().map(|cell| cell.c).collect()
+}
+
+/// A question form of Claude Code (the AskUserQuestion tool), at the bottom
+/// of a pane, as `form` reads it. It has one tab per question, and a last
+/// tab to submit the answers. A form with one question has no last tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    /// The tabs, with the last one to submit when there is one.
+    pub tabs: Vec<FormTab>,
+    /// The open tab, from 0. None when the screen was read without styles.
+    pub open: Option<usize>,
+    /// The tab that lists the answers, with "Submit answers" and "Cancel".
+    pub review: bool,
+    /// The question, or on the review tab the answers, one per line.
+    pub question: Vec<String>,
+    pub choices: Vec<FormChoice>,
+    /// The question takes several answers: each choice has a box.
+    pub multi: bool,
+    /// "Next", or "Submit" in a form with one question: the button under
+    /// the choices of a question with boxes.
+    pub button: Option<String>,
+    pub cursor: FormCursor,
+    /// The choice that opens a text field: "Type something else". Only on
+    /// a question without boxes.
+    pub other: Option<usize>,
+    pub field: Field,
+    /// The keys line, as one line.
+    pub keys: String,
+    /// The screen was read with its styles, see `styled_lines`.
+    pub styled: bool,
+    /// A hash of all the form's lines and of its open tab: two reads show
+    /// the same form only when it is the same.
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormTab {
+    pub name: String,
+    /// It has a ✔: the question has an answer.
+    pub answered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormChoice {
+    pub text: String,
+    /// The lines under it, like its description.
+    pub detail: Vec<String>,
+    /// Its box is checked. None on a question without boxes.
+    pub checked: Option<bool>,
+}
+
+/// Where the `❯` cursor of a form is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormCursor {
+    /// On a choice, from 0.
+    Choice(usize),
+    /// On the button, see `Form::button`.
+    Button,
+    /// Nowhere on screen.
+    None,
+}
+
+/// The text field of "Type something else".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Field {
+    /// Not open: the cursor is not on "Type something else".
+    Closed,
+    /// Open, and empty: it shows a dim "Type something else".
+    Empty,
+    /// Open, with this text in it.
+    Text(String),
+    /// Open, but the screen was read without styles: it shows "Type
+    /// something else", empty or typed.
+    Unknown,
+}
+
+/// What the last choice of a question shows before anything is typed.
+pub const OTHER: &str = "Type something else";
+
+/// The screen ends like a question form: with its keys line. `dump` can be
+/// read with or without `--ansi`.
+pub fn ends_like_a_form(dump: &str) -> bool {
+    let lines: Vec<String> = main_lines(&strip_ansi(dump))
+        .iter()
+        .map(|l| l.trim().to_owned())
+        .collect();
+    keys_lines_at(&lines)
+        .is_some_and(|(from, at)| is_cancel_line(&lines[at]) && is_form_keys(&lines[..=at], from))
+}
+
+/// The question form at the bottom of a pane's screen, if it shows one
+/// that this reader fully knows. `dump` is best read with `--ansi`: the
+/// open tab and an empty text field only show in the styles.
+///
+/// A form is a `─` rule, the tabs line ("Ask  Color ✔   Toppings   Submit",
+/// or "Ask · Color" with one question), the question, the numbered choices
+/// with their descriptions under them, maybe the button, then the keys line
+/// (see `is_form_keys`). Anything else gives None: the tree then says to
+/// open the pane, and never guesses.
+pub fn form(dump: &str) -> Option<Form> {
+    let styled = dump.contains('\u{1b}');
+    let mut lines = styled_lines(dump);
+    if let Some(column) = side_panel_column(&lines.iter().map(|l| text_of(l)).collect::<Vec<_>>()) {
+        for line in &mut lines {
+            let mut at = 0;
+            if let Some(cut) = line.iter().position(|cell| {
+                let here = at;
+                at += cell.c.width().unwrap_or(0);
+                here == column && is_divider(cell.c)
+            }) {
+                line.truncate(cut);
+            }
+        }
+    }
+    let text: Vec<String> = lines.iter().map(|l| text_of(l).trim().to_owned()).collect();
+    let (from, at) = keys_lines_at(&text)?;
+    let keys = text[from..=at].join(" ");
+    if !is_cancel_line(&text[at]) || !is_form_keys(&text[..=at], from) {
+        return None;
+    }
+    let rule = text[..from].iter().rposition(|l| is_rule(l))?;
+    let body: Vec<usize> = (rule + 1..from).filter(|&i| !text[i].is_empty()).collect();
+    let (&tabs_at, rest) = body.split_first()?;
+    let (tabs, open) = form_tabs(&lines[tabs_at])?;
+    let first = rest
+        .iter()
+        .position(|&i| choice(&text[i]).is_some_and(|(n, _)| n == 1))?;
+    let question: Vec<String> = rest[..first]
+        .iter()
+        .map(|&i| text[i].strip_prefix("│ ").unwrap_or(&text[i]).to_owned())
+        .collect();
+    let mut choices: Vec<FormChoice> = Vec::new();
+    let (mut cursor, mut button) = (FormCursor::None, None);
+    let mut other_dim = false;
+    for &i in &rest[first..] {
+        let line = text[i].as_str();
+        // A preview box beside the choices would mix into them.
+        if line.chars().any(|c| {
+            matches!(
+                c,
+                '│' | '┃' | '┌' | '┐' | '└' | '┘' | '╭' | '╮' | '╰' | '╯' | '├' | '┤'
+            )
+        }) {
+            return None;
+        }
+        let on = line.starts_with('❯');
+        if button.is_some() {
+            return None;
+        }
+        match choice(line) {
+            Some((n, label)) if n == choices.len() + 1 => {
+                if on {
+                    cursor = FormCursor::Choice(choices.len());
+                }
+                let (checked, label) = match label.strip_prefix("[ ] ") {
+                    Some(rest) => (Some(false), rest),
+                    None => match label.strip_prefix("[✔] ") {
+                        Some(rest) => (Some(true), rest),
+                        None => (None, label),
+                    },
+                };
+                // The placeholder of an empty field is dim, typed text is
+                // not. Skip the padding after it, like before a side panel.
+                other_dim = label == OTHER
+                    && lines[i]
+                        .iter()
+                        .rev()
+                        .skip_while(|cell| cell.c.is_whitespace())
+                        .take(OTHER.chars().count())
+                        .all(|cell| cell.dim);
+                choices.push(FormChoice {
+                    text: label.to_owned(),
+                    detail: Vec::new(),
+                    checked,
+                });
+            }
+            _ => {
+                let name = line.trim_start_matches('❯').trim();
+                if matches!(name, "Next" | "Submit") && choices.iter().all(|c| c.checked.is_some())
+                {
+                    if on {
+                        cursor = FormCursor::Button;
+                    }
+                    button = Some(name.to_owned());
+                    continue;
+                }
+                if on {
+                    return None;
+                }
+                choices.last_mut()?.detail.push(line.to_owned());
+            }
+        }
+    }
+    let multi = choices.iter().all(|c| c.checked.is_some());
+    if !multi && choices.iter().any(|c| c.checked.is_some()) {
+        return None;
+    }
+    if multi != button.is_some() || choices.len() > 9 {
+        return None;
+    }
+    let has_review_tab = tabs.len() > 1;
+    let review = has_review_tab
+        && choices.len() == 2
+        && choices[0].text == "Submit answers"
+        && choices[1].text == "Cancel"
+        && open.is_none_or(|o| o + 1 == tabs.len());
+    if open.is_some_and(|o| has_review_tab && o + 1 == tabs.len()) && !review {
+        return None;
+    }
+    let last = choices.len() - 1;
+    let on_last = cursor == FormCursor::Choice(last);
+    let other = (!multi
+        && !review
+        && (choices[last].text == OTHER || (on_last && keys.contains("to submit"))))
+    .then_some(last);
+    let field = match other {
+        Some(o) if on_last && keys.contains("to submit") => {
+            let typed = std::iter::once(choices[o].text.clone())
+                .chain(choices[o].detail.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if choices[o].text != OTHER {
+                Field::Text(typed)
+            } else if !styled {
+                Field::Unknown
+            } else if other_dim && choices[o].detail.is_empty() {
+                Field::Empty
+            } else {
+                Field::Text(typed)
+            }
+        }
+        _ => Field::Closed,
+    };
+    let mut hash = Fnv::default();
+    for &i in &body {
+        hash.write(&text[i]);
+    }
+    hash.write(&keys);
+    hash.write(&format!("{open:?}"));
+    Some(Form {
+        tabs,
+        open,
+        review,
+        question,
+        choices,
+        multi,
+        button,
+        cursor,
+        other,
+        field,
+        keys,
+        styled,
+        id: hash.hex(),
+    })
+}
+
+/// The tabs of a form, and the open one when the styles show it.
+/// "Ask  Color ✔   Toppings   Submit": the names are apart by two spaces or
+/// more, and the open one is drawn in reverse video. "Ask · Color": a form
+/// with one question.
+fn form_tabs(cells: &[Cell]) -> Option<(Vec<FormTab>, Option<usize>)> {
+    let line = text_of(cells);
+    // Only the start is trimmed: `rest` must end where the line ends, so
+    // the places below count right, even with padding after it.
+    let rest = line.trim_start().strip_prefix("Ask")?;
+    let tab = |name: &str| {
+        let name = name.trim();
+        match name.strip_suffix('✔') {
+            Some(n) => FormTab {
+                name: n.trim_end().to_owned(),
+                answered: true,
+            },
+            None => FormTab {
+                name: name.to_owned(),
+                answered: false,
+            },
+        }
+    };
+    if let Some(name) = rest.trim_start().strip_prefix('·') {
+        return Some((vec![tab(name)], Some(0)));
+    }
+    if !rest.starts_with("  ") {
+        return None;
+    }
+    // Each name with where it is on the line, in characters: two tabs can
+    // have the same name, so the open one is found by its place.
+    let start = line.chars().count() - rest.chars().count();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut blanks = 2;
+    for (i, c) in rest.chars().enumerate() {
+        if c == ' ' {
+            blanks += 1;
+        } else {
+            if blanks >= 2 {
+                spans.push((start + i, start + i));
+            }
+            blanks = 0;
+            if let Some(span) = spans.last_mut() {
+                span.1 = start + i + 1;
+            }
+        }
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let tabs: Vec<FormTab> = spans
+        .iter()
+        .map(|&(from, to)| tab(&chars[from..to].iter().collect::<String>()))
+        .collect();
+    if tabs.len() < 2 || tabs.last()?.name != "Submit" {
+        return None;
+    }
+    let open = match cells.iter().position(|cell| cell.reverse && cell.c != ' ') {
+        None => None,
+        Some(at) => Some(
+            spans
+                .iter()
+                .position(|&(from, to)| (from..to).contains(&at))?,
+        ),
+    };
+    Some((tabs, open))
+}
+
+impl Form {
+    /// The open question and how many there are: (2, 3) for "question 2 of
+    /// 3". None on the review tab, or when the open tab is not known.
+    pub fn number(&self) -> Option<(usize, usize)> {
+        let questions = if self.tabs.len() > 1 {
+            self.tabs.len() - 1
+        } else {
+            1
+        };
+        match self.open {
+            Some(o) if !self.review && o < questions => Some((o + 1, questions)),
+            _ => None,
+        }
+    }
+
+    /// The name of the open tab, when known.
+    pub fn tab_name(&self) -> Option<&str> {
+        self.open
+            .and_then(|o| self.tabs.get(o))
+            .map(|t| t.name.as_str())
+    }
+
+    /// The question takes typed text, with "Type something else".
+    pub fn free_text(&self) -> bool {
+        self.other.is_some()
+    }
+
+    /// Both show the same question: the same tab, text and choices. The
+    /// cursor, the boxes, the ✔ on the tabs and the typed text can differ.
+    pub fn same_question(&self, other: &Form) -> bool {
+        let names = |f: &Form| f.tabs.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+        let labels = |f: &Form| {
+            f.choices
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (Some(i) != f.other).then(|| (c.text.clone(), c.checked.is_some())))
+                .collect::<Vec<_>>()
+        };
+        names(self) == names(other)
+            && self.open == other.open
+            && self.review == other.review
+            && self.question == other.question
+            && self.multi == other.multi
+            && self.button == other.button
+            && self.other == other.other
+            && labels(self) == labels(other)
+    }
+}
+
+/// FNV-1a, 64 bits: a short id that stays the same from one build and one
+/// run to the next, unlike `std`'s hasher.
+struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Fnv {
+    fn write(&mut self, text: &str) {
+        for b in text.bytes().chain(*b"\n") {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn hex(&self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+impl Dialog {
+    /// A hash of the dialog's lines, like `Form::id`.
+    pub fn id(&self) -> String {
+        let mut hash = Fnv::default();
+        for line in &self.block {
+            hash.write(line);
+        }
+        hash.hex()
+    }
 }
 
 #[cfg(test)]
@@ -1472,5 +2004,414 @@ mod tests {
     fn keeps_the_last_rows_at_the_bottom() {
         assert_eq!(bottom(lines("a\nb\nc"), 2), lines("b\nc"));
         assert_eq!(bottom(lines("a"), 3), vec!["", "", "a"]);
+    }
+
+    // ---- Question forms
+
+    const FORM_COLOR: &str = include_str!("testdata/form3-color-claude-2.1.354-title-rule.ansi");
+    const FORM_TOPPINGS: &str =
+        include_str!("testdata/form3-toppings-claude-2.1.354-title-rule.ansi");
+    const FORM_CHECKED: &str =
+        include_str!("testdata/form3-checked-claude-2.1.354-title-rule.ansi");
+    const FORM_ON_NEXT: &str = include_str!("testdata/form3-on-next-claude-2.1.354-title-rule.txt");
+    const FORM_SIZE: &str = include_str!("testdata/form3-size-claude-2.1.354-title-rule.txt");
+    const FORM_EMPTY: &str =
+        include_str!("testdata/form3-other-empty-claude-2.1.354-title-rule.ansi");
+    const FORM_TEXT: &str =
+        include_str!("testdata/form3-other-text-claude-2.1.354-title-rule.ansi");
+    const FORM_REVIEW: &str = include_str!("testdata/form3-review-claude-2.1.354-title-rule.ansi");
+    const FORM_REVIEW_PLAIN: &str =
+        include_str!("testdata/form3-review-claude-2.1.354-title-rule.txt");
+    const FORM_ONE_MULTI: &str =
+        include_str!("testdata/form1-multi-claude-2.1.354-title-rule.ansi");
+    const FORM_NARROW_NEXT: &str =
+        include_str!("testdata/form2-narrow-on-next-claude-2.1.354-title-rule.ansi");
+
+    /// A form in one line: the tabs with ✔, the question, each choice with
+    /// its box and description, and the button.
+    fn summary(form: &Form) -> String {
+        let tabs: Vec<String> = form
+            .tabs
+            .iter()
+            .map(|t| format!("{}{}", t.name, if t.answered { " ✔" } else { "" }))
+            .collect();
+        let choices: Vec<String> = form
+            .choices
+            .iter()
+            .map(|c| {
+                let boxed = match c.checked {
+                    Some(true) => "[✔] ",
+                    Some(false) => "[ ] ",
+                    None => "",
+                };
+                format!("{boxed}{} ({})", c.text, c.detail.join(" "))
+            })
+            .collect();
+        format!(
+            "tabs: {} | {} | {} | button: {}",
+            tabs.join(", "),
+            form.question.join(" / "),
+            choices.join("; "),
+            form.button.as_deref().unwrap_or("-")
+        )
+    }
+
+    fn texts(form: &Form) -> Vec<(&str, Option<bool>)> {
+        form.choices
+            .iter()
+            .map(|c| (c.text.as_str(), c.checked))
+            .collect()
+    }
+
+    fn tab_names(form: &Form) -> Vec<(&str, bool)> {
+        form.tabs
+            .iter()
+            .map(|t| (t.name.as_str(), t.answered))
+            .collect()
+    }
+
+    /// Every real form screen reads, with and without the title rule under
+    /// it, and with and without its styles: the tabs and their ✔, the
+    /// question, each choice with its box and description, and the button.
+    /// Each 2.1.354 screen was read with `dump-screen --ansi`.
+    #[test]
+    fn reads_every_real_form_screen() {
+        for (screen, want) in [
+            (
+                include_str!("testdata/form-claude-2.1.346-title-rule.txt"),
+                "tabs: Color, Toppings, Submit | What is your favorite color? | Red (The color red.); Green (The color green.); Blue (The color blue.); Type something else () | button: -",
+            ),
+            (
+                include_str!("testdata/form-multi-claude-2.1.346-title-rule.txt"),
+                "tabs: Color, Toppings, Submit | Which pizza toppings do you like? | [ ] Cheese (Cheese topping.); [ ] Olives (Olive topping.); [ ] Ham (Ham topping.); [ ] Type something else () | button: Next",
+            ),
+            (
+                include_str!("testdata/form-other-claude-2.1.346-title-rule.txt"),
+                "tabs: Color, Toppings, Submit | What is your favorite color? | Red (The color red.); Green (The color green.); Blue (The color blue.); Type something else () | button: -",
+            ),
+            (
+                include_str!("testdata/form-submit-claude-2.1.346-title-rule.txt"),
+                "tabs: Color, Toppings, Submit | Color:     Not answered / Toppings:  Not answered | Submit answers (); Cancel () | button: -",
+            ),
+            (
+                include_str!("testdata/form-single-claude-2.1.346-title-rule.txt"),
+                "tabs: Color | What is your favorite color? | Red (The color red.); Green (The color green.); Blue (The color blue.); Type something else () | button: -",
+            ),
+            (
+                include_str!("testdata/form-narrow-claude-2.1.346-title-rule.txt"),
+                "tabs: Color, Toppings, Submit | What is your favorite color? | Red (The color red.); Green (The color green.); Blue (The color blue.); Type something else () | button: -",
+            ),
+            (
+                FORM_COLOR,
+                "tabs: Color, Toppings, Size, Submit | What is your favorite color? | Red (The color red.); Green (The color green.); Blue (The color blue.); Type something else () | button: -",
+            ),
+            (
+                FORM_TOPPINGS,
+                "tabs: Color ✔, Toppings, Size, Submit | Which pizza toppings do you want? Pick all that apply. | [ ] Cheese (Cheese topping.); [ ] Olives (Olives topping.); [ ] Ham (Ham topping.); [ ] Type something else () | button: Next",
+            ),
+            (
+                FORM_CHECKED,
+                "tabs: Color ✔, Toppings ✔, Size, Submit | Which pizza toppings do you want? Pick all that apply. | [✔] Cheese (Cheese topping.); [ ] Olives (Olives topping.); [✔] Ham (Ham topping.); [ ] Type something else () | button: Next",
+            ),
+            (
+                FORM_ON_NEXT,
+                "tabs: Color ✔, Toppings ✔, Size, Submit | Which pizza toppings do you want? Pick all that apply. | [✔] Cheese (Cheese topping.); [ ] Olives (Olives topping.); [✔] Ham (Ham topping.); [ ] Type something else () | button: Next",
+            ),
+            (
+                FORM_SIZE,
+                "tabs: Color ✔, Toppings ✔, Size, Submit | What size do you want? | Small (A small size.); Large (A large size.); Type something else () | button: -",
+            ),
+            (
+                FORM_EMPTY,
+                "tabs: Color ✔, Toppings ✔, Size, Submit | What size do you want? | Small (A small size.); Large (A large size.); Type something else () | button: -",
+            ),
+            (
+                FORM_TEXT,
+                "tabs: Color ✔, Toppings ✔, Size, Submit | What size do you want? | Small (A small size.); Large (A large size.); Medium () | button: -",
+            ),
+            (
+                FORM_REVIEW,
+                "tabs: Color ✔, Toppings ✔, Size ✔, Submit | Color:     Blue / Toppings:  Cheese, Ham / Size:      Medium | Submit answers (); Cancel () | button: -",
+            ),
+            (
+                FORM_REVIEW_PLAIN,
+                "tabs: Color ✔, Toppings ✔, Size ✔, Submit | Color:     Blue / Toppings:  Cheese, Ham / Size:      Medium | Submit answers (); Cancel () | button: -",
+            ),
+            (
+                FORM_ONE_MULTI,
+                "tabs: Toppings | Which pizza toppings do you want? Pick all that apply. | [ ] Cheese (Cheese topping.); [✔] Olives (Olives topping.); [ ] Ham (Ham topping.); [ ] Type something else () | button: Submit",
+            ),
+            (
+                include_str!("testdata/form1-multi-on-submit-claude-2.1.354-title-rule.txt"),
+                "tabs: Toppings | Which pizza toppings do you want? Pick all that apply. | [ ] Cheese (Cheese topping.); [✔] Olives (Olives topping.); [ ] Ham (Ham topping.); [ ] Type something else () | button: Submit",
+            ),
+            (
+                include_str!("testdata/form3-multi-other-claude-2.1.354-title-rule.txt"),
+                "tabs: Color ✔, Toppings ✔, Size, Submit | Which pizza toppings do you want? Pick all that apply. | [✔] Cheese (Cheese topping.); [ ] Olives (Olives topping.); [✔] Ham (Ham topping.); [ ] Type something else () | button: Next",
+            ),
+            (
+                FORM_NARROW_NEXT,
+                "tabs: Toppings ✔, Size, Submit | Which pizza toppings do you want? Pick all / that apply. | [✔] Cheese (Cheese topping.); [ ] Olives (Olives topping.); [ ] Ham (Ham topping.); [ ] Type something else () | button: Next",
+            ),
+        ] {
+            let lines: Vec<&str> = screen.trim_end().lines().collect();
+            let without_title = lines[..lines.len() - 1].join("\n");
+            for screen in [screen.to_owned(), without_title, strip_ansi(screen)] {
+                let form = form(&screen).unwrap_or_else(|| panic!("no form in:\n{screen}"));
+                assert_eq!(summary(&form), want);
+                // Not a permission dialog either.
+                assert_eq!(dialog(&screen), None);
+            }
+        }
+    }
+
+    #[test]
+    fn reads_the_tabs_question_choices_and_descriptions() {
+        let f = form(FORM_COLOR).unwrap();
+        assert_eq!(
+            tab_names(&f),
+            [
+                ("Color", false),
+                ("Toppings", false),
+                ("Size", false),
+                ("Submit", false)
+            ]
+        );
+        assert_eq!(f.open, Some(0));
+        assert_eq!(f.number(), Some((1, 3)));
+        assert_eq!(f.tab_name(), Some("Color"));
+        assert_eq!(f.question, ["What is your favorite color?"]);
+        assert_eq!(
+            texts(&f),
+            [
+                ("Red", None),
+                ("Green", None),
+                ("Blue", None),
+                ("Type something else", None)
+            ]
+        );
+        assert_eq!(f.choices[0].detail, ["The color red."]);
+        assert!(f.choices[3].detail.is_empty());
+        assert_eq!(f.cursor, FormCursor::Choice(0));
+        assert!(!f.multi && !f.review);
+        assert_eq!(f.button, None);
+        assert_eq!(f.other, Some(3));
+        assert!(f.free_text());
+        assert_eq!(f.field, Field::Closed);
+    }
+
+    #[test]
+    fn reads_the_boxes_the_answered_tab_and_the_button() {
+        let f = form(FORM_TOPPINGS).unwrap();
+        assert_eq!(f.open, Some(1));
+        assert_eq!(f.number(), Some((2, 3)));
+        assert_eq!(tab_names(&f)[..2], [("Color", true), ("Toppings", false)]);
+        assert_eq!(
+            f.question,
+            ["Which pizza toppings do you want? Pick all that apply."]
+        );
+        assert!(f.multi);
+        assert_eq!(f.button.as_deref(), Some("Next"));
+        assert_eq!(f.other, None);
+        assert!(!f.free_text());
+        let checked = form(FORM_CHECKED).unwrap();
+        assert_eq!(
+            texts(&checked),
+            [
+                ("Cheese", Some(true)),
+                ("Olives", Some(false)),
+                ("Ham", Some(true)),
+                ("Type something else", Some(false))
+            ]
+        );
+        assert_eq!(checked.choices[1].detail, ["Olives topping."]);
+        // A box changes the form, not the question.
+        assert_ne!(f.id, checked.id);
+        assert!(f.same_question(&checked));
+        assert!(!f.same_question(&form(FORM_COLOR).unwrap()));
+        let next = form(FORM_ON_NEXT).unwrap();
+        assert_eq!(next.cursor, FormCursor::Button);
+        // Read without styles: the open tab is not known.
+        assert_eq!(next.open, None);
+        assert_eq!(next.number(), None);
+    }
+
+    #[test]
+    fn reads_an_empty_text_field_and_one_with_text() {
+        let empty = form(FORM_EMPTY).unwrap();
+        assert_eq!(empty.number(), Some((3, 3)));
+        assert_eq!(empty.cursor, FormCursor::Choice(2));
+        assert_eq!(empty.field, Field::Empty);
+        let typed = form(FORM_TEXT).unwrap();
+        assert_eq!(typed.field, Field::Text("Medium".to_owned()));
+        assert_eq!(typed.other, Some(2));
+        assert!(empty.same_question(&typed));
+        // Without the styles, "Type something else" can be typed text too.
+        assert_eq!(form(&strip_ansi(FORM_EMPTY)).unwrap().field, Field::Unknown);
+        // Not on it: no field.
+        assert_eq!(form(FORM_SIZE).unwrap().field, Field::Closed);
+    }
+
+    /// Padding after the field, like before a side panel, is not part of
+    /// it: the field is still empty.
+    #[test]
+    fn an_empty_field_with_padding_after_it_is_empty() {
+        let padded = FORM_EMPTY.replacen(
+            "Type something else\n",
+            "Type something else\u{1b}[m                    \n",
+            1,
+        );
+        assert_ne!(padded, FORM_EMPTY);
+        assert_eq!(form(&padded).unwrap().field, Field::Empty);
+    }
+
+    /// Padding after the tabs line, like before a side panel: the form
+    /// still reads, with the right open tab.
+    #[test]
+    fn padding_after_the_tabs_line_keeps_the_open_tab() {
+        let padded = FORM_TOPPINGS.replacen("Submit\n", "Submit                    \n", 1);
+        assert_ne!(padded, FORM_TOPPINGS);
+        let f = form(&padded).expect("a form");
+        assert_eq!(f.open, Some(1));
+        assert_eq!(f.number(), Some((2, 3)));
+    }
+
+    /// Two tabs with the same name: the open one is found by its place.
+    #[test]
+    fn the_open_tab_is_found_by_its_place() {
+        let plain = strip_ansi(FORM_COLOR);
+        let twice = plain.replacen(
+            "  Ask  Color   Toppings   Size   Submit",
+            "  Ask  Color  \u{1b}[7m Color \u{1b}[m  Size   Submit",
+            1,
+        );
+        assert_ne!(twice, plain);
+        let f = form(&twice).unwrap();
+        assert_eq!(tab_names(&f)[..2], [("Color", false), ("Color", false)]);
+        assert_eq!(f.open, Some(1));
+        assert_eq!(f.number(), Some((2, 3)));
+    }
+
+    #[test]
+    fn reads_the_review_tab_with_the_answers() {
+        let f = form(FORM_REVIEW).unwrap();
+        assert!(f.review);
+        assert_eq!(f.open, Some(3));
+        assert_eq!(f.number(), None);
+        assert_eq!(
+            f.question,
+            [
+                "Color:     Blue",
+                "Toppings:  Cheese, Ham",
+                "Size:      Medium"
+            ]
+        );
+        assert_eq!(texts(&f), [("Submit answers", None), ("Cancel", None)]);
+        assert_eq!(f.other, None);
+        assert!(tab_names(&f)[..3].iter().all(|&(_, answered)| answered));
+        assert!(form(FORM_REVIEW_PLAIN).unwrap().review);
+    }
+
+    #[test]
+    fn reads_a_form_with_one_question() {
+        let f = form(FORM_ONE_MULTI).unwrap();
+        assert_eq!(tab_names(&f), [("Toppings", false)]);
+        assert_eq!(f.number(), Some((1, 1)));
+        assert_eq!(f.button.as_deref(), Some("Submit"));
+        assert_eq!(f.choices[1].checked, Some(true));
+        let single = form(include_str!(
+            "testdata/form-single-claude-2.1.346-title-rule.txt"
+        ))
+        .unwrap();
+        assert_eq!(single.number(), Some((1, 1)));
+        assert_eq!(single.field, Field::Unknown);
+    }
+
+    #[test]
+    fn reads_a_narrow_form() {
+        let f = form(FORM_NARROW_NEXT).unwrap();
+        assert_eq!(
+            f.question,
+            ["Which pizza toppings do you want? Pick all", "that apply."]
+        );
+        assert_eq!(f.cursor, FormCursor::Button);
+        assert_eq!(f.keys, "enter to confirm · esc to cancel");
+        let narrow = form(include_str!(
+            "testdata/form-narrow-claude-2.1.346-title-rule.txt"
+        ))
+        .unwrap();
+        assert_eq!(narrow.field, Field::Unknown);
+    }
+
+    #[test]
+    fn the_same_form_has_the_same_id() {
+        let a = form(FORM_COLOR).unwrap();
+        assert_eq!(a.id, form(FORM_COLOR).unwrap().id);
+        assert_eq!(a.id.len(), 16);
+        assert_ne!(a.id, form(FORM_EMPTY).unwrap().id);
+        let d = dialog(include_str!("testdata/dialog-claude-2.1.346.txt")).unwrap();
+        assert_eq!(d.id(), d.clone().id());
+    }
+
+    /// A numbered prompt that says "Enter to confirm" without a form's tabs
+    /// line is still a dialog.
+    #[test]
+    fn enter_to_confirm_without_tabs_is_a_dialog() {
+        let screen = "\
+────────────────────────────────────────
+ Do you trust the files in this folder?
+
+ ❯ 1. Yes, proceed
+   2. No, exit
+
+ Enter to confirm · Esc to cancel
+";
+        let d = dialog(screen).expect("a dialog");
+        assert_eq!(d.choices, ["Yes, proceed", "No, exit"]);
+        assert!(!ends_like_a_form(screen));
+        assert_eq!(form(screen), None);
+    }
+
+    /// A form with a preview box beside its choices: cockpit does not read
+    /// it, so the tree says to open the pane.
+    #[test]
+    fn a_form_with_a_preview_box_is_not_read() {
+        let plain = strip_ansi(FORM_COLOR);
+        assert!(form(&plain).is_some());
+        let boxed = plain
+            .replacen("  ❯ 1. Red", "  ❯ 1. Red          ┌──────────┐", 1)
+            .replacen(
+                "       The color red.",
+                "       The color red. │ #ff0000  │",
+                1,
+            );
+        assert_ne!(boxed, plain);
+        assert_eq!(form(&boxed), None);
+        assert!(ends_like_a_form(&boxed));
+    }
+
+    #[test]
+    fn a_permission_dialog_is_no_form() {
+        for screen in [
+            include_str!("testdata/dialog-claude-2.1.346.txt"),
+            include_str!("testdata/write-claude-2.1.346-title-rule.txt"),
+            include_str!("testdata/plan-claude-2.1.346-title-rule.txt"),
+        ] {
+            assert_eq!(form(screen), None);
+            assert!(!ends_like_a_form(screen));
+        }
+        assert!(ends_like_a_form(FORM_COLOR));
+    }
+
+    #[test]
+    fn the_styles_go_and_the_text_stays() {
+        let plain: Vec<&str> = FORM_REVIEW_PLAIN.lines().map(str::trim_end).collect();
+        let stripped = strip_ansi(FORM_REVIEW);
+        let stripped: Vec<&str> = stripped.lines().map(str::trim_end).collect();
+        assert_eq!(stripped, plain);
+        assert_eq!(
+            strip_ansi("a\u{1b}]8;;http://x\u{1b}\\b\u{1b}[7mc\u{7}"),
+            "abc"
+        );
     }
 }

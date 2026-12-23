@@ -37,8 +37,22 @@
 //                       name on its right under the dialog. Without a
 //                       dialog, the fake then draws the input box too, with
 //                       that rule on top
-// A dialog is drawn last. A digit key answers it.
+//   form <tab>|<question>       starts a question of a question form
+//                               (AskUserQuestion), with one choice
+//   formmulti <tab>|<question>  the same, for a question with boxes
+//   option <label>|<text>       a choice of the last question, and its
+//                               description
+//   formvanish                  the form goes away when text is typed into
+//                               its "Type something else" field, like a
+//                               form that closes in between: the text then
+//                               lands in the input box
+// A dialog is drawn last. A digit key answers it. A form is drawn like
+// Claude Code 2.1.354 draws it, with its styles: the open tab in reverse
+// video and an empty text field dim. It takes the keys Claude Code takes,
+// logs every key as `typed <hex>`, and logs "form submitted Color=Blue
+// Toppings=Cheese,Olives Size=Medium" when its answers are submitted.
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -64,6 +78,17 @@ static char lines[MAX_LINES][MAX_TEXT], choices[16][MAX_TEXT], body[16][MAX_TEXT
 static char state[32] = "idle", kind[32] = "", msg[MAX_TEXT] = "", dialog[MAX_TEXT] = "",
             question[MAX_TEXT] = "", name[MAX_TEXT] = "";
 static int nlines = 0, nchoices = 0, nbody = 0;
+
+// The question form on screen: its questions, the open tab (nq: the
+// review tab), the cursor row, the answers, and the typed text.
+#define MAX_Q 4
+#define MAX_OPT 6
+static char fq_tab[MAX_Q][64], fq_text[MAX_Q][MAX_TEXT], fq_opt[MAX_Q][MAX_OPT][2][MAX_TEXT],
+    f_answer[MAX_Q][MAX_TEXT], f_typed[MAX_TEXT];
+static int fq_multi[MAX_Q], fq_nopt[MAX_Q], f_checked[MAX_Q][MAX_OPT], nq = 0, f_tab = 0,
+    f_cursor = 0, f_vanish = 0;
+// Text typed into the input box after the form went away.
+static char input_text[MAX_TEXT] = "";
 
 // Rows drawn since the top of the screen.
 static int drawn = 0;
@@ -141,6 +166,7 @@ static void report(const char *state, const char *kind, const char *msg, const c
 
 static void draw_dialog(void);
 static void draw_input_box(void);
+static void draw_form(void);
 
 // Draw the scene on a clean screen: its lines, then its dialog, and tell
 // zellij its state.
@@ -151,7 +177,8 @@ static void draw(void) {
     drawn = 0;
     for (int i = 0; i < nlines; i++) row("%s", lines[i]);
     if (dialog[0]) draw_dialog();
-    else if (name[0]) draw_input_box();
+    else if (nq) draw_form();
+    else if (name[0] || input_text[0]) draw_input_box();
     // Like Claude Code's, the side panel goes down to the bottom of the pane.
     struct winsize ws;
     if (panel[0] && ioctl(1, TIOCGWINSZ, &ws) == 0)
@@ -159,6 +186,8 @@ static void draw(void) {
     if (dialog[0])
         report("blocked", kind[0] ? kind : "permission", msg[0] ? msg : "permission prompt",
                NULL, NULL);
+    else if (nq)
+        report("blocked", "question", "Claude has a question", NULL, NULL);
     else
         report(state, kind, msg, NULL, NULL);
     fflush(stdout);
@@ -214,10 +243,212 @@ static void draw_dialog(void) {
 static void draw_input_box(void) {
     row("");
     draw_rule(name);
-    row("\xe2\x9d\xaf ");
+    row("\xe2\x9d\xaf %s", input_text);
     draw_rule("");
     row("  fake-user@fake-host: project [Fake model]");
     row("  \xe2\x8f\xb5\xe2\x8f\xb5 fake status line");
+}
+
+// The rows of the open question: its choices, "Type something else", and
+// "Next" or "Submit" under boxes. The review tab has 2: Submit and Cancel.
+static int form_rows(void) {
+    if (f_tab >= nq) return 2;
+    return fq_nopt[f_tab] + 1 + fq_multi[f_tab];
+}
+
+// Draw the form under the lines, with its styles.
+static void draw_form(void) {
+    char tabs[MAX_TEXT * 2] = "  \033[1mAsk\033[m";
+    row("");
+    draw_rule("");
+    for (int i = 0; i <= nq && nq > 1; i++) {
+        const char *tab = i < nq ? fq_tab[i] : "Submit";
+        const char *done = i < nq && f_answer[i][0] ? " \xe2\x9c\x94" : "";
+        size_t used = strlen(tabs);
+        snprintf(tabs + used, sizeof tabs - used, "  %s %s%s %s", i == f_tab ? "\033[7m" : "", tab,
+                 done, i == f_tab ? "\033[m" : "");
+    }
+    if (nq == 1) {
+        size_t used = strlen(tabs);
+        snprintf(tabs + used, sizeof tabs - used, " \xc2\xb7 %s", fq_tab[0]);
+    }
+    row("%s", tabs);
+    row("");
+    const char *cur = "\xe2\x9d\xaf";
+    if (f_tab >= nq) {
+        for (int i = 0; i < nq; i++)
+            row("  %s:%*s%s", fq_tab[i], (int)(10 - strlen(fq_tab[i])), "",
+                f_answer[i][0] ? f_answer[i] : "Not answered");
+        row("");
+        row("  %s 1. Submit answers", f_cursor == 0 ? cur : " ");
+        row("  %s 2. Cancel", f_cursor == 1 ? cur : " ");
+        row("");
+        row("  \xe2\x86\x91/\xe2\x86\x93 to navigate \xc2\xb7 \xe2\x86\x90/\xe2\x86\x92 to switch "
+            "\xc2\xb7 enter to select \xc2\xb7 esc to cancel");
+    } else {
+        int q = f_tab, n = fq_nopt[q], multi = fq_multi[q];
+        row("  %s", fq_text[q]);
+        row("");
+        for (int i = 0; i <= n; i++) {
+            const char *box = !multi ? "" : f_checked[q][i] ? "[\xe2\x9c\x94] " : "[ ] ";
+            const char *mark = f_cursor == i ? cur : " ";
+            if (i < n) {
+                row("  %s %d. %s%s", mark, i + 1, box, fq_opt[q][i][0]);
+                if (fq_opt[q][i][1][0]) row("       %s%s", multi ? "    " : "", fq_opt[q][i][1]);
+            } else if (!multi && f_cursor == i && f_typed[0]) {
+                row("  %s %d. \033[m%s", mark, i + 1, f_typed);
+            } else if (!multi && f_cursor == i) {
+                row("  %s %d. \033[2mType something else\033[m", mark, i + 1);
+            } else {
+                row("  %s %d. %sType something else", mark, i + 1, box);
+            }
+        }
+        if (multi) row("  %s    %s", f_cursor == n + 1 ? cur : " ", nq > 1 ? "Next" : "Submit");
+        row("");
+        if (!multi && f_cursor == n)
+            row("  \xe2\x86\x91/\xe2\x86\x93 to navigate \xc2\xb7 enter to submit \xc2\xb7 esc to cancel");
+        else if (multi && f_cursor == n + 1)
+            row("  \xe2\x86\x91/\xe2\x86\x93 to navigate \xc2\xb7 enter to confirm \xc2\xb7 esc to cancel");
+        else if (multi && f_cursor == n)
+            row("  \xe2\x86\x91/\xe2\x86\x93 to navigate \xc2\xb7 enter to confirm \xc2\xb7 ctrl+g to edit "
+                "\xc2\xb7 esc to cancel");
+        else
+            row("  \xe2\x86\x91/\xe2\x86\x93 to navigate \xc2\xb7 \xe2\x86\x90/\xe2\x86\x92 to switch "
+                "\xc2\xb7 %s \xc2\xb7 esc to cancel",
+                multi ? "space to toggle" : "enter to select");
+    }
+    if (name[0]) draw_rule(name);
+}
+
+// Add a question, or a choice of the last one, from a scene or cue line.
+static int form_line(const char *key, const char *val) {
+    if ((!strcmp(key, "form") || !strcmp(key, "formmulti")) && nq < MAX_Q) {
+        const char *bar = strchr(val, '|');
+        if (!bar) return 1;
+        snprintf(fq_tab[nq], sizeof fq_tab[nq], "%.*s", (int)(bar - val), val);
+        snprintf(fq_text[nq], MAX_TEXT, "%s", bar + 1);
+        fq_multi[nq] = !strcmp(key, "formmulti");
+        fq_nopt[nq] = 0;
+        memset(f_checked[nq], 0, sizeof f_checked[nq]);
+        f_answer[nq][0] = 0;
+        nq++;
+        return 1;
+    }
+    if (!strcmp(key, "option") && nq && fq_nopt[nq - 1] < MAX_OPT - 1) {
+        const char *bar = strchr(val, '|');
+        char (*opt)[MAX_TEXT] = fq_opt[nq - 1][fq_nopt[nq - 1]++];
+        snprintf(opt[0], MAX_TEXT, "%.*s", bar ? (int)(bar - val) : (int)strlen(val), val);
+        snprintf(opt[1], MAX_TEXT, "%s", bar ? bar + 1 : "");
+        return 1;
+    }
+    if (!strcmp(key, "formvanish")) {
+        f_vanish = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static void logf_line(const char *fmt, const char *a, const char *b);
+
+// The form is gone: answered, or closed. Draw the screen without it.
+static void form_gone(const char *line) {
+    nq = 0;
+    f_tab = f_cursor = 0;
+    f_typed[0] = 0;
+    if (nlines < MAX_LINES) snprintf(lines[nlines++], MAX_TEXT, "%s", line);
+    snprintf(state, sizeof state, "working");
+    kind[0] = 0;
+    snprintf(msg, sizeof msg, "Thinking");
+    draw();
+}
+
+// Save the answer of the open question, then open the next tab. After the
+// last question, the review tab, or with one question, submit at once.
+static void form_submit(void);
+static void form_answered(const char *answer) {
+    snprintf(f_answer[f_tab], MAX_TEXT, "%s", answer);
+    f_typed[0] = 0;
+    f_cursor = 0;
+    f_tab++;
+    if (nq == 1) form_submit();
+    else draw();
+}
+
+static void form_submit(void) {
+    char all[MAX_TEXT * 2] = "";
+    for (int i = 0; i < nq; i++) {
+        size_t used = strlen(all);
+        snprintf(all + used, sizeof all - used, "%s%s=%s", i ? " " : "", fq_tab[i], f_answer[i]);
+    }
+    logf_line("form submitted %s%s", all, "");
+    form_gone(" \xe2\x97\x8f Answered Claude's questions");
+}
+
+// A key while the form is up.
+static void form_key(const char *key, char c) {
+    int rows = form_rows(), q = f_tab;
+    int review = f_tab >= nq, n = review ? 0 : fq_nopt[q], multi = review ? 0 : fq_multi[q];
+    int in_field = !review && !multi && f_cursor == n;
+    if (!strcmp(key, "up")) {
+        if (f_cursor > 0) f_cursor--;
+    } else if (!strcmp(key, "down")) {
+        if (f_cursor < rows - 1) f_cursor++;
+    } else if (!strcmp(key, "left")) {
+        if (f_tab > 0) f_tab--, f_cursor = 0;
+    } else if (!strcmp(key, "right")) {
+        if (f_tab < nq && nq > 1) f_tab++, f_cursor = 0;
+    } else if (!strcmp(key, "esc")) {
+        logf_line("form cancelled%s%s", "", "");
+        form_gone(" \xe2\x97\x8f Declined to answer Claude's questions");
+        return;
+    } else if (in_field && c == 0x7f) {
+        size_t len = strlen(f_typed);
+        if (len) f_typed[len - 1] = 0;
+    } else if (in_field && c == '\r') {
+        if (f_typed[0]) {
+            form_answered(f_typed);
+            return;
+        }
+    } else if (in_field && (unsigned char)c >= 0x20) {
+        if (f_vanish) {
+            // The form closes in between: the text lands in the input box.
+            nq = 0;
+            input_text[0] = c;
+            input_text[1] = 0;
+            form_gone("");
+            return;
+        }
+        size_t len = strlen(f_typed);
+        if (len + 1 < MAX_TEXT) f_typed[len] = c, f_typed[len + 1] = 0;
+    } else if (review && (c == '1' || (c == '\r' && f_cursor == 0))) {
+        form_submit();
+        return;
+    } else if (review && (c == '2' || (c == '\r' && f_cursor == 1))) {
+        logf_line("form cancelled%s%s", "", "");
+        form_gone(" \xe2\x97\x8f Declined to answer Claude's questions");
+        return;
+    } else if (multi && ((c >= '1' && c <= '0' + n) || ((c == ' ' || c == '\r') && f_cursor < n))) {
+        int i = c >= '1' && c <= '9' ? c - '1' : f_cursor;
+        f_checked[q][i] = !f_checked[q][i];
+    } else if (multi && c == '\r' && f_cursor == n + 1) {
+        char all[MAX_TEXT] = "";
+        for (int i = 0; i < n; i++)
+            if (f_checked[q][i]) {
+                size_t used = strlen(all);
+                snprintf(all + used, sizeof all - used, "%s%s", all[0] ? "," : "", fq_opt[q][i][0]);
+            }
+        form_answered(all);
+        return;
+    } else if (!multi && c >= '1' && c <= '0' + n) {
+        form_answered(fq_opt[q][c - '1'][0]);
+        return;
+    } else if (!multi && c == '0' + n + 1) {
+        f_cursor = n;
+    } else if (!multi && c == '\r' && f_cursor < n) {
+        form_answered(fq_opt[q][f_cursor][0]);
+        return;
+    }
+    draw();
 }
 
 static void logf_line(const char *fmt, const char *a, const char *b) {
@@ -301,6 +532,13 @@ static void play_cue(const char *sid) {
         else if (!strcmp(buf, "body") && nbody < 16) snprintf(body[nbody++], MAX_TEXT, "%s", val);
         else if (!strcmp(buf, "choice") && nchoices < 16)
             snprintf(choices[nchoices++], MAX_TEXT, "%s", val);
+        else if (!strcmp(buf, "form") || !strcmp(buf, "formmulti")) {
+            // A new form in place of the one on screen.
+            if (!redraw) nq = 0;
+            f_tab = f_cursor = 0;
+            form_line(buf, val);
+            redraw = 1;
+        } else if (form_line(buf, val)) redraw = 1;
     }
     fclose(f);
     unlink(path);
@@ -375,7 +613,8 @@ int main(int argc, char **argv) {
                 snprintf(body[nbody++], MAX_TEXT, "%s", val);
             else if (!strcmp(buf, "choice") && nchoices < 16)
                 snprintf(choices[nchoices++], MAX_TEXT, "%s", val);
-            else if (!strcmp(buf, "task") && ntasks < 16) {
+            else if (form_line(buf, val)) {
+            } else if (!strcmp(buf, "task") && ntasks < 16) {
                 char *t = strchr(val, ' ');
                 if (t) *t++ = 0; else t = "";
                 snprintf(tasks[ntasks][0], MAX_TEXT, "%s", val);
@@ -433,7 +672,29 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        if (dialog[0] && c >= '1' && c < '1' + nchoices) {
+        if (nq) {
+            char hex[8];
+            snprintf(hex, sizeof hex, "%02x", (unsigned char)c);
+            logf_line("typed %s%s", hex, "");
+            if (c != 0x1b) {
+                // The terminal turns Enter into a newline.
+                form_key("", c == '\n' ? '\r' : c);
+                continue;
+            }
+            // An escape sequence: an arrow, or Esc alone.
+            struct pollfd in = {.fd = 0, .events = POLLIN};
+            char seq[2] = {0, 0};
+            if (poll(&in, 1, 50) > 0 && read(0, &seq[0], 1) == 1 && seq[0] == '[' &&
+                read(0, &seq[1], 1) == 1) {
+                char more[8];
+                snprintf(more, sizeof more, "%02x%02x", (unsigned char)seq[0], (unsigned char)seq[1]);
+                logf_line("typed %s%s", more, "");
+                form_key(seq[1] == 'A' ? "up" : seq[1] == 'B' ? "down" : seq[1] == 'C' ? "right"
+                         : seq[1] == 'D' ? "left" : "", 0);
+            } else {
+                form_key("esc", 0);
+            }
+        } else if (dialog[0] && c >= '1' && c < '1' + nchoices) {
             int k = c - '1';
             char number[8];
             snprintf(number, sizeof number, "%d", k + 1);
