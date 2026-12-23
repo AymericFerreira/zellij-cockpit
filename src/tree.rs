@@ -380,11 +380,21 @@ pub fn add_open_prs(tree: &mut Tree, list: &OpenPrs, now_ms: u64) {
     let (mut prs, mut folded) = (prs, folded);
     prs.sort_by(order);
     folded.sort_by(order);
+    // The PRs the list could not hold, less the ones a pane shows: those
+    // are open too, and they are not without a pane.
+    let tagged_outside = shown
+        .iter()
+        .filter(|url| !list.prs.iter().any(|p| p.pr.url.eq_ignore_ascii_case(url)))
+        .collect::<std::collections::HashSet<_>>()
+        .len() as u64;
     tree.paneless = Paneless {
         prs,
         folded,
         checked_ms: list.checked_ms,
-        left_out: list.total.saturating_sub(list.prs.len() as u64),
+        left_out: list
+            .total
+            .saturating_sub(list.prs.len() as u64)
+            .saturating_sub(tagged_outside),
     };
 }
 
@@ -2154,7 +2164,35 @@ mod tests {
             asked_ms: checked_ms,
             total: prs.len() as u64,
             prs,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_pr_on_a_pane_is_not_left_out_of_the_group() {
+        // The list holds 1 of 5 open PRs. o/r#9, the PR of pane 2, is one
+        // of the 4 it could not hold: 3 are left out of the group, not 4.
+        let mut tree = unfolded(sample());
+        let mut list = open_list(vec![open_pr("o/api", 481, "CI…", NOW, 0)], NOW);
+        list.total = 5;
+        add_open_prs(&mut tree, &list, NOW);
+        assert_eq!(tree.paneless.left_out, 3);
+        assert_eq!(
+            rows(&tree, false, false, NOW)[10].text(),
+            "└─ 1 of 4 open PRs without a pane"
+        );
+        // When the list holds o/r#9, nothing changes for the others.
+        let mut tree = unfolded(sample());
+        let mut list = open_list(
+            vec![
+                open_pr("o/api", 481, "CI…", NOW, 0),
+                open_pr("o/r", 9, "CI✓", NOW, 0),
+            ],
+            NOW,
+        );
+        list.total = 5;
+        add_open_prs(&mut tree, &list, NOW);
+        assert_eq!(tree.paneless.left_out, 3);
     }
 
     #[test]

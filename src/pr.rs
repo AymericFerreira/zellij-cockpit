@@ -775,6 +775,47 @@ pub struct OpenPrs {
     pub total: u64,
     #[serde(default)]
     pub prs: Vec<OpenPr>,
+    /// The PRs a tag refresh saw merged or closed since this list was
+    /// asked for. Each lowers `total` once. See `drop_finished`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<String>,
+    /// When the last of them was dropped, in Unix milliseconds. An answer
+    /// asked for before it may still hold it as open.
+    #[serde(default)]
+    pub dropped_ms: u64,
+}
+
+impl OpenPrs {
+    /// True when an answer asked for at `asked_ms` is newer than all this
+    /// list knows: newer than its own answer, and than the last drop. An
+    /// older answer could bring back a PR that was merged meanwhile.
+    pub fn takes(&self, asked_ms: u64) -> bool {
+        asked_ms >= self.checked_ms && asked_ms > self.dropped_ms
+    }
+
+    /// A tag refresh saw the PRs at `urls` merged or closed at `now_ms`:
+    /// take them out, so they do not show as open until the next answer.
+    /// A PR that is not in the list was likely among the ones the list
+    /// could not hold, so it lowers `total` while some are left out. Each
+    /// PR counts once. Returns true when the list changed.
+    pub fn drop_finished(&mut self, urls: &[&str], now_ms: u64) -> bool {
+        let mut changed = false;
+        for url in urls {
+            if self.dropped.iter().any(|d| d.eq_ignore_ascii_case(url)) {
+                continue;
+            }
+            let before = self.prs.len();
+            self.prs.retain(|p| !p.pr.url.eq_ignore_ascii_case(url));
+            if self.prs.len() < before || self.total > self.prs.len() as u64 {
+                self.total = self.total.saturating_sub(1);
+            }
+            self.total = self.total.max(self.prs.len() as u64);
+            self.dropped.push((*url).to_owned());
+            self.dropped_ms = self.dropped_ms.max(now_ms);
+            changed = true;
+        }
+        changed
+    }
 }
 
 /// One open PR of the list.
@@ -845,6 +886,8 @@ pub fn open_prs(answer: &serde_json::Value, before: &OpenPrs, asked_ms: u64) -> 
             .unwrap_or(prs.len() as u64)
             .max(prs.len() as u64),
         prs,
+        dropped: Vec::new(),
+        dropped_ms: before.dropped_ms,
     })
 }
 
@@ -1310,6 +1353,48 @@ mod tests {
         // Without what came before, nothing is known.
         let fresh = open_prs(&open_list_answer(), &OpenPrs::default(), 2_000).unwrap();
         assert_eq!(fresh.prs[2].pr.badges, "draft");
+    }
+
+    #[test]
+    fn an_answer_asked_before_a_merge_never_brings_the_pr_back() {
+        // The list was answered at 1_000. A refresh asks again at 2_000.
+        let mut list = open_prs(&open_list_answer(), &OpenPrs::default(), 1_000).unwrap();
+        assert!(list.takes(2_000));
+        // Before its answer comes, a tag refresh sees #481 merged.
+        let merged = "https://github.com/fernlight-labs/copperfox-api/pull/481";
+        assert!(list.drop_finished(&[merged], 2_500));
+        assert_eq!(list.prs.len(), 2);
+        assert_eq!(list.total, 2);
+        // The answer asked at 2_000 still holds #481 as open: it is dropped.
+        assert!(!list.takes(2_000));
+        // An answer asked after the merge is taken, and starts a new count.
+        assert!(list.takes(3_000));
+        let next = open_prs(&open_list_answer(), &list, 3_000).unwrap();
+        assert!(next.dropped.is_empty());
+        // An answer older than the saved one is dropped too.
+        assert!(!next.takes(2_999));
+    }
+
+    #[test]
+    fn a_merged_pr_outside_the_list_lowers_the_total_once() {
+        let mut answer = open_list_answer();
+        answer["totalCount"] = 60.into();
+        let mut list = open_prs(&answer, &OpenPrs::default(), 1).unwrap();
+        assert_eq!((list.prs.len(), list.total), (3, 60));
+        // A tagged PR that is not among the 50 the list holds.
+        let outside = "https://github.com/fernlight-labs/copperfox-api/pull/9";
+        assert!(list.drop_finished(&[outside], 2));
+        assert_eq!(list.total, 59);
+        // Seen again, by another refresh: it counts once.
+        assert!(!list.drop_finished(&[outside], 3));
+        assert_eq!(list.total, 59);
+        // In another case, it is the same PR.
+        assert!(!list.drop_finished(&[&outside.to_uppercase()], 3));
+        assert_eq!(list.total, 59);
+        // With no PR left out, a PR outside the list was not counted.
+        let mut full = open_prs(&open_list_answer(), &OpenPrs::default(), 1).unwrap();
+        full.drop_finished(&["https://github.com/o/r/pull/1"], 2);
+        assert_eq!((full.prs.len(), full.total), (3, 3));
     }
 
     #[test]

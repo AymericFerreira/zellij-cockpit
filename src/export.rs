@@ -531,6 +531,7 @@ mod tests {
                 open(500, "CI✓ ✓ready", 1),
                 open(20, "draft", 40),
             ],
+            ..Default::default()
         };
         tree::add_open_prs(&mut tree, &list, NOW);
         (tree, sessions)

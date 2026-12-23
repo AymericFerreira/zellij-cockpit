@@ -365,7 +365,8 @@ fn refresh_list(dir: &Path) {
         return;
     };
     let before = pr::load_open_prs(&path).unwrap_or_default();
-    if before.checked_ms > asked_ms {
+    // A newer answer is in, or a tag refresh saw a PR merged since we asked.
+    if !before.takes(asked_ms) {
         return;
     }
     let answer: Option<Value> = serde_json::from_str(&out).ok();
@@ -392,13 +393,9 @@ fn drop_from_list(urls: &[&str]) {
     let Some(mut list) = pr::load_open_prs(&path) else {
         return;
     };
-    let before = list.prs.len();
-    list.prs
-        .retain(|p| !urls.iter().any(|u| p.pr.url.eq_ignore_ascii_case(u)));
-    if list.prs.len() == before {
+    if !list.drop_finished(urls, now_ms()) {
         return;
     }
-    list.total = list.total.saturating_sub((before - list.prs.len()) as u64);
     if let Err(e) = pr::save_json(&path, &list) {
         log(&format!("cannot save the open PR list: {e}"));
     }
