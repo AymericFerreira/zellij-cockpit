@@ -647,12 +647,14 @@ fn write_atomically(path: &Path, value: &impl Serialize) -> bool {
 /// then overlay the real rate-limit window on Claude's estimate.
 fn cached_usage(live: bool) -> CachedUsage {
     let path = cache_path();
-    let now = now_epoch();
 
     let mut cache = fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str::<CachedUsage>(&s).ok())
         .unwrap_or_default();
+    // After the read: a helper that saved while this one waited on the file
+    // is then never ahead of `now`, and a clock that moved back still shows.
+    let now = now_epoch();
 
     let mut dirty = false;
 
