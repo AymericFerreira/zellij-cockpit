@@ -987,9 +987,9 @@ Four pieces:
   - Codex — `~/.codex/sessions/**/rollout-*.jsonl` (also reads Codex's real `rate_limits`)
 
   It's short-lived — the plugin runs it on a timer; the log scans are cached for ~30s.
-  Each bar runs one helper at a time, and one helper does the work for all bars.
-  That helper holds `helper.lock` in the cache folder, and the others print its last result, `metrics.json`, while it is less than 30s old.
-  When no metrics come for a minute, the bar shows a dim `metrics stuck`.
+  Each bar runs one helper at a time, and one helper does the work for all bars with the same settings.
+  That helper holds `helper-<settings>.lock` in the cache folder, and the others print its last result, `metrics-<settings>.json`, while it is less than 30s old.
+  When no metrics come for a minute, or for 3 intervals if that is longer, the bar shows a dim `metrics stuck`.
   When an alert is due, it saves that in `usage-alerts.json` under a file lock, then starts
   `cockpit-helper notify` on its own, which runs the hook. So the bar never waits on the hook,
   and two helpers never send the same event.

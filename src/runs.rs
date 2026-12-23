@@ -6,7 +6,8 @@
 //! waits for counts: an old result never replaces a newer one.
 
 /// How long the bar goes without a good result before it shows
-/// `metrics stuck`, in seconds.
+/// `metrics stuck`, in seconds, at least. A long interval makes it longer:
+/// see [`Runs::stuck_after`].
 pub const STUCK_AFTER_S: f64 = 60.0;
 
 /// The name of the run number in the `run_command` context.
@@ -20,9 +21,27 @@ pub struct Runs {
     running: Option<u64>,
     /// Seconds since the last good result, or since the first tick.
     since_good: f64,
+    /// Seconds between two ticks.
+    interval: f64,
 }
 
 impl Runs {
+    /// The bar ticks every `interval` seconds.
+    pub fn new(interval: f64) -> Self {
+        Self {
+            interval,
+            ..Self::default()
+        }
+    }
+
+    /// The seconds without a good result that make the bar stuck: 60, or
+    /// 3 ticks when the bar ticks less often. Each tick adds a whole
+    /// interval, so a limit under one interval would be reached at every
+    /// tick, even when the helper works.
+    pub fn stuck_after(&self) -> f64 {
+        STUCK_AFTER_S.max(3.0 * self.interval)
+    }
+
     /// Start a run: its number, or None while the last run still goes.
     pub fn start(&mut self) -> Option<u64> {
         if self.running.is_some() {
@@ -55,9 +74,9 @@ impl Runs {
         true
     }
 
-    /// True when no good result came for [`STUCK_AFTER_S`] or more.
+    /// True when no good result came for [`Runs::stuck_after`] or more.
     pub fn stuck(&self) -> bool {
-        self.since_good >= STUCK_AFTER_S
+        self.since_good >= self.stuck_after()
     }
 }
 
@@ -67,7 +86,7 @@ mod tests {
 
     #[test]
     fn a_tick_while_a_run_is_marked_starts_nothing() {
-        let mut runs = Runs::default();
+        let mut runs = Runs::new(3.0);
         assert_eq!(runs.start(), Some(1));
         for _ in 0..100 {
             runs.tick(3.0);
@@ -79,7 +98,7 @@ mod tests {
 
     #[test]
     fn an_older_run_result_does_not_replace_a_newer_one() {
-        let mut runs = Runs::default();
+        let mut runs = Runs::new(3.0);
         assert_eq!(runs.start(), Some(1));
         assert!(runs.finish(1, true));
         assert_eq!(runs.start(), Some(2));
@@ -95,7 +114,7 @@ mod tests {
 
     #[test]
     fn a_run_is_stuck_after_60_seconds_until_it_ends() {
-        let mut runs = Runs::default();
+        let mut runs = Runs::new(3.0);
         runs.start();
         for _ in 0..19 {
             assert!(!runs.tick(3.0));
@@ -113,7 +132,7 @@ mod tests {
 
     #[test]
     fn runs_that_end_empty_turn_the_bar_stuck_after_60_seconds() {
-        let mut runs = Runs::default();
+        let mut runs = Runs::new(3.0);
         let mut seconds = 0;
         let mut stuck_at = None;
         // A helper that ends itself after 21 s with no output, run after run.
@@ -133,5 +152,27 @@ mod tests {
         let run = runs.start().unwrap();
         assert!(runs.finish(run, true));
         assert!(!runs.stuck());
+    }
+
+    #[test]
+    fn a_long_interval_makes_the_stuck_limit_longer() {
+        let mut runs = Runs::new(60.0);
+        assert_eq!(runs.stuck_after(), 180.0);
+        // Three good runs in a row, one per tick: never stuck.
+        for _ in 0..3 {
+            let run = runs.start().unwrap();
+            assert!(!runs.tick(60.0));
+            assert!(runs.finish(run, true));
+            assert!(!runs.stuck());
+        }
+        // No good result for 3 intervals: stuck.
+        let run = runs.start().unwrap();
+        assert!(!runs.tick(60.0));
+        assert!(runs.finish(run, false));
+        runs.start().unwrap();
+        assert!(!runs.tick(60.0));
+        assert!(runs.tick(60.0), "not stuck after 3 intervals");
+        // A short interval keeps the 60 s floor.
+        assert_eq!(Runs::new(1.0).stuck_after(), STUCK_AFTER_S);
     }
 }

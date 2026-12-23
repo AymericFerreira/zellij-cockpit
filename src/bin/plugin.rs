@@ -61,6 +61,7 @@ impl ZellijPlugin for State {
             .get("interval")
             .and_then(|s| s.parse().ok())
             .unwrap_or(3.0);
+        self.runs = Runs::new(self.interval);
 
         self.display = DisplayConfig::from_map(&configuration);
 
