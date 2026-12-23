@@ -4,7 +4,8 @@
 //!
 //! Data flows:
 //!   * metrics (pull): a Timer fires `cockpit-helper` via run_command; its JSON
-//!     stdout arrives as RunCommandResult and is rendered.
+//!     stdout arrives as RunCommandResult and is rendered. One run at a time:
+//!     a tick while the last run still goes starts nothing (see `runs`).
 //!   * attention (push): zellij 0.46 tracks what each pane's program is doing.
 //!     Coding agents like Claude Code report it themselves (OSC 7501). Every
 //!     PaneUpdate carries it, and each tab shows its most urgent pane.
@@ -23,6 +24,7 @@ use zellij_cockpit::bar::{
     tab_chips, visible_len, window_label,
 };
 use zellij_cockpit::config::DisplayConfig;
+use zellij_cockpit::runs::{RUN_KEY, Runs};
 use zellij_cockpit::types::{Metrics, ProviderUsage};
 
 #[derive(Default)]
@@ -45,6 +47,8 @@ struct State {
     display: DisplayConfig,
     /// The tabs as last drawn, with their positions, to find the one under a click.
     drawn_tabs: Vec<(usize, String)>,
+    /// The helper run that has not ended yet, if any.
+    runs: Runs,
 }
 
 register_plugin!(State);
@@ -112,19 +116,29 @@ impl ZellijPlugin for State {
                 false
             }
             Event::Timer(_) => {
+                let stuck_changed = self.runs.tick(self.interval);
                 self.fetch();
                 set_timeout(self.interval);
                 // A command still running a few ticks later is worth showing.
-                self.activity.tick()
+                let activity_changed = self.activity.tick();
+                stuck_changed || activity_changed
             }
-            Event::RunCommandResult(_code, stdout, _stderr, _ctx) => {
+            Event::RunCommandResult(_code, stdout, _stderr, ctx) => {
+                let Some(run) = ctx.get(RUN_KEY).and_then(|r| r.parse().ok()) else {
+                    return false;
+                };
+                let was_stuck = self.runs.stuck();
+                // An empty or failed run ends too: the next tick starts another.
+                if !self.runs.finish(run) {
+                    return false;
+                }
                 if let Ok(text) = String::from_utf8(stdout)
                     && let Ok(metrics) = serde_json::from_str::<Metrics>(text.trim())
                 {
                     self.metrics = metrics;
                     return true;
                 }
-                false
+                was_stuck
             }
             Event::TabUpdate(tabs) => {
                 self.tabs = tabs;
@@ -233,15 +247,22 @@ impl State {
         self.activity.sync(runs) || changed
     }
 
-    fn fetch(&self) {
+    fn fetch(&mut self) {
         if !self.got_perms {
             return;
         }
+        // The last helper still runs: wait for it, never start a second one.
+        let Some(run) = self.runs.start() else {
+            return;
+        };
         // Use an absolute interpreter path: zellij spawns the command with
         // tokio::process::Command::new(argv[0]), and a bare "sh" can ENOENT
         // depending on how zellij itself was launched. $HOME is inherited from
         // the zellij server's env, so it still expands inside the shell.
-        run_command(&["/bin/sh", "-c", &self.helper_cmd], BTreeMap::new());
+        run_command(
+            &["/bin/sh", "-c", &self.helper_cmd],
+            BTreeMap::from([(RUN_KEY.to_string(), run.to_string())]),
+        );
     }
 
     /// The title of the focused pane in the active tab.
@@ -273,6 +294,10 @@ impl State {
     }
 
     fn metric_segments(&self) -> Vec<String> {
+        // No result for a minute: old numbers would look current.
+        if self.runs.stuck() {
+            return vec![muted("metrics stuck")];
+        }
         let m = &self.metrics;
         let mut segs = Vec::new();
 

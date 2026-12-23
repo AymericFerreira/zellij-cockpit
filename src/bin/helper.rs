@@ -1,6 +1,10 @@
 //! cockpit-helper: collect system + per-provider usage and print one JSON line.
 //!
 //! Invoked by the plugin on a timer. Short-lived, no daemon.
+//! Every bar runs one, but only one helper does the work at a time: the one
+//! that holds `helper.lock`. It saves the metrics in `metrics.json`, and a
+//! helper that finds the lock taken prints that file and ends at once.
+//! A helper also ends itself after [`MAX_RUN`].
 //! CPU needs two `sysinfo` reads ~300ms apart; everything more expensive than
 //! that is cached to `~/.cache/zellij-cockpit/usage.json` so each tick stays
 //! cheap - the log scans, and Claude's real rate-limit window.
@@ -54,6 +58,9 @@ const LIVE_BACKOFF_RATE_LIMITED: i64 = 1800;
 /// Never show a live window older than this: better an honest estimate than a
 /// stale quota presented as current.
 const LIVE_STALE: i64 = 1800;
+/// A helper that runs this long ends itself. One blocked in the kernel on a
+/// slow disk cannot: the bar's own check, one run at a time, covers that.
+const MAX_RUN: Duration = Duration::from_secs(20);
 
 /// What we cache between ticks. System metrics are absent because they're cheap
 /// enough to compute fresh every time.
@@ -132,6 +139,41 @@ fn main() {
         .map(config::parse_alert_levels)
         .unwrap_or_default();
 
+    std::thread::spawn(|| {
+        std::thread::sleep(MAX_RUN);
+        std::process::exit(1);
+    });
+
+    if let Some(line) = metrics_line(pr::cache_dir().as_deref(), || collect(live, &levels)) {
+        println!("{line}");
+    }
+}
+
+/// The metrics line for the bar. One helper at a time does the work, for
+/// every bar: it holds `helper.lock` and saves the result in `metrics.json`.
+/// A helper that finds the lock taken prints that file, and nothing when
+/// there is none yet. Without a cache folder or a lock, it does the work.
+fn metrics_line(dir: Option<&Path>, collect: impl FnOnce() -> Metrics) -> Option<String> {
+    let Some(dir) = dir.filter(|d| pr::create_private_dir(d).is_ok()) else {
+        return serde_json::to_string(&collect()).ok();
+    };
+    let saved = dir.join("metrics.json");
+    match pr::Lock::try_acquire(&dir.join("helper.lock")) {
+        Ok(Some(_held)) => {
+            let metrics = collect();
+            write_atomically(&saved, &metrics);
+            serde_json::to_string(&metrics).ok()
+        }
+        // Another helper does the work right now.
+        Ok(None) => fs::read_to_string(&saved)
+            .ok()
+            .filter(|text| serde_json::from_str::<Metrics>(text).is_ok()),
+        Err(_) => serde_json::to_string(&collect()).ok(),
+    }
+}
+
+/// Read CPU, memory and usage, and send the usage alerts that are due.
+fn collect(live: bool, levels: &[u32]) -> Metrics {
     let mut sys = System::new();
 
     let mut cpu = CpuUsage::default();
@@ -143,9 +185,9 @@ fn main() {
     mem.update(&mut sys);
 
     let usage = cached_usage(live);
-    check_alerts(&usage, &levels, live);
+    check_alerts(&usage, levels, live);
 
-    let metrics = Metrics {
+    Metrics {
         cpu: cpu.total,
         mem_used: mem.used,
         mem_total: mem.total,
@@ -155,9 +197,7 @@ fn main() {
         claude: usage.claude,
         codex: usage.codex,
         board: board_now(),
-    };
-
-    println!("{}", serde_json::to_string(&metrics).unwrap_or_default());
+    }
 }
 
 /// The bar's count from the status file, when it is fresh. A file that
@@ -841,6 +881,63 @@ mod tests {
         let mut new = old;
         new.codex.block_window_min = 43_200.0;
         assert!(!new.lacks_window_length());
+    }
+
+    fn metrics_with_cpu(cpu: f32) -> Metrics {
+        Metrics {
+            cpu,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_helper_without_the_lock_prints_the_last_metrics_and_reads_no_logs() {
+        let dir = temp_path("helper-lock-busy");
+        fs::create_dir_all(&dir).unwrap();
+        let saved = serde_json::to_string(&metrics_with_cpu(42.0)).unwrap();
+        fs::write(dir.join("metrics.json"), &saved).unwrap();
+        let held = pr::Lock::try_acquire(&dir.join("helper.lock"))
+            .unwrap()
+            .expect("the lock is free");
+
+        let mut collected = false;
+        let line = metrics_line(Some(&dir), || {
+            collected = true;
+            metrics_with_cpu(7.0)
+        });
+        assert!(!collected, "read the logs while another helper works");
+        assert_eq!(line.as_deref(), Some(saved.as_str()));
+
+        // No file yet: nothing to print, and still no work.
+        fs::remove_file(dir.join("metrics.json")).unwrap();
+        let line = metrics_line(Some(&dir), || {
+            collected = true;
+            metrics_with_cpu(7.0)
+        });
+        assert!(!collected);
+        assert_eq!(line, None);
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_helper_with_the_lock_does_the_work_and_saves_it() {
+        let dir = temp_path("helper-lock-free");
+        let _ = fs::remove_dir_all(&dir);
+        let line = metrics_line(Some(&dir), || metrics_with_cpu(7.0)).expect("a line");
+        let printed: Metrics = serde_json::from_str(&line).unwrap();
+        assert_eq!(printed.cpu, 7.0);
+        assert_eq!(fs::read_to_string(dir.join("metrics.json")).unwrap(), line);
+        // The lock is free again: the next helper does the work too.
+        let line = metrics_line(Some(&dir), || metrics_with_cpu(9.0)).expect("a line");
+        assert!(line.contains("9.0"), "{line}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_helper_without_a_cache_folder_does_the_work() {
+        let line = metrics_line(None, || metrics_with_cpu(7.0)).expect("a line");
+        assert!(line.contains("7.0"), "{line}");
     }
 
     #[test]

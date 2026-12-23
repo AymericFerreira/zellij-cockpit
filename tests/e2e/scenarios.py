@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1161,6 +1162,78 @@ def board_status_off(w: World) -> None:
     w.type("y")
     w.wait_screen("select a PR row first")
     check(opened(w) == [], f"b opened something: {opened(w)}")
+
+
+def running(w: World, program: Path) -> list[int]:
+    """Pids of the world's processes that run `program`."""
+    pids = []
+    for pid in marked(w.id):
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        if str(program).encode() in cmdline.split(b"\0"):
+            pids.append(pid)
+    return pids
+
+
+@scenario
+def stuck_helper(w: World) -> None:
+    """A helper that hangs does not pile up, and the bar says metrics stuck.
+
+    Each bar waits for its run to end, and after 60 s with no result shows
+    `metrics stuck`. When the helper ends, the numbers come back."""
+    w.bar = True
+    w.tab("one", Agent("copperfox-api", Scene(title=RETRY)))
+    w.tab("two", Agent("mossgate-web", Scene(title=DARK)))
+    # 3 tabs: the tree tab and the two above. Each has a bar.
+    bars = 3
+    # A helper stuck on a slow disk: it hangs while `hold` is there, then
+    # prints the demo numbers. Each run adds its start time to `starts`.
+    hold = w.root / "hold"
+    starts = w.root / "starts"
+    hold.touch()
+    starts.touch()
+    helper = w.bin / "stuck-helper"
+    w._exe(
+        helper,
+        "#!/bin/sh\n"
+        f"date +%s.%N >> {shlex.quote(str(starts))}\n"
+        f"while [ -e {shlex.quote(str(hold))} ]; do sleep 0.2; done\n"
+        f'exec {shlex.quote(str(w.bin / "demo-helper"))}\n',
+    )
+    w.helper = helper.name
+    w.start()
+    w.wait(lambda: len(running(w, helper)) >= bars, 15, f"{bars} helpers to start")
+
+    # About 10 ticks of each bar.
+    time.sleep(30)
+    alive = running(w, helper)
+    started = starts.read_text().split()
+    check(
+        len(alive) <= bars and len(started) <= bars,
+        f"{len(alive)} helpers run and {len(started)} started for {bars} bars",
+    )
+    check("metrics stuck" not in top_row(w), f"stuck too soon: {top_row(w)}")
+
+    # No result for 60 s: the bar says so, in place of its numbers.
+    w.wait(lambda: "metrics stuck" in top_row(w), 45, "the bar to say metrics stuck")
+    # From the first run, which started before w.start() returned.
+    waited_s = time.time() - min(map(float, starts.read_text().split()))
+    check(waited_s >= 55, f"metrics stuck after {waited_s:.0f}s, not 60s")
+    check("CPU" not in top_row(w), f"the bar shows numbers: {top_row(w)}")
+    check(
+        len(starts.read_text().split()) <= bars,
+        f"a stuck bar started more helpers: {starts.read_text().split()}",
+    )
+
+    # The helper ends: the demo numbers show, and new runs start again.
+    hold.unlink()
+    w.wait(lambda: "CPU 23%" in top_row(w), 15, "the bar to show numbers again")
+    check("metrics stuck" not in top_row(w), f"still stuck: {top_row(w)}")
+    w.wait(
+        lambda: len(starts.read_text().split()) > bars, 15, "the bars to run again"
+    )
 
 
 @scenario

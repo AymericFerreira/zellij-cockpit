@@ -15,6 +15,9 @@ pub mod bar;
 /// Which panes are running a foreground shell command.
 pub mod activity;
 
+/// The helper runs of the bar: one at a time, and `metrics stuck` when one hangs.
+pub mod runs;
+
 #[cfg(feature = "native")]
 pub mod usage;
 
