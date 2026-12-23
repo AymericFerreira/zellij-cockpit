@@ -7,10 +7,12 @@
 //!   the PR URL in the output and renames the pane to `#438 · <title>`.
 //! - `cockpit-pr refresh`: Stop. Checks every tagged PR on GitHub and shows its
 //!   state in the name: `#438 CI✓ 💬2 · <title>`. When all PRs of a pane are
-//!   merged or closed, the pane gets its old name back.
-//! - `cockpit-pr watch`: runs `refresh` in a loop while any pane is tagged, so
-//!   CI results show up even when no Claude session is busy. `opened` and
-//!   `refresh` start it; only one runs at a time, and it stops when no tag is left.
+//!   merged or closed, the pane gets its old name back. It also saves the list
+//!   of all your open PRs, at most once a minute: see `refresh_list`.
+//! - `cockpit-pr watch`: runs `refresh` in a loop while any pane is tagged or
+//!   the list has an open PR, so CI results show up even when no Claude
+//!   session is busy. `opened` and `refresh` start it; only one runs at a
+//!   time, and it stops when no tag and no open PR is left.
 //!
 //! When `refresh` sees CI fail, a review land, a merge and so on, it runs the
 //! user's notify hook (`~/.config/zellij-cockpit/notify`) once per event, with
@@ -178,6 +180,7 @@ fn refresh() -> Vec<JoinHandle<()>> {
     let Some(dir) = pr::tags_dir() else {
         return Vec::new();
     };
+    refresh_list(&dir);
 
     // 1. Under the lock: claim the tags that are due, so a second refresh
     //    running at the same time skips them.
@@ -301,9 +304,109 @@ fn refresh() -> Vec<JoinHandle<()>> {
             save(&path, &tag);
         }
     }
+    // A merged PR leaves its pane now. It must not show as open in the
+    // list until the next time the list is asked for.
+    let finished: Vec<&str> = changes
+        .iter()
+        .filter(|c| c.end.is_some())
+        .map(|c| c.pr.url.as_str())
+        .collect();
+    drop_from_list(&finished);
     // The hooks run without the lock, so a slow one never holds up a tag.
     drop(lock);
     notify(notices)
+}
+
+/// Save the list of your open PRs, if it was not asked for in the last
+/// minute. `dir` is the tag folder, whose lock guards the list file too.
+///
+/// The ask time goes in the file before the call, under the lock, so two
+/// refreshes never both ask, and a failing `gh` is asked once a minute at
+/// most. When `gh` fails, the old list stays, with its old time. An answer
+/// asked for before the saved one is dropped: the watcher, a hook and the
+/// tree can all refresh at the same time.
+fn refresh_list(dir: &Path) {
+    let Some(path) = pr::open_prs_path() else {
+        return;
+    };
+    let asked_ms = {
+        let Ok(_lock) = pr::Lock::acquire(dir) else {
+            log("cannot take the tag lock");
+            return;
+        };
+        let mut list = pr::load_open_prs(&path).unwrap_or_default();
+        let now = now_ms();
+        if now.saturating_sub(list.asked_ms) < CHECK_EVERY_SECS * 1000 {
+            return;
+        }
+        list.asked_ms = now;
+        if let Err(e) = pr::save_json(&path, &list) {
+            log(&format!("cannot save the open PR list: {e}"));
+            return;
+        }
+        now
+    };
+    let Some(out) = run(
+        "gh",
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={}", pr::OPEN_PRS_QUERY),
+            "--jq",
+            ".data.viewer.pullRequests",
+        ],
+        GH_TIMEOUT,
+    ) else {
+        return;
+    };
+    let Ok(_lock) = pr::Lock::acquire(dir) else {
+        log("cannot take the tag lock");
+        return;
+    };
+    let before = pr::load_open_prs(&path).unwrap_or_default();
+    // A newer answer is in, or a tag refresh saw a PR merged since we asked.
+    if !before.takes(asked_ms) {
+        return;
+    }
+    let answer: Option<Value> = serde_json::from_str(&out).ok();
+    let Some(list) = answer.and_then(|a| pr::open_prs(&a, &before, asked_ms)) else {
+        log(&format!(
+            "unexpected answer from gh for the open PRs: {}",
+            one_line(&out, 300)
+        ));
+        return;
+    };
+    if let Err(e) = pr::save_json(&path, &list) {
+        log(&format!("cannot save the open PR list: {e}"));
+    }
+}
+
+/// Take merged or closed PRs out of the list. Call it under the tag lock.
+fn drop_from_list(urls: &[&str]) {
+    if urls.is_empty() {
+        return;
+    }
+    let Some(path) = pr::open_prs_path() else {
+        return;
+    };
+    let Some(mut list) = pr::load_open_prs(&path) else {
+        return;
+    };
+    if !list.drop_finished(urls, now_ms()) {
+        return;
+    }
+    if let Err(e) = pr::save_json(&path, &list) {
+        log(&format!("cannot save the open PR list: {e}"));
+    }
+}
+
+/// True while the watcher has work: a tagged pane, or an open PR in the list.
+fn has_work(dir: &Path) -> bool {
+    !tag_files(dir).is_empty()
+        || pr::open_prs_path()
+            .and_then(|path| pr::load_open_prs(&path))
+            .is_some_and(|list| !list.prs.is_empty())
 }
 
 /// Make the pane show what `tag` says, and save the tag. The refresh saw the
@@ -537,7 +640,8 @@ fn ask(p: &pr::Pr) -> Option<pr::Answer> {
     answer
 }
 
-/// Refresh in a loop while any pane is tagged. Only one watcher runs at a time:
+/// Refresh in a loop while any pane is tagged, or the list has an open PR.
+/// Only one watcher runs at a time:
 /// it holds `.watch` while it refreshes, and the kernel frees it if it dies.
 /// When it finds no tag, it lets go of `.watch` before it looks one last
 /// time, and takes it again if a tag appeared (see `pr::watch_while`).
@@ -548,7 +652,7 @@ fn watch() {
     let mut hooks: Vec<JoinHandle<()>> = Vec::new();
     pr::watch_while(
         &dir.join(".watch"),
-        || !tag_files(&dir).is_empty(),
+        || has_work(&dir),
         || {
             if !started {
                 log("watcher started");
@@ -564,7 +668,7 @@ fn watch() {
         let _ = hook.join();
     }
     if started {
-        log("no tag left, watcher stopped");
+        log("no tag and no open PR left, watcher stopped");
     }
 }
 
@@ -619,10 +723,10 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-/// Start a watcher in the background if tags exist and none is running.
+/// Start a watcher in the background if it has work and none is running.
 fn ensure_watcher() {
     let Some(dir) = pr::tags_dir() else { return };
-    if tag_files(&dir).is_empty() {
+    if !has_work(&dir) {
         return;
     }
     // Free right now means nobody is watching. Release it for the new watcher,

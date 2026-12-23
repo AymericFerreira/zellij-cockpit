@@ -1,0 +1,167 @@
+{
+  "totalCount": 3,
+  "nodes": [
+    {
+      "url": "https://github.com/fernlight-labs/copperfox-api/pull/481",
+      "number": 481,
+      "title": "Change the clock only when idle",
+      "updatedAt": "2026-12-22T16:16:36Z",
+      "repository": {
+        "nameWithOwner": "fernlight-labs/copperfox-api"
+      },
+      "state": "OPEN",
+      "isDraft": false,
+      "mergeable": "MERGEABLE",
+      "mergeStateStatus": "UNSTABLE",
+      "reviewDecision": null,
+      "author": {
+        "login": "dev"
+      },
+      "commits": {
+        "nodes": [
+          {
+            "commit": {
+              "oid": "c481",
+              "committedDate": "2026-12-20T15:00:00Z",
+              "author": {
+                "user": {
+                  "login": "dev"
+                }
+              },
+              "committer": {
+                "user": {
+                  "login": "dev"
+                }
+              },
+              "statusCheckRollup": {
+                "state": "PENDING"
+              }
+            }
+          }
+        ]
+      },
+      "latestReviews": {
+        "nodes": []
+      },
+      "reviews": {
+        "nodes": []
+      },
+      "reviewThreads": {
+        "nodes": []
+      },
+      "comments": {
+        "nodes": []
+      }
+    },
+    {
+      "url": "https://github.com/fernlight-labs/copperfox-api/pull/477",
+      "number": 477,
+      "title": "A stop writes the saves",
+      "updatedAt": "2026-12-21T10:00:00Z",
+      "repository": {
+        "nameWithOwner": "fernlight-labs/copperfox-api"
+      },
+      "state": "OPEN",
+      "isDraft": false,
+      "mergeable": "MERGEABLE",
+      "mergeStateStatus": "CLEAN",
+      "reviewDecision": "APPROVED",
+      "author": {
+        "login": "dev"
+      },
+      "commits": {
+        "nodes": [
+          {
+            "commit": {
+              "oid": "c477",
+              "committedDate": "2026-12-20T15:00:00Z",
+              "author": {
+                "user": {
+                  "login": "dev"
+                }
+              },
+              "committer": {
+                "user": {
+                  "login": "dev"
+                }
+              },
+              "statusCheckRollup": {
+                "state": "SUCCESS"
+              }
+            }
+          }
+        ]
+      },
+      "latestReviews": {
+        "nodes": [
+          {
+            "state": "APPROVED"
+          }
+        ]
+      },
+      "reviews": {
+        "nodes": []
+      },
+      "reviewThreads": {
+        "nodes": [
+          {
+            "isResolved": false
+          }
+        ]
+      },
+      "comments": {
+        "nodes": []
+      }
+    },
+    {
+      "url": "https://github.com/fernlight-labs/mossgate-web/pull/12",
+      "number": 12,
+      "title": "New config page",
+      "updatedAt": "2026-11-10T09:30:00Z",
+      "repository": {
+        "nameWithOwner": "fernlight-labs/mossgate-web"
+      },
+      "state": "OPEN",
+      "isDraft": true,
+      "mergeable": "UNKNOWN",
+      "mergeStateStatus": "UNKNOWN",
+      "reviewDecision": null,
+      "author": {
+        "login": "dev"
+      },
+      "commits": {
+        "nodes": [
+          {
+            "commit": {
+              "oid": "c12",
+              "committedDate": "2026-12-20T15:00:00Z",
+              "author": {
+                "user": {
+                  "login": "dev"
+                }
+              },
+              "committer": {
+                "user": {
+                  "login": "dev"
+                }
+              },
+              "statusCheckRollup": null
+            }
+          }
+        ]
+      },
+      "latestReviews": {
+        "nodes": []
+      },
+      "reviews": {
+        "nodes": []
+      },
+      "reviewThreads": {
+        "nodes": []
+      },
+      "comments": {
+        "nodes": []
+      }
+    }
+  ]
+}

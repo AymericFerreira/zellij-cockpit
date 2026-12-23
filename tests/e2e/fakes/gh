@@ -4,6 +4,8 @@
 # - `gh api graphql ... -F number=<n> ...` prints $FAKE_GH_DIR/pr-<n>.json,
 #   the `pullRequest` object that `--jq .data.repository.pullRequest` gives.
 #   A test changes that file to change the PR.
+# - The query for your open PRs (`viewer`) prints $FAKE_GH_DIR/open-prs.json,
+#   what `--jq .data.viewer.pullRequests` gives, or an empty list.
 # Every call is logged to $FAKE_GH_DIR/calls.log, one line each, with the
 # time and what it answered. A graphql call shows only its PR number.
 dir=${FAKE_GH_DIR:?FAKE_GH_DIR is not set}
@@ -12,9 +14,23 @@ case "$1 $2" in
   "auth status") log "$* -> ok"; exit 0 ;;
   "api graphql")
     number=
+    viewer=
     for arg in "$@"; do
-      case "$arg" in number=*) number=${arg#number=} ;; esac
+      case "$arg" in
+        number=*) number=${arg#number=} ;;
+        query=*viewer*) viewer=1 ;;
+      esac
     done
+    if [ -n "$viewer" ]; then
+      if [ -f "$dir/open-prs.json" ]; then
+        answer=$(cat "$dir/open-prs.json")
+      else
+        answer='{"totalCount":0,"nodes":[]}'
+      fi
+      log "api graphql viewer -> $answer"
+      printf '%s\n' "$answer"
+      exit 0
+    fi
     if [ -n "$number" ] && [ -f "$dir/pr-$number.json" ]; then
       answer=$(cat "$dir/pr-$number.json")
       log "api graphql number=$number -> $answer"

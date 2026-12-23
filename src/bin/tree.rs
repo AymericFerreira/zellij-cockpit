@@ -64,6 +64,14 @@ const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the TUI reads the sessions again.
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
+/// The TUI starts `cockpit-pr refresh` when the list of open PRs is older
+/// than this, or missing. That covers the time after a reboot, before any
+/// Claude session stops.
+const OPEN_PRS_REFRESH_MS: u64 = 3 * 60 * 1000;
+/// And at most this often.
+const OPEN_PRS_START_EVERY: Duration = Duration::from_secs(60);
+/// What Enter, `x`, `→`, `n`, `R` and `b` say on an open PR without a pane.
+const NO_PANE: &str = "this PR has no pane";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -169,6 +177,11 @@ struct Reader {
     /// The last panes read from each session, shown again when a read fails:
     /// one slow `zellij` call must not empty the tree.
     last: HashMap<String, Vec<Pane>>,
+    /// Start `cockpit-pr refresh` when the list of open PRs is old. Only
+    /// the TUI does: `--once` and `--json` change nothing.
+    refresh_list: bool,
+    /// When this reader last started `cockpit-pr refresh`.
+    refresh_started: Option<Instant>,
 }
 
 impl Reader {
@@ -219,6 +232,14 @@ impl Reader {
         if let Some(found) = &found {
             tree::add_board(&mut tree, |path| found.note(path, secs));
         }
+        // The tree never calls gh: it reads what `cockpit-pr refresh` saved.
+        let list = pr::open_prs_path()
+            .and_then(|path| pr::load_open_prs(&path))
+            .unwrap_or_default();
+        tree::add_open_prs(&mut tree, &list, now);
+        if self.refresh_list {
+            self.start_list_refresh(&list, now);
+        }
         Ok(Snapshot {
             tree,
             many_sessions: sessions.len() > 1,
@@ -229,6 +250,41 @@ impl Reader {
             board_links: found.is_some_and(|s| s.has_links(secs)),
             status_error,
         })
+    }
+
+    /// Start `cockpit-pr refresh` in the background when the list of open
+    /// PRs is missing or old, at most once a minute. `cockpit-pr` saves when
+    /// it asked in the list, so this also holds across tree processes.
+    fn start_list_refresh(&mut self, list: &pr::OpenPrs, now: u64) {
+        let old = list.checked_ms == 0 || now.saturating_sub(list.checked_ms) > OPEN_PRS_REFRESH_MS;
+        let asked_lately =
+            now.saturating_sub(list.asked_ms) < OPEN_PRS_START_EVERY.as_millis() as u64;
+        let started_lately = self
+            .refresh_started
+            .is_some_and(|at| at.elapsed() < OPEN_PRS_START_EVERY);
+        if !old || asked_lately || started_lately {
+            return;
+        }
+        self.refresh_started = Some(Instant::now());
+        // Next to this program, as the install puts them, else on the PATH.
+        let program = std::env::current_exe()
+            .ok()
+            .and_then(|me| Some(me.parent()?.join("cockpit-pr")))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| "cockpit-pr".into());
+        let mut command = std::process::Command::new(program);
+        command
+            .arg("refresh")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // Its own process group: it outlives a tree that quits.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        // Wait for it on a thread, so it leaves no zombie behind.
+        if let Ok(mut child) = command.spawn() {
+            std::thread::spawn(move || child.wait());
+        }
     }
 }
 
@@ -475,7 +531,8 @@ struct App {
     filter: String,
     /// The filter is being typed: every key goes to it.
     typing: bool,
-    /// How many panes match the filter, and how many there are.
+    /// How many panes and open PRs without a pane match the filter, and
+    /// how many there are.
     matched: (usize, usize),
     /// Show only the panes with a PR ready to merge, and only those PRs.
     ready_only: bool,
@@ -575,7 +632,10 @@ impl App {
         let (tx, rx) = mpsc::channel::<Result<Snapshot, String>>();
         let (wake, woken) = mpsc::channel::<()>();
         std::thread::spawn(move || {
-            let mut reader = Reader::default();
+            let mut reader = Reader {
+                refresh_list: true,
+                ..Reader::default()
+            };
             loop {
                 if tx.send(reader.read()).is_err() {
                     return;
@@ -657,14 +717,11 @@ impl App {
                     }
                 }
             }
-            let selected = self
-                .target()
-                .filter(|_| self.preview_on)
-                .map(|t| (t.session.clone(), t.pane));
+            let selected = self.selected_pane().filter(|_| self.preview_on);
             // A `→` or an open answer belongs to one pane. When a refresh
             // moves the selection away from it, drop it: the key must never
             // go to a pane you do not see.
-            let selected_key = self.target().map(|t| (t.session.clone(), t.pane));
+            let selected_key = self.selected_pane();
             if self.answer_wanted.is_some() && self.answer_wanted != selected_key {
                 self.answer_wanted = None;
             }
@@ -731,7 +788,7 @@ impl App {
                         // Stay where you were: on the next pane, not on
                         // the first row the next refresh would pick. When
                         // a refresh came first, `show` did it already.
-                        let selected = self.target().map(|t| (t.session.clone(), t.pane));
+                        let selected = self.selected_pane();
                         if closed.is_some()
                             && closed == selected
                             && let Some(at) = self.list.selected()
@@ -859,12 +916,9 @@ impl App {
                 snapshot.now,
             )
         };
-        let count = |tree: &Tree| {
-            (
-                tree::filter(tree, &self.filter).panes().count(),
-                tree.panes().count(),
-            )
-        };
+        // Panes, and open PRs without a pane.
+        let items = |tree: &Tree| tree.panes().count() + tree.paneless.all().count();
+        let count = |tree: &Tree| (items(&tree::filter(tree, &self.filter)), items(tree));
         self.matched = if self.ready_only {
             count(&tree::only_ready(&snapshot.tree))
         } else {
@@ -874,7 +928,8 @@ impl App {
         // The pane being closed is gone: go on to the next pane, as when
         // the close reports back first.
         if let (Some(p), Some(at)) = (&previous, self.list.selected())
-            && self.closing_now == Some((p.session.clone(), p.pane))
+            && self.closing_now.is_some()
+            && self.closing_now == p.pane
             && !rows.iter().any(|r| r.target.as_ref() == Some(p))
         {
             previous = close::neighbour(&self.rows, at)
@@ -915,6 +970,22 @@ impl App {
             .and_then(|r| r.target.as_ref())
     }
 
+    /// The pane of the selected row. None on the row of an open PR without
+    /// a pane.
+    fn selected_pane(&self) -> Option<PaneKey> {
+        self.target().and_then(|t| t.pane.clone())
+    }
+
+    /// The selected row is an open PR without a pane: a key that needs a
+    /// pane says so.
+    fn on_paneless_pr(&mut self) -> bool {
+        let paneless = self.target().is_some_and(|t| t.pane.is_none());
+        if paneless {
+            self.message = Some(NO_PANE.to_owned());
+        }
+        paneless
+    }
+
     fn step(&mut self, forward: bool) {
         self.select(tree::step(&self.rows, self.list.selected(), forward));
     }
@@ -930,7 +1001,10 @@ impl App {
             self.message = Some("still jumping to the last pane".to_owned());
             return;
         }
-        let Some(target) = self.target().cloned() else {
+        if self.on_paneless_pr() {
+            return;
+        }
+        let Some(target) = self.selected_pane() else {
             return;
         };
         self.jumping = true;
@@ -939,7 +1013,7 @@ impl App {
             let _ = done.send(match jump(&target) {
                 Ok(()) => Done::Jump {
                     worked: true,
-                    message: format!("jumped to {} pane {}", target.session, target.pane),
+                    message: format!("jumped to {} pane {}", target.0, target.1),
                 },
                 Err(e) => Done::Jump {
                     worked: false,
@@ -951,6 +1025,9 @@ impl App {
 
     /// `→` on a pane that waits on a numbered choice: show its choices.
     fn start_answer(&mut self) {
+        if self.on_paneless_pr() {
+            return;
+        }
         let read = match (&self.previewing, &self.preview) {
             (Some(want), Some((pane, read))) if pane == want => Some(read),
             _ => None,
@@ -958,8 +1035,8 @@ impl App {
         if read.is_none() {
             // Still reading the pane, or the preview is hidden: show it, and
             // answer when the read arrives.
-            if let Some(t) = self.target() {
-                self.answer_wanted = Some((t.session.clone(), t.pane));
+            if let Some(pane) = self.selected_pane() {
+                self.answer_wanted = Some(pane);
                 self.preview_on = true;
             }
             return;
@@ -1135,12 +1212,13 @@ impl App {
     /// The repo of the selected pane or PR row, or why there is none.
     fn selected_repo(&self) -> Result<RepoAt, String> {
         let target = self.target().ok_or("select a pane or PR row first")?;
+        let (session, pane) = target.pane.clone().ok_or(NO_PANE)?;
         self.snapshot
             .as_ref()
             .and_then(|s| {
                 s.tree
                     .panes()
-                    .find(|(_, p)| p.session == target.session && p.id == target.pane)
+                    .find(|(_, p)| p.session == session && p.id == pane)
             })
             .map(|(repo, _)| RepoAt {
                 name: repo.name.clone(),
@@ -1286,17 +1364,20 @@ impl App {
             self.message = Some("still closing the last pane".to_owned());
             return;
         }
-        let Some(target) = self.target() else {
+        if self.on_paneless_pr() {
+            return;
+        }
+        let Some((session, id)) = self.selected_pane() else {
             return;
         };
-        if own_pane(&target.session, target.pane) {
+        if own_pane(&session, id) {
             self.message = Some("this is the pane the tree runs in, q quits the tree".to_owned());
             return;
         }
         let pane = self.snapshot.as_ref().and_then(|s| {
             s.tree
                 .panes()
-                .find(|(_, p)| p.session == target.session && p.id == target.pane)
+                .find(|(_, p)| p.session == session && p.id == id)
         });
         if let Some((_, pane)) = pane {
             self.closing = Some(Closing::of(pane));
@@ -1683,9 +1764,51 @@ impl App {
         spans
     }
 
-    /// The last lines of the selected pane, with "tab · repo" on top.
+    /// The open PR without a pane on the selected row, if it is one.
+    fn paneless_pr(&self) -> Option<&pr::OpenPr> {
+        let url = self.target().filter(|t| t.pane.is_none())?.url.as_ref()?;
+        self.snapshot
+            .as_ref()?
+            .tree
+            .paneless
+            .all()
+            .find(|p| &p.pr.url == url)
+    }
+
+    /// The last lines of the selected pane, with "tab · repo" on top. On an
+    /// open PR without a pane, its title and its URL.
     fn draw_preview(&self, frame: &mut Frame, area: ratatui::layout::Rect, borders: Borders) {
         let dim = muted();
+        if self.answering.is_none()
+            && let Some(open) = self.paneless_pr()
+        {
+            let block = Block::new()
+                .borders(borders)
+                .border_style(dim)
+                .title(Span::styled(
+                    preview::printable(&format!(" {} ", open.repo)),
+                    Style::new().add_modifier(Modifier::BOLD),
+                ));
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            let inner = ratatui::layout::Rect {
+                x: inner.x + 1,
+                width: inner.width.saturating_sub(1),
+                ..inner
+            };
+            let lines = [
+                preview::printable(&open.title),
+                String::new(),
+                open.pr.url.clone(),
+            ];
+            // At the top: `draw_lines` puts the lines at the bottom.
+            let rows = preview::wrap(&lines, inner.width as usize).len();
+            let top = ratatui::layout::Rect {
+                height: inner.height.min(u16::try_from(rows).unwrap_or(u16::MAX)),
+                ..inner
+            };
+            return draw_lines(frame.buffer_mut(), top, &lines);
+        }
         let asks = matches!(
             (&self.previewing, &self.preview),
             (Some(want), Some((pane, Ok(read))))
@@ -2258,26 +2381,14 @@ fn style(tone: Tone) -> Style {
 
 /// Focus the target's pane. zellij switches to its tab, and to its session
 /// when the tree runs in another one.
-fn jump(target: &Target) -> Result<(), String> {
-    let pane = format!("terminal_{}", target.pane);
+fn jump((session, id): &PaneKey) -> Result<(), String> {
+    let pane = format!("terminal_{id}");
     let here = std::env::var("ZELLIJ_SESSION_NAME").ok();
     let args: Vec<&str> = match here.as_deref() {
-        Some(here) if here == target.session => vec!["action", "focus-pane-id", &pane],
-        Some(_) => vec![
-            "action",
-            "switch-session",
-            &target.session,
-            "--pane-id",
-            &pane,
-        ],
+        Some(here) if here == session => vec!["action", "focus-pane-id", &pane],
+        Some(_) => vec!["action", "switch-session", session, "--pane-id", &pane],
         // Outside zellij: focus it for whoever is attached to that session.
-        None => vec![
-            "--session",
-            &target.session,
-            "action",
-            "focus-pane-id",
-            &pane,
-        ],
+        None => vec!["--session", session, "action", "focus-pane-id", &pane],
     };
     process::run("zellij", &args, ZELLIJ_TIMEOUT).map(|_| ())
 }
