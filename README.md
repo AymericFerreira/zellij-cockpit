@@ -140,6 +140,7 @@ work  7 agents · 1 needs you
   Repos and panes that need you come first.
 - **Each pane** shows its tab, its title, and what zellij knows about it: its state, why, and since when.
   The tab gets its session name in front when more than one session runs.
+  While Claude waits on a background shell, the state line shows that shell's title instead of "1 shell still running", with `(+N)` when more shells run.
 - **↳ lines** are the agent's subagents and background tasks.
   A task not updated for an hour is left out: its "working" state outlived the work.
 - **PR lines** come from the [PR tags](#what-it-shows), with the pane's own title instead of the tag.

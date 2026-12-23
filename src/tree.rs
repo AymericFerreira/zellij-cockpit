@@ -938,7 +938,12 @@ fn repo_rows(
             spans: state,
             target: None,
         });
-        for task in &pane.tasks {
+        // The task on the state line does not show again below.
+        let on_state = shell_task(pane).map(|(task, _)| task);
+        for (i, task) in pane.tasks.iter().enumerate() {
+            if Some(i) == on_state {
+                continue;
+            }
             out.push(Row {
                 spans: vec![
                     span(&indent, Tone::Plain),
@@ -1179,6 +1184,25 @@ fn icon(status: Status) -> (&'static str, Tone) {
     }
 }
 
+/// While Claude waits on background shells, zellij's text is only "1 shell
+/// still running" or "N shells still running". The task that then goes on
+/// the state line: the newest live one, and how many more shells run.
+/// None when the pane is not working, the text says something else, or no
+/// live task is known. A done pane keeps its text: a title there would read
+/// as if the task had finished.
+fn shell_task(pane: &Pane) -> Option<(usize, usize)> {
+    if pane.status != Status::Working {
+        return None;
+    }
+    let count = pane
+        .text
+        .strip_suffix(" shell still running")
+        .or_else(|| pane.text.strip_suffix(" shells still running"))?;
+    let count: usize = count.parse().ok()?;
+    let newest = (0..pane.tasks.len()).max_by_key(|&i| pane.tasks[i].updated_ms)?;
+    Some((newest, count.saturating_sub(1)))
+}
+
 /// "needs you: permission prompt · 12m  claude".
 fn state_spans(pane: &Pane, now_ms: u64) -> Vec<Span> {
     let (word, tone) = match pane.status {
@@ -1199,7 +1223,16 @@ fn state_spans(pane: &Pane, now_ms: u64) -> Vec<Span> {
         .find_map(|label| pane.text.strip_prefix(label))
         .unwrap_or(&pane.text);
     // zellij's text is often just the state again: "working", "done".
-    if !text.is_empty() && !["working", "done", "failed", "idle"].contains(&text) {
+    let says_more = !text.is_empty() && !["working", "done", "failed", "idle"].contains(&text);
+    if let Some((task, more)) = shell_task(pane) {
+        let title = shorten(&pane.tasks[task].title, TASK_TITLE_CHARS);
+        let more = if more > 0 {
+            format!(" (+{more})")
+        } else {
+            String::new()
+        };
+        spans.push(span(format!(": {title}{more}"), Tone::Plain));
+    } else if says_more {
         spans.push(span(format!(": {text}"), Tone::Plain));
     }
     if pane.since_ms > 0 {
@@ -1819,6 +1852,117 @@ mod tests {
             .collect();
         assert_eq!(text[3], "         working · 2m  claude");
         assert_eq!(text[4], format!("         ↳ {}…  0s", "x".repeat(71)));
+    }
+
+    /// The rows from the state line down, for one pane with this text and
+    /// these background tasks: (title, ms ago).
+    fn shell_rows(status: &str, text: &str, tasks: &[(&str, u64)]) -> Vec<String> {
+        let mut p = pane_json(1, "/w/a", status, text);
+        for (i, (title, ago)) in tasks.iter().enumerate() {
+            p["program_status"].as_array_mut().unwrap().push(json!({
+                "id": format!("b{i}"), "state": "Working", "title": title,
+                "updated_ms": NOW - ago
+            }));
+        }
+        let repos = group(panes("s", &json!([p]), &[], NOW), |c| Some(c.to_owned()));
+        rows(&unfolded(repos), false, false, NOW)[3..]
+            .iter()
+            .map(Row::text)
+            .collect()
+    }
+
+    #[test]
+    fn a_running_shell_shows_its_title_on_the_state_line() {
+        let suite = "Run the full test suite once";
+        assert_eq!(
+            shell_rows("Working", "1 shell still running", &[(suite, 60_000)]),
+            vec![format!("         working: {suite} · 2m  claude")]
+        );
+        // A long title is cut like a ↳ row.
+        let long = "x".repeat(100);
+        assert_eq!(
+            shell_rows("Working", "1 shell still running", &[(&long, 0)]),
+            vec![format!(
+                "         working: {}… · 2m  claude",
+                "x".repeat(71)
+            )]
+        );
+    }
+
+    #[test]
+    fn more_shells_show_the_newest_title_and_a_count() {
+        let got = shell_rows(
+            "Working",
+            "2 shells still running",
+            &[
+                ("Build the plugin", 60_000),
+                ("Run the full test suite once", 30_000),
+            ],
+        );
+        assert_eq!(
+            got,
+            vec![
+                "         working: Run the full test suite once (+1) · 2m  claude".to_owned(),
+                "         ↳ Build the plugin  1m".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_running_shell_without_a_live_task_keeps_the_text() {
+        let line = "         working: 1 shell still running · 2m  claude".to_owned();
+        assert_eq!(
+            shell_rows("Working", "1 shell still running", &[]),
+            vec![line.clone()]
+        );
+        // A stale task is no live task.
+        let old = ("Old task", STALE_TASK_MS + 1);
+        assert_eq!(
+            shell_rows("Working", "1 shell still running", &[old]),
+            vec![line]
+        );
+    }
+
+    #[test]
+    fn a_pane_that_is_not_working_keeps_its_shell_text() {
+        let suite = ("Run the full test suite once", 60_000);
+        assert_eq!(
+            shell_rows("Done", "1 shell still running", &[suite]),
+            vec![
+                "         done, not seen yet: 1 shell still running · 2m  claude".to_owned(),
+                "         ↳ Run the full test suite once  1m".to_owned(),
+            ]
+        );
+        assert_eq!(
+            shell_rows("Idle", "1 shell still running", &[suite]),
+            vec![
+                "         idle: 1 shell still running · 2m  claude".to_owned(),
+                "         ↳ Run the full test suite once  1m".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn other_text_keeps_its_place_next_to_tasks() {
+        assert_eq!(
+            shell_rows(
+                "NeedsYou",
+                "needs approval: Allow cargo test?",
+                &[("Run the full test suite once", 60_000)]
+            ),
+            vec![
+                "         needs you: Allow cargo test? · 2m  claude".to_owned(),
+                "         ↳ Run the full test suite once  1m".to_owned(),
+            ]
+        );
+        // Not the exact words Claude Code uses: the text stays.
+        assert_eq!(
+            shell_rows("Working", "1 shell running", &[("Run tests", 0)]),
+            vec![
+                "         working: 1 shell running · 2m  claude".to_owned(),
+                "         ↳ Run tests  0s".to_owned(),
+            ]
+        );
     }
 
     #[test]

@@ -1075,6 +1075,46 @@ def once(w: World) -> str:
 
 
 @scenario
+def shell_title_on_state_line(w: World) -> None:
+    """While Claude waits on a background shell, the state line shows the
+    shell's title, not "1 shell still running". `--json` keeps the text."""
+    suite = "Run the full test suite once"
+    w.tab(
+        "shells",
+        Agent(
+            "copperfox-api",
+            Scene(
+                title="Ship the retry fix",
+                state="working",
+                msg="1 shell still running",
+                tasks=[("btg0qp4rd", suite)],
+            ),
+        ),
+        # A second agent: `start` waits for "2 agents" in the tree.
+        Agent("mossgate-web", Scene(title="Dark mode")),
+    )
+    w.start()
+    w.wait_screen(f"working: {suite} · ")
+    tree = once(w)
+    check(f"working: {suite} · " in tree, f"no title on the state line:\n{tree}")
+    check("still running" not in tree, f"the tree shows zellij's text:\n{tree}")
+    check(f"↳ {suite}" not in tree, f"the title shows twice:\n{tree}")
+    out = w.run(["cockpit-tree", "--json"], timeout=30)
+    check(out.returncode == 0, f"cockpit-tree --json failed: {out.stderr}")
+    pane = next(
+        p for p in json.loads(out.stdout)["panes"] if p["title"] == "Ship the retry fix"
+    )
+    check(
+        pane["state_text"] == "1 shell still running",
+        f"--json changed the text: {pane['state_text']!r}",
+    )
+    check(
+        [t["title"] for t in pane["tasks"]] == [suite],
+        f"--json lost the task: {pane['tasks']}",
+    )
+
+
+@scenario
 def board_status(w: World) -> None:
     """With a status file, the repo row shows its text, the bar shows its
     count, and `b` opens the repo's board page. Old data shows dim with its
