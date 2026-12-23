@@ -73,6 +73,10 @@ pub mod setup;
 #[cfg(feature = "native")]
 pub mod map;
 
+/// Answering a pane's question from `cockpit-tree`, safely.
+#[cfg(feature = "native")]
+pub mod answer;
+
 /// The status file: a text on each repo row, and a count for the bar.
 #[cfg(feature = "native")]
 pub mod status;
