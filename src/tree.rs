@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use chrono::{Datelike, NaiveDate, TimeZone, Weekday};
 use serde_json::Value;
 
-use crate::pr::{PaneTag, Pr};
+use crate::pr::{OpenPr, OpenPrs, PaneTag, Pr};
 
 /// A background task or subagent not updated for this long is stale: its
 /// "Working" state outlived the work. Such tasks are left out.
@@ -309,12 +309,93 @@ pub fn group(panes: Vec<Pane>, mut repo_of: impl FnMut(&str) -> Option<String>) 
 /// time not counted.
 pub const FOLD_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// The tree: the repos on top, and the panes folded away at the bottom.
+/// The tree: the repos on top, the panes folded away under them, and the
+/// open PRs without a pane at the bottom.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Tree {
     pub repos: Vec<Repo>,
     /// Panes idle for more than a day, grouped by repo too.
     pub folded: Vec<Repo>,
+    /// Your open PRs that no pane in the tree shows.
+    pub paneless: Paneless,
+}
+
+/// A PR with no change for more than this folds in the group of open PRs
+/// without a pane. Real time: weekends count.
+pub const PR_FOLD_AFTER_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// When the list of open PRs is older than this, the group row says when it
+/// was checked.
+pub const OPEN_PRS_OLD_MS: u64 = 5 * 60 * 1000;
+
+/// Your open PRs that no pane in the tree shows, from the list
+/// `cockpit-pr refresh` saves. See `add_open_prs`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Paneless {
+    /// Changed in the last 30 days, in the order the tree shows them.
+    pub prs: Vec<OpenPr>,
+    /// No change for more than 30 days: they fold behind one row.
+    pub folded: Vec<OpenPr>,
+    /// When the list was asked for, in ms since the epoch.
+    pub checked_ms: u64,
+    /// How many open PRs GitHub could not fit in the list.
+    pub left_out: u64,
+}
+
+impl Paneless {
+    pub fn is_empty(&self) -> bool {
+        self.prs.is_empty() && self.folded.is_empty()
+    }
+
+    /// Every PR of the group, folded or not.
+    pub fn all(&self) -> impl Iterator<Item = &OpenPr> {
+        self.prs.iter().chain(&self.folded)
+    }
+}
+
+/// Put the open PRs of `list` that no pane shows into the tree's group of
+/// open PRs without a pane. A PR shows under its pane only. A PR with no
+/// change for more than 30 days folds. A list never answered adds nothing.
+/// The PRs go by repo name, ignoring case, and in a repo the last changed
+/// first: the order the tree shows them in.
+pub fn add_open_prs(tree: &mut Tree, list: &OpenPrs, now_ms: u64) {
+    if list.checked_ms == 0 {
+        return;
+    }
+    let shown: Vec<String> = tree
+        .panes()
+        .flat_map(|(_, p)| p.prs.iter().map(|pr| pr.url.to_lowercase()))
+        .collect();
+    let (folded, prs): (Vec<OpenPr>, Vec<OpenPr>) = list
+        .prs
+        .iter()
+        .filter(|p| !shown.contains(&p.pr.url.to_lowercase()))
+        .cloned()
+        .partition(|p| now_ms.saturating_sub(p.updated_ms) > PR_FOLD_AFTER_MS);
+    // The order the tree shows them in, so `O` and `--json` follow it too.
+    let order = |a: &OpenPr, b: &OpenPr| {
+        (a.repo.to_lowercase(), std::cmp::Reverse(a.updated_ms))
+            .cmp(&(b.repo.to_lowercase(), std::cmp::Reverse(b.updated_ms)))
+    };
+    let (mut prs, mut folded) = (prs, folded);
+    prs.sort_by(order);
+    folded.sort_by(order);
+    // The PRs the list could not hold, less the ones a pane shows: those
+    // are open too, and they are not without a pane.
+    let tagged_outside = shown
+        .iter()
+        .filter(|url| !list.prs.iter().any(|p| p.pr.url.eq_ignore_ascii_case(url)))
+        .collect::<std::collections::HashSet<_>>()
+        .len() as u64;
+    tree.paneless = Paneless {
+        prs,
+        folded,
+        checked_ms: list.checked_ms,
+        left_out: list
+            .total
+            .saturating_sub(list.prs.len() as u64)
+            .saturating_sub(tagged_outside),
+    };
 }
 
 impl Tree {
@@ -494,8 +575,9 @@ fn span(text: impl Into<String>, tone: Tone) -> Span {
 /// What a row leads to when you pick it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    pub session: String,
-    pub pane: u32,
+    /// The pane, as its session and pane id. None on the row of an open
+    /// PR without a pane.
+    pub pane: Option<(String, u32)>,
     /// A PR row: the PR's page.
     pub url: Option<String>,
 }
@@ -514,15 +596,28 @@ impl Row {
     }
 }
 
-/// The whole tree as rows. `show_folded` lists the folded panes under their
-/// row. `many_sessions` adds the session name to each pane, which only
-/// matters when there is more than one.
+/// The whole tree as rows. `show_folded` lists the folded panes and the
+/// folded PRs under their rows. `many_sessions` adds the session name to
+/// each pane, which only matters when there is more than one.
 pub fn rows(tree: &Tree, show_folded: bool, many_sessions: bool, now_ms: u64) -> Vec<Row> {
+    rows_of(tree, show_folded, many_sessions, now_ms, true)
+}
+
+/// `rows`. `say_empty`: with no pane at all, say that no agent runs.
+fn rows_of(
+    tree: &Tree,
+    show_folded: bool,
+    many_sessions: bool,
+    now_ms: u64,
+    say_empty: bool,
+) -> Vec<Row> {
     let mut out = vec![head(tree)];
-    if tree.panes().next().is_none() {
+    let group_row = !tree.paneless.is_empty();
+    if say_empty && tree.panes().next().is_none() {
         out.push(Row {
             spans: vec![
-                span("└─ ", Tone::Plain),
+                span(guides(!group_row).0, Tone::Plain),
+                span(" ", Tone::Plain),
                 span("no coding agent is running in zellij", Tone::Dim),
             ],
             target: None,
@@ -531,15 +626,16 @@ pub fn rows(tree: &Tree, show_folded: bool, many_sessions: bool, now_ms: u64) ->
 
     let fold_row = !tree.folded.is_empty();
     for (r, repo) in tree.repos.iter().enumerate() {
-        let last = r + 1 == tree.repos.len() && !fold_row;
+        let last = r + 1 == tree.repos.len() && !fold_row && !group_row;
         repo_rows(&mut out, repo, "", last, many_sessions, now_ms);
     }
     if fold_row {
         let count: usize = tree.folded.iter().map(|r| r.panes.len()).sum();
         let arrow = if show_folded { "▾" } else { "▸" };
+        let (branch, stem) = guides(!group_row);
         out.push(Row {
             spans: vec![
-                span("└─ ", Tone::Plain),
+                span(format!("{branch} "), Tone::Plain),
                 span(
                     format!("{arrow} {count} idle for more than a day"),
                     Tone::Dim,
@@ -550,11 +646,106 @@ pub fn rows(tree: &Tree, show_folded: bool, many_sessions: bool, now_ms: u64) ->
         if show_folded {
             for (r, repo) in tree.folded.iter().enumerate() {
                 let last = r + 1 == tree.folded.len();
-                repo_rows(&mut out, repo, "   ", last, many_sessions, now_ms);
+                repo_rows(&mut out, repo, stem, last, many_sessions, now_ms);
             }
         }
     }
+    if group_row {
+        paneless_rows(&mut out, &tree.paneless, show_folded, now_ms);
+    }
     out
+}
+
+/// The group of open PRs without a pane, the last item of the tree:
+///
+/// ```text
+/// └─ 3 open PRs without a pane · checked 12m ago
+///    ├─ owner/api
+///    │  └─ PR #481 CI…  Change the clock only when idle
+///    └─ ▸ 2 with no change for 30 days
+/// ```
+fn paneless_rows(out: &mut Vec<Row>, group: &Paneless, show_folded: bool, now_ms: u64) {
+    let count = (group.prs.len() + group.folded.len()) as u64;
+    let all = count + group.left_out;
+    // The noun goes with the number just before it.
+    let prs = if all == 1 { "PR" } else { "PRs" };
+    let says = if group.left_out > 0 {
+        format!("{count} of {all} open {prs} without a pane")
+    } else {
+        format!("{count} open {prs} without a pane")
+    };
+    let mut spans = vec![span("└─ ", Tone::Plain), span(says, Tone::Bold)];
+    if now_ms.saturating_sub(group.checked_ms) > OPEN_PRS_OLD_MS {
+        spans.push(span(
+            format!(" · checked {} ago", ago(now_ms, group.checked_ms)),
+            Tone::Dim,
+        ));
+    }
+    out.push(Row {
+        spans,
+        target: None,
+    });
+    let fold_row = !group.folded.is_empty();
+    pr_repo_rows(out, &group.prs, "   ", !fold_row);
+    if fold_row {
+        let arrow = if show_folded { "▾" } else { "▸" };
+        out.push(Row {
+            spans: vec![
+                span("   └─ ", Tone::Plain),
+                span(
+                    format!("{arrow} {} with no change for 30 days", group.folded.len()),
+                    Tone::Dim,
+                ),
+            ],
+            target: None,
+        });
+        if show_folded {
+            pr_repo_rows(out, &group.folded, "      ", true);
+        }
+    }
+}
+
+/// Open PRs grouped by their GitHub repo, the repos by name. Each repo
+/// keeps the PRs in the order of `prs`, the last changed first. `last`: nothing
+/// comes after them under the same row.
+fn pr_repo_rows(out: &mut Vec<Row>, prs: &[OpenPr], lead: &str, last: bool) {
+    let mut repos: Vec<&str> = Vec::new();
+    for p in prs {
+        if !repos.contains(&p.repo.as_str()) {
+            repos.push(&p.repo);
+        }
+    }
+    repos.sort_by_key(|r| r.to_lowercase());
+    for (r, repo) in repos.iter().enumerate() {
+        let (branch, stem) = guides(last && r + 1 == repos.len());
+        out.push(Row {
+            spans: vec![
+                span(format!("{lead}{branch} "), Tone::Plain),
+                span(*repo, Tone::Bold),
+            ],
+            target: None,
+        });
+        let mine: Vec<&OpenPr> = prs.iter().filter(|p| p.repo == *repo).collect();
+        for (i, open) in mine.iter().enumerate() {
+            let (branch, _) = guides(i + 1 == mine.len());
+            out.push(Row {
+                spans: open_pr_spans(&format!("{lead}{stem}{branch} "), open),
+                target: Some(Target {
+                    pane: None,
+                    url: Some(open.pr.url.clone()),
+                }),
+            });
+        }
+    }
+}
+
+/// "PR #481 CI…  Change the clock only when idle". Like `pr_spans`, with
+/// the title in place of the URL.
+fn open_pr_spans(indent: &str, open: &OpenPr) -> Vec<Span> {
+    let mut spans = pr_spans(indent, &open.pr);
+    spans.truncate(spans.len() - 1);
+    spans.push(span(shorten(&open.title, TASK_TITLE_CHARS), Tone::Plain));
+    spans
 }
 
 /// "work  9 agents · 1 needs you".
@@ -604,8 +795,8 @@ pub fn matches(repo: &Repo, pane: &Pane, query: &str) -> bool {
     fields.any(|field| field.to_lowercase().contains(&query))
 }
 
-/// The tree with only the panes that match `query`, folded or not. A repo
-/// left with no pane goes away.
+/// The tree with only the panes and the open PRs without a pane that match
+/// `query`, folded or not. A repo left with no pane goes away.
 pub fn filter(tree: &Tree, query: &str) -> Tree {
     let keep = |repos: &[Repo]| -> Vec<Repo> {
         repos
@@ -622,10 +813,41 @@ pub fn filter(tree: &Tree, query: &str) -> Tree {
             .filter(|repo| !repo.panes.is_empty())
             .collect()
     };
+    let keep_prs = |prs: &[OpenPr]| -> Vec<OpenPr> {
+        prs.iter()
+            .filter(|p| matches_open(p, query))
+            .cloned()
+            .collect()
+    };
     Tree {
         repos: keep(&tree.repos),
         folded: keep(&tree.folded),
+        paneless: Paneless {
+            prs: keep_prs(&tree.paneless.prs),
+            folded: keep_prs(&tree.paneless.folded),
+            checked_ms: tree.paneless.checked_ms,
+            // "1 of 14" would count PRs the filter hides.
+            left_out: if query.trim().is_empty() {
+                tree.paneless.left_out
+            } else {
+                0
+            },
+        },
     }
+}
+
+/// The open PR holds `query`, ignoring case, in its number (`#481` or
+/// `481`), repo, title or URL. An empty query matches every PR.
+pub fn matches_open(open: &OpenPr, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    [
+        format!("#{}", open.pr.number),
+        open.repo.clone(),
+        open.title.clone(),
+        open.pr.url.clone(),
+    ]
+    .iter()
+    .any(|field| field.to_lowercase().contains(&query))
 }
 
 /// Like `rows`, with only the panes that match `query`. Matching folded panes
@@ -642,7 +864,7 @@ pub fn rows_matching(
         return rows(tree, show_folded, many_sessions, now_ms);
     }
     let found = filter(tree, query);
-    if found.panes().next().is_none() {
+    if found.panes().next().is_none() && found.paneless.is_empty() {
         return vec![
             head(tree),
             Row {
@@ -654,7 +876,7 @@ pub fn rows_matching(
             },
         ];
     }
-    let mut out = rows(&found, true, many_sessions, now_ms);
+    let mut out = rows_of(&found, true, many_sessions, now_ms, false);
     out[0] = head(tree);
     out
 }
@@ -694,8 +916,7 @@ fn repo_rows(
         let (icon, icon_tone) = icon(pane.status);
         let target = |url: Option<String>| {
             Some(Target {
-                session: pane.session.clone(),
-                pane: pane.id,
+                pane: Some((pane.session.clone(), pane.id)),
                 url,
             })
         };
@@ -717,7 +938,12 @@ fn repo_rows(
             spans: state,
             target: None,
         });
-        for task in &pane.tasks {
+        // The task on the state line does not show again below.
+        let on_state = shell_task(pane).map(|(task, _)| task);
+        for (i, task) in pane.tasks.iter().enumerate() {
+            if Some(i) == on_state {
+                continue;
+            }
             out.push(Row {
                 spans: vec![
                     span(&indent, Tone::Plain),
@@ -770,14 +996,16 @@ fn pr_spans(indent: &str, pr: &Pr) -> Vec<Span> {
 pub struct ReadyPr {
     pub number: u64,
     pub url: String,
-    /// The repo of the pane the PR belongs to.
+    /// The repo of the pane the PR belongs to. For a PR without a pane, the
+    /// name of its GitHub repo.
     pub repo: String,
     /// The PR's row.
     pub target: Target,
 }
 
 /// Every PR ready to merge, in the order the tree shows them, the folded
-/// panes last. A PR tagged on two panes counts once.
+/// panes after the others, and the open PRs without a pane last, folded or
+/// not. A PR tagged on two panes counts once.
 pub fn ready_prs(tree: &Tree) -> Vec<ReadyPr> {
     let mut out: Vec<ReadyPr> = Vec::new();
     for (repo, pane) in tree.panes() {
@@ -790,14 +1018,32 @@ pub fn ready_prs(tree: &Tree) -> Vec<ReadyPr> {
                 url: pr.url.clone(),
                 repo: repo.name.clone(),
                 target: Target {
-                    session: pane.session.clone(),
-                    pane: pane.id,
+                    pane: Some((pane.session.clone(), pane.id)),
                     url: Some(pr.url.clone()),
                 },
             });
         }
     }
+    for open in tree.paneless.all().filter(|p| p.pr.ready()) {
+        if out.iter().any(|r| r.url.eq_ignore_ascii_case(&open.pr.url)) {
+            continue;
+        }
+        out.push(ReadyPr {
+            number: open.pr.number,
+            url: open.pr.url.clone(),
+            repo: short_repo(&open.repo).to_owned(),
+            target: Target {
+                pane: None,
+                url: Some(open.pr.url.clone()),
+            },
+        });
+    }
     out
+}
+
+/// `name` for `owner/name`.
+fn short_repo(repo: &str) -> &str {
+    repo.rsplit('/').next().unwrap_or(repo)
 }
 
 /// Which of `ready` to open after the one at `last`: the next one, and the
@@ -813,8 +1059,8 @@ pub fn next_ready(ready: &[ReadyPr], last: Option<&str>) -> Option<usize> {
 }
 
 /// The tree with only the panes that have a PR ready to merge, and only
-/// those PRs on them. Folded panes come back in view: a ready PR is worth
-/// seeing, however old its pane.
+/// those PRs on them, and the ready PRs without a pane. Folded panes and
+/// folded PRs come back in view: a ready PR is worth seeing, however old.
 pub fn only_ready(tree: &Tree) -> Tree {
     let mut repos: Vec<Repo> = Vec::new();
     for (repo, pane) in tree.panes() {
@@ -837,6 +1083,18 @@ pub fn only_ready(tree: &Tree) -> Tree {
     Tree {
         repos,
         folded: Vec::new(),
+        paneless: Paneless {
+            prs: tree
+                .paneless
+                .all()
+                .filter(|p| p.pr.ready())
+                .cloned()
+                .collect(),
+            folded: Vec::new(),
+            checked_ms: tree.paneless.checked_ms,
+            // Only ready PRs show, so "1 of 63" would count other PRs.
+            left_out: 0,
+        },
     }
 }
 
@@ -844,7 +1102,7 @@ pub fn only_ready(tree: &Tree) -> Tree {
 /// The head still counts every pane.
 pub fn rows_ready(tree: &Tree, query: &str, many_sessions: bool, now_ms: u64) -> Vec<Row> {
     let ready = filter(&only_ready(tree), query);
-    if ready.panes().next().is_none() {
+    if ready.panes().next().is_none() && ready.paneless.is_empty() {
         let says = if query.trim().is_empty() {
             "no PR is ready to merge".to_owned()
         } else {
@@ -858,7 +1116,7 @@ pub fn rows_ready(tree: &Tree, query: &str, many_sessions: bool, now_ms: u64) ->
             },
         ];
     }
-    let mut out = rows(&ready, true, many_sessions, now_ms);
+    let mut out = rows_of(&ready, true, many_sessions, now_ms, false);
     out[0] = head(tree);
     out
 }
@@ -926,6 +1184,25 @@ fn icon(status: Status) -> (&'static str, Tone) {
     }
 }
 
+/// While Claude waits on background shells, zellij's text is only "1 shell
+/// still running" or "N shells still running". The task that then goes on
+/// the state line: the newest live one, and how many more shells run.
+/// None when the pane is not working, the text says something else, or no
+/// live task is known. A done pane keeps its text: a title there would read
+/// as if the task had finished.
+fn shell_task(pane: &Pane) -> Option<(usize, usize)> {
+    if pane.status != Status::Working {
+        return None;
+    }
+    let count = pane
+        .text
+        .strip_suffix(" shell still running")
+        .or_else(|| pane.text.strip_suffix(" shells still running"))?;
+    let count: usize = count.parse().ok()?;
+    let newest = (0..pane.tasks.len()).max_by_key(|&i| pane.tasks[i].updated_ms)?;
+    Some((newest, count.saturating_sub(1)))
+}
+
 /// "needs you: permission prompt · 12m  claude".
 fn state_spans(pane: &Pane, now_ms: u64) -> Vec<Span> {
     let (word, tone) = match pane.status {
@@ -946,7 +1223,16 @@ fn state_spans(pane: &Pane, now_ms: u64) -> Vec<Span> {
         .find_map(|label| pane.text.strip_prefix(label))
         .unwrap_or(&pane.text);
     // zellij's text is often just the state again: "working", "done".
-    if !text.is_empty() && !["working", "done", "failed", "idle"].contains(&text) {
+    let says_more = !text.is_empty() && !["working", "done", "failed", "idle"].contains(&text);
+    if let Some((task, more)) = shell_task(pane) {
+        let title = shorten(&pane.tasks[task].title, TASK_TITLE_CHARS);
+        let more = if more > 0 {
+            format!(" (+{more})")
+        } else {
+            String::new()
+        };
+        spans.push(span(format!(": {title}{more}"), Tone::Plain));
+    } else if says_more {
         spans.push(span(format!(": {text}"), Tone::Plain));
     }
     if pane.since_ms > 0 {
@@ -1251,7 +1537,7 @@ mod tests {
     fn unfolded(repos: Vec<Repo>) -> Tree {
         Tree {
             repos,
-            folded: Vec::new(),
+            ..Tree::default()
         }
     }
 
@@ -1423,7 +1709,7 @@ mod tests {
         // zenith comes first in the tree, then probe.
         assert_eq!(numbers, vec![12, 9]);
         assert_eq!(ready[1].repo, "probe");
-        assert_eq!(ready[1].target.pane, 2);
+        assert_eq!(ready[1].target.pane, Some(("s".into(), 2)));
         assert_eq!(
             ready[1].target.url.as_deref(),
             Some("https://github.com/o/r/pull/9")
@@ -1543,8 +1829,7 @@ mod tests {
         assert_eq!(after[at].target, picked);
         // A target that is gone falls back to the first selectable row.
         let gone = Target {
-            session: "s".into(),
-            pane: 99,
+            pane: Some(("s".into(), 99)),
             url: None,
         };
         assert_eq!(
@@ -1567,6 +1852,117 @@ mod tests {
             .collect();
         assert_eq!(text[3], "         working · 2m  claude");
         assert_eq!(text[4], format!("         ↳ {}…  0s", "x".repeat(71)));
+    }
+
+    /// The rows from the state line down, for one pane with this text and
+    /// these background tasks: (title, ms ago).
+    fn shell_rows(status: &str, text: &str, tasks: &[(&str, u64)]) -> Vec<String> {
+        let mut p = pane_json(1, "/w/a", status, text);
+        for (i, (title, ago)) in tasks.iter().enumerate() {
+            p["program_status"].as_array_mut().unwrap().push(json!({
+                "id": format!("b{i}"), "state": "Working", "title": title,
+                "updated_ms": NOW - ago
+            }));
+        }
+        let repos = group(panes("s", &json!([p]), &[], NOW), |c| Some(c.to_owned()));
+        rows(&unfolded(repos), false, false, NOW)[3..]
+            .iter()
+            .map(Row::text)
+            .collect()
+    }
+
+    #[test]
+    fn a_running_shell_shows_its_title_on_the_state_line() {
+        let suite = "Run the full test suite once";
+        assert_eq!(
+            shell_rows("Working", "1 shell still running", &[(suite, 60_000)]),
+            vec![format!("         working: {suite} · 2m  claude")]
+        );
+        // A long title is cut like a ↳ row.
+        let long = "x".repeat(100);
+        assert_eq!(
+            shell_rows("Working", "1 shell still running", &[(&long, 0)]),
+            vec![format!(
+                "         working: {}… · 2m  claude",
+                "x".repeat(71)
+            )]
+        );
+    }
+
+    #[test]
+    fn more_shells_show_the_newest_title_and_a_count() {
+        let got = shell_rows(
+            "Working",
+            "2 shells still running",
+            &[
+                ("Build the plugin", 60_000),
+                ("Run the full test suite once", 30_000),
+            ],
+        );
+        assert_eq!(
+            got,
+            vec![
+                "         working: Run the full test suite once (+1) · 2m  claude".to_owned(),
+                "         ↳ Build the plugin  1m".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_running_shell_without_a_live_task_keeps_the_text() {
+        let line = "         working: 1 shell still running · 2m  claude".to_owned();
+        assert_eq!(
+            shell_rows("Working", "1 shell still running", &[]),
+            vec![line.clone()]
+        );
+        // A stale task is no live task.
+        let old = ("Old task", STALE_TASK_MS + 1);
+        assert_eq!(
+            shell_rows("Working", "1 shell still running", &[old]),
+            vec![line]
+        );
+    }
+
+    #[test]
+    fn a_pane_that_is_not_working_keeps_its_shell_text() {
+        let suite = ("Run the full test suite once", 60_000);
+        assert_eq!(
+            shell_rows("Done", "1 shell still running", &[suite]),
+            vec![
+                "         done, not seen yet: 1 shell still running · 2m  claude".to_owned(),
+                "         ↳ Run the full test suite once  1m".to_owned(),
+            ]
+        );
+        assert_eq!(
+            shell_rows("Idle", "1 shell still running", &[suite]),
+            vec![
+                "         idle: 1 shell still running · 2m  claude".to_owned(),
+                "         ↳ Run the full test suite once  1m".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn other_text_keeps_its_place_next_to_tasks() {
+        assert_eq!(
+            shell_rows(
+                "NeedsYou",
+                "needs approval: Allow cargo test?",
+                &[("Run the full test suite once", 60_000)]
+            ),
+            vec![
+                "         needs you: Allow cargo test? · 2m  claude".to_owned(),
+                "         ↳ Run the full test suite once  1m".to_owned(),
+            ]
+        );
+        // Not the exact words Claude Code uses: the text stays.
+        assert_eq!(
+            shell_rows("Working", "1 shell running", &[("Run tests", 0)]),
+            vec![
+                "         working: 1 shell running · 2m  claude".to_owned(),
+                "         ↳ Run tests  0s".to_owned(),
+            ]
+        );
     }
 
     #[test]
@@ -1890,6 +2286,265 @@ mod tests {
         assert_eq!(rows[2].text(), "   └─ ? tab 1  title 1");
     }
 
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+
+    /// An open PR in `repo` that last changed `ago_ms` before `now`.
+    fn open_pr(repo: &str, n: u64, badges: &str, now: u64, ago_ms: u64) -> OpenPr {
+        OpenPr {
+            pr: Pr {
+                badges: badges.into(),
+                checked: true,
+                ..Pr::new(format!("https://github.com/{repo}/pull/{n}"), n)
+            },
+            repo: repo.into(),
+            title: format!("title {n}"),
+            updated_ms: now - ago_ms,
+        }
+    }
+
+    fn open_list(prs: Vec<OpenPr>, checked_ms: u64) -> OpenPrs {
+        OpenPrs {
+            checked_ms,
+            asked_ms: checked_ms,
+            total: prs.len() as u64,
+            prs,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_pr_on_a_pane_is_not_left_out_of_the_group() {
+        // The list holds 1 of 5 open PRs. o/r#9, the PR of pane 2, is one
+        // of the 4 it could not hold: 3 are left out of the group, not 4.
+        let mut tree = unfolded(sample());
+        let mut list = open_list(vec![open_pr("o/api", 481, "CI…", NOW, 0)], NOW);
+        list.total = 5;
+        add_open_prs(&mut tree, &list, NOW);
+        assert_eq!(tree.paneless.left_out, 3);
+        assert_eq!(
+            rows(&tree, false, false, NOW)[10].text(),
+            "└─ 1 of 4 open PRs without a pane"
+        );
+        // When the list holds o/r#9, nothing changes for the others.
+        let mut tree = unfolded(sample());
+        let mut list = open_list(
+            vec![
+                open_pr("o/api", 481, "CI…", NOW, 0),
+                open_pr("o/r", 9, "CI✓", NOW, 0),
+            ],
+            NOW,
+        );
+        list.total = 5;
+        add_open_prs(&mut tree, &list, NOW);
+        assert_eq!(tree.paneless.left_out, 3);
+    }
+
+    #[test]
+    fn a_tagged_pr_shows_under_its_pane_only_and_the_others_in_a_group() {
+        let mut tree = unfolded(sample());
+        // o/r#9 is the PR of pane 2.
+        let list = open_list(
+            vec![
+                open_pr("o/r", 9, "CI✓", NOW, 0),
+                open_pr("o/api", 481, "CI…", NOW, DAY),
+                open_pr("o/r", 12, "draft", NOW, 2 * DAY),
+                open_pr("o/api", 477, "CI✓ ✓ready", NOW, 3 * DAY),
+            ],
+            NOW,
+        );
+        add_open_prs(&mut tree, &list, NOW);
+        let rows = rows(&tree, false, false, NOW);
+        assert_eq!(
+            texts(&rows),
+            vec![
+                "work  3 agents · 1 needs you",
+                "├─ zenith  /w/zenith",
+                "│  ├─ ● tab 3  title 3",
+                "│  │     needs you: permission prompt · 2m  claude",
+                "│  └─ · tab 1  title 1",
+                "│        idle · 2m  claude",
+                "├─ probe  /w/probe",
+                "│  └─ ✗ tab 2  title 2",
+                "│        failed · 2m  claude",
+                "│        PR #9 CI✓  https://github.com/o/r/pull/9",
+                "└─ 3 open PRs without a pane",
+                "   ├─ o/api",
+                "   │  ├─ PR #481 CI…  title 481",
+                "   │  └─ PR #477 CI✓ ✓ready  title 477",
+                "   └─ o/r",
+                "      └─ PR #12 draft  title 12",
+            ]
+        );
+        // A PR row of the group leads to the PR, and to no pane.
+        assert_eq!(
+            rows[12].target,
+            Some(Target {
+                pane: None,
+                url: Some("https://github.com/o/api/pull/481".into()),
+            })
+        );
+        // `PR #481` is a link to it.
+        assert_eq!(
+            rows[12].spans[1].link.as_deref(),
+            Some("https://github.com/o/api/pull/481")
+        );
+        // A URL in another case is the same PR.
+        let mut tree = unfolded(sample());
+        let list = open_list(vec![open_pr("O/R", 9, "CI✓", NOW, 0)], NOW);
+        add_open_prs(&mut tree, &list, NOW);
+        assert!(tree.paneless.is_empty());
+    }
+
+    #[test]
+    fn an_open_pr_folds_after_30_days_without_a_change() {
+        let (repos, now) = old_panes();
+        let mut tree = fold(repos, now, &est());
+        let list = open_list(
+            vec![
+                open_pr("o/api", 481, "CI…", now, 29 * DAY),
+                open_pr("o/old", 3, "", now, 31 * DAY),
+            ],
+            now,
+        );
+        add_open_prs(&mut tree, &list, now);
+        let text = |show| texts(&rows(&tree, show, false, now));
+        let closed = text(false);
+        assert_eq!(
+            closed[9..],
+            [
+                "├─ ▸ 2 idle for more than a day",
+                "└─ 2 open PRs without a pane",
+                "   ├─ o/api",
+                "   │  └─ PR #481 CI…  title 481",
+                "   └─ ▸ 1 with no change for 30 days",
+            ]
+        );
+        // `z` opens both fold rows.
+        let open = text(true);
+        assert_eq!(
+            open[9..],
+            [
+                "├─ ▾ 2 idle for more than a day",
+                "│  ├─ probe  /w/probe",
+                "│  │  └─ · tab 3  title 3",
+                "│  │        idle · 2d  claude",
+                "│  └─ zenith  /w/zenith",
+                "│     └─ · tab 1  title 1",
+                "│           idle · 2d  claude",
+                "└─ 2 open PRs without a pane",
+                "   ├─ o/api",
+                "   │  └─ PR #481 CI…  title 481",
+                "   └─ ▾ 1 with no change for 30 days",
+                "      └─ o/old",
+                "         └─ PR #3  title 3",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_group_row_says_when_the_list_is_old_or_cut() {
+        let mut tree = Tree::default();
+        let mut list = open_list(
+            vec![open_pr("o/api", 481, "CI…", NOW, 0)],
+            NOW - 12 * 60_000,
+        );
+        list.total = 63;
+        add_open_prs(&mut tree, &list, NOW);
+        assert_eq!(
+            texts(&rows(&tree, false, false, NOW)),
+            vec![
+                "work  0 agents",
+                "├─ no coding agent is running in zellij",
+                "└─ 1 of 63 open PRs without a pane · checked 12m ago",
+                "   └─ o/api",
+                "      └─ PR #481 CI…  title 481",
+            ]
+        );
+        // A filter and the ready view leave the PRs the list could not hold
+        // out of the count: they may not match.
+        assert_eq!(
+            rows_matching(&tree, "481", false, false, NOW)[1].text(),
+            "└─ 1 open PR without a pane · checked 12m ago"
+        );
+        assert_eq!(only_ready(&tree).paneless.left_out, 0);
+        // A list never answered adds nothing.
+        let mut tree = Tree::default();
+        add_open_prs(&mut tree, &open_list(list.prs.clone(), 0), NOW);
+        assert!(tree.paneless.is_empty());
+    }
+
+    #[test]
+    fn open_prs_keep_the_order_of_the_tree_everywhere() {
+        // GitHub lists them by last change. The tree shows them by repo,
+        // and `O` must step through them in that same order.
+        let mut tree = Tree::default();
+        let list = open_list(
+            vec![
+                open_pr("o/zeta", 1, "✓ready", NOW, 0),
+                open_pr("o/alpha", 3, "✓ready", NOW, DAY / 2),
+                open_pr("o/Beta", 4, "✓ready", NOW, DAY),
+                open_pr("o/alpha", 2, "✓ready", NOW, 2 * DAY),
+            ],
+            NOW,
+        );
+        add_open_prs(&mut tree, &list, NOW);
+        let shown: Vec<u64> = rows(&tree, false, false, NOW)
+            .iter()
+            .filter_map(|r| r.target.as_ref()?.url.as_ref())
+            .filter_map(|url| url.rsplit('/').next()?.parse().ok())
+            .collect();
+        assert_eq!(shown, vec![3, 2, 4, 1]);
+        let ready: Vec<u64> = ready_prs(&tree).iter().map(|r| r.number).collect();
+        assert_eq!(ready, shown);
+        let kept: Vec<u64> = tree.paneless.prs.iter().map(|p| p.pr.number).collect();
+        assert_eq!(kept, shown);
+    }
+
+    #[test]
+    fn the_filter_and_the_ready_list_reach_a_folded_open_pr() {
+        let mut tree = unfolded(sample());
+        let list = open_list(
+            vec![
+                open_pr("o/api", 481, "CI…", NOW, 0),
+                open_pr("o/old", 3, "CI✓ ✓ready", NOW, 40 * DAY),
+            ],
+            NOW,
+        );
+        add_open_prs(&mut tree, &list, NOW);
+        let found = |query| texts(&rows_matching(&tree, query, false, false, NOW));
+        // "title 3" finds pane 3 too.
+        for query in ["#3", "o/OLD", "title 3", "github.com/o/old/pull/3"] {
+            let rows = found(query);
+            assert_eq!(
+                rows[rows.len() - 4..],
+                [
+                    "└─ 1 open PR without a pane",
+                    "   └─ ▾ 1 with no change for 30 days",
+                    "      └─ o/old",
+                    "         └─ PR #3 CI✓ ✓ready  title 3",
+                ],
+                "{query}"
+            );
+        }
+        assert_eq!(found("nothing")[1], "└─ no pane matches \"nothing\"");
+        // `O` opens it, after the PRs of the panes.
+        let ready = ready_prs(&tree);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].number, 3);
+        assert_eq!(ready[0].repo, "old");
+        assert_eq!(ready[0].target.pane, None);
+        // The view with only the ready PRs shows it.
+        let only = texts(&rows_ready(&tree, "", false, NOW));
+        assert_eq!(
+            only[1..],
+            [
+                "└─ 1 open PR without a pane",
+                "   └─ o/old",
+                "      └─ PR #3 CI✓ ✓ready  title 3",
+            ]
+        );
+    }
+
     /// Old panes in three repos, as of Wednesday 10:00. Pane 4 went idle an
     /// hour ago, the others on Monday.
     fn old_panes() -> (Vec<Repo>, u64) {
@@ -1997,7 +2652,8 @@ mod tests {
         let targets = |show| -> Vec<u32> {
             rows(&tree, show, false, now)
                 .iter()
-                .filter_map(|r| r.target.as_ref().map(|t| t.pane))
+                .filter_map(|r| r.target.as_ref().and_then(|t| t.pane.as_ref()))
+                .map(|(_, id)| *id)
                 .collect()
         };
         assert_eq!(targets(false), vec![2, 4, 5]);
@@ -2090,7 +2746,10 @@ mod tests {
         // The selection lands on the matching pane, not on the one that
         // needs you, which is hidden.
         let at = reselect(&rows, None).unwrap();
-        assert_eq!(rows[at].target.as_ref().map(|t| t.pane), Some(1));
+        assert_eq!(
+            rows[at].target.as_ref().and_then(|t| t.pane.clone()),
+            Some(("s".into(), 1))
+        );
         // A selected pane that still matches stays selected.
         let picked = rows[at].target.clone();
         let again = rows_matching(&tree, "tab", false, false, NOW);
