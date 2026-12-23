@@ -934,8 +934,13 @@ fn icon(status: Status) -> (&'static str, Tone) {
 /// While Claude waits on background shells, zellij's text is only "1 shell
 /// still running" or "N shells still running". The task that then goes on
 /// the state line: the newest live one, and how many more shells run.
-/// None when the text says something else or no live task is known.
+/// None when the pane is not working, the text says something else, or no
+/// live task is known. A done pane keeps its text: a title there would read
+/// as if the task had finished.
 fn shell_task(pane: &Pane) -> Option<(usize, usize)> {
+    if pane.status != Status::Working {
+        return None;
+    }
     let count = pane
         .text
         .strip_suffix(" shell still running")
@@ -1663,6 +1668,25 @@ mod tests {
         assert_eq!(
             shell_rows("Working", "1 shell still running", &[old]),
             vec![line]
+        );
+    }
+
+    #[test]
+    fn a_pane_that_is_not_working_keeps_its_shell_text() {
+        let suite = ("Run the full test suite once", 60_000);
+        assert_eq!(
+            shell_rows("Done", "1 shell still running", &[suite]),
+            vec![
+                "         done, not seen yet: 1 shell still running · 2m  claude".to_owned(),
+                "         ↳ Run the full test suite once  1m".to_owned(),
+            ]
+        );
+        assert_eq!(
+            shell_rows("Idle", "1 shell still running", &[suite]),
+            vec![
+                "         idle: 1 shell still running · 2m  claude".to_owned(),
+                "         ↳ Run the full test suite once  1m".to_owned(),
+            ]
         );
     }
 
