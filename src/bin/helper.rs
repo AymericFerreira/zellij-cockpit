@@ -63,9 +63,10 @@ const LIVE_STALE: i64 = 1800;
 /// A helper that runs this long ends itself. One blocked in the kernel on a
 /// slow disk cannot: the bar's own check, one run at a time, covers that.
 const MAX_RUN: Duration = Duration::from_secs(20);
-/// A helper that scans the logs gets longer. The first scan reads every log,
-/// and only a finished scan is saved: cut at [`MAX_RUN`], a slow first scan
-/// would start over at every run and never end. Only the lock holder scans,
+/// A helper that scans the logs gets longer. Each scan, about every
+/// [`LOGS_TTL`] seconds, reads the last 24 hours of logs, and only a
+/// finished scan is saved: cut at [`MAX_RUN`], a slow scan would start over
+/// at every run and never end. Only the lock holder scans,
 /// so this is one helper per set of flags, not one per bar. A helper that
 /// cannot take a lock at all also scans: the bar's one run at a time still
 /// caps those.
@@ -295,6 +296,11 @@ fn metrics_line(
 
 /// Read CPU, memory and usage, and send the usage alerts that are due.
 fn collect(live: bool, levels: &[u32]) -> Metrics {
+    // Usage first: a log scan can take long, and the CPU and memory numbers
+    // must be from the end of the run, when the metrics are saved.
+    let usage = cached_usage(live);
+    check_alerts(&usage, levels, live);
+
     let mut sys = System::new();
 
     let mut cpu = CpuUsage::default();
@@ -304,9 +310,6 @@ fn collect(live: bool, levels: &[u32]) -> Metrics {
 
     let mut mem = MemUsage::default();
     mem.update(&mut sys);
-
-    let usage = cached_usage(live);
-    check_alerts(&usage, levels, live);
 
     Metrics {
         cpu: cpu.total,
@@ -662,9 +665,14 @@ fn cached_usage(live: bool) -> CachedUsage {
         RUN_LIMIT_S.fetch_max(MAX_SCAN.as_secs(), Ordering::Relaxed);
         cache.claude = claude::current_usage();
         cache.codex = codex::current_usage();
-        cache.logs_at = now;
+        // The time after the scan: a scan that took longer than LOGS_TTL
+        // would otherwise be saved stale, and the next helper would scan
+        // again at once.
+        cache.logs_at = now_epoch();
         dirty = true;
     }
+    // The live window and the overlay go by the time after the scan too.
+    let now = now_epoch();
 
     if live {
         // Refetch once the cached window goes stale, once it has actually reset,
