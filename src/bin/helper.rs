@@ -4,7 +4,7 @@
 //! Every bar runs one, but only one helper does the work at a time: the one
 //! that holds `helper.lock`. It saves the metrics in `metrics.json`, and a
 //! helper that finds the lock taken prints that file and ends at once.
-//! A helper also ends itself after [`MAX_RUN`].
+//! A helper also ends itself after [`MAX_RUN`], or [`MAX_SCAN`] in a log scan.
 //! CPU needs two `sysinfo` reads ~300ms apart; everything more expensive than
 //! that is cached to `~/.cache/zellij-cockpit/usage.json` so each tick stays
 //! cheap - the log scans, and Claude's real rate-limit window.
@@ -22,6 +22,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,20 @@ const LIVE_STALE: i64 = 1800;
 /// A helper that runs this long ends itself. One blocked in the kernel on a
 /// slow disk cannot: the bar's own check, one run at a time, covers that.
 const MAX_RUN: Duration = Duration::from_secs(20);
+/// A helper that scans the logs gets longer. The first scan reads every log,
+/// and only a finished scan is saved: cut at [`MAX_RUN`], a slow first scan
+/// would start over at every run and never end. Only the lock holder scans,
+/// so this is one helper, not one per bar.
+const MAX_SCAN: Duration = Duration::from_secs(300);
+/// How long this helper may run, in seconds. A log scan raises it.
+static RUN_LIMIT_S: AtomicU64 = AtomicU64::new(MAX_RUN.as_secs());
+/// The lock holder prints a `metrics.json` this young, in ms, and does no
+/// work: bars that tick at other moments do not all read again.
+const FRESH_MS: i64 = 2_000;
+/// A helper without the lock prints nothing from a `metrics.json` older than
+/// this, in ms. When the lock holder hangs, the bars then show
+/// `metrics stuck`, not old numbers that look current.
+const STALE_MS: i64 = 30_000;
 
 /// What we cache between ticks. System metrics are absent because they're cheap
 /// enough to compute fresh every time.
@@ -139,36 +154,135 @@ fn main() {
         .map(config::parse_alert_levels)
         .unwrap_or_default();
 
-    std::thread::spawn(|| {
-        std::thread::sleep(MAX_RUN);
-        std::process::exit(1);
-    });
+    start_run_limit();
 
-    if let Some(line) = metrics_line(pr::cache_dir().as_deref(), || collect(live, &levels)) {
+    let flags = Flags { live, levels };
+    let line = metrics_line(pr::cache_dir().as_deref(), &flags, now_ms, || {
+        collect(flags.live, &flags.levels)
+    });
+    if let Some(line) = line {
         println!("{line}");
     }
 }
 
+/// End this helper once it ran longer than [`RUN_LIMIT_S`].
+fn start_run_limit() {
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        loop {
+            let limit = Duration::from_secs(RUN_LIMIT_S.load(Ordering::Relaxed));
+            match limit.checked_sub(started.elapsed()) {
+                Some(left) if !left.is_zero() => std::thread::sleep(left),
+                _ => std::process::exit(1),
+            }
+        }
+    });
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// The settings a helper runs with. Two helpers with other settings can
+/// read other numbers: one does not print what the other saved.
+#[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+#[serde(default)]
+struct Flags {
+    live: bool,
+    levels: Vec<u32>,
+}
+
+/// What `metrics.json` holds: the metrics, and what they were made from.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Saved {
+    /// When the metrics were saved, in ms since the epoch.
+    at_ms: i64,
+    flags: Flags,
+    /// `usage.json` when the metrics were saved, to see that it changed.
+    usage: Option<Stamp>,
+    metrics: Metrics,
+}
+
+impl Saved {
+    /// Saved at most `max_ms` ago. A time ahead of now means the clock
+    /// moved back: then the age is unknown, and the file is not used.
+    fn younger_than(&self, now_ms: i64, max_ms: i64) -> bool {
+        (0..max_ms).contains(&(now_ms - self.at_ms))
+    }
+}
+
+/// When a file last changed, and its size.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    modified_ns: u64,
+    len: u64,
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(Stamp {
+        modified_ns: u64::try_from(modified.as_nanos()).ok()?,
+        len: meta.len(),
+    })
+}
+
 /// The metrics line for the bar. One helper at a time does the work, for
 /// every bar: it holds `helper.lock` and saves the result in `metrics.json`.
-/// A helper that finds the lock taken prints that file, and nothing when
-/// there is none yet. Without a cache folder or a lock, it does the work.
-fn metrics_line(dir: Option<&Path>, collect: impl FnOnce() -> Metrics) -> Option<String> {
+///
+/// - The lock holder prints a `metrics.json` younger than [`FRESH_MS`] and
+///   does no work, when it has the same flags and `usage.json` did not
+///   change since. Otherwise it does the work and saves it.
+/// - A helper that finds the lock taken prints a `metrics.json` with its
+///   flags, younger than [`STALE_MS`]. Older, or none: it prints nothing.
+///   With other flags, it does the work itself, and saves nothing.
+/// - Without a cache folder or a lock, it does the work, and saves nothing.
+fn metrics_line(
+    dir: Option<&Path>,
+    flags: &Flags,
+    now_ms: impl Fn() -> i64,
+    collect: impl FnOnce() -> Metrics,
+) -> Option<String> {
+    let line = |metrics: &Metrics| serde_json::to_string(metrics).ok();
     let Some(dir) = dir.filter(|d| pr::create_private_dir(d).is_ok()) else {
-        return serde_json::to_string(&collect()).ok();
+        return line(&collect());
     };
-    let saved = dir.join("metrics.json");
-    match pr::Lock::try_acquire(&dir.join("helper.lock")) {
+    let path = dir.join("metrics.json");
+    let usage = dir.join("usage.json");
+    let held = pr::Lock::try_acquire(&dir.join("helper.lock"));
+    let saved = || -> Option<Saved> { serde_json::from_str(&fs::read_to_string(&path).ok()?).ok() };
+    match held {
         Ok(Some(_held)) => {
+            if let Some(saved) = saved().filter(|s| {
+                s.flags == *flags && s.usage == stamp(&usage) && s.younger_than(now_ms(), FRESH_MS)
+            }) {
+                return line(&saved.metrics);
+            }
             let metrics = collect();
-            write_atomically(&saved, &metrics);
-            serde_json::to_string(&metrics).ok()
+            let saved = Saved {
+                at_ms: now_ms(),
+                flags: flags.clone(),
+                // After the work: it can save `usage.json` itself.
+                usage: stamp(&usage),
+                metrics,
+            };
+            write_atomically(&path, &saved);
+            line(&saved.metrics)
         }
         // Another helper does the work right now.
-        Ok(None) => fs::read_to_string(&saved)
-            .ok()
-            .filter(|text| serde_json::from_str::<Metrics>(text).is_ok()),
-        Err(_) => serde_json::to_string(&collect()).ok(),
+        Ok(None) => match saved() {
+            Some(saved) if saved.flags == *flags => saved
+                .younger_than(now_ms(), STALE_MS)
+                .then(|| line(&saved.metrics))
+                .flatten(),
+            Some(_) => line(&collect()),
+            None => None,
+        },
+        Err(_) => line(&collect()),
     }
 }
 
@@ -538,6 +652,7 @@ fn cached_usage(live: bool) -> CachedUsage {
     }
 
     if now - cache.logs_at >= LOGS_TTL || cache.lacks_window_length() {
+        RUN_LIMIT_S.fetch_max(MAX_SCAN.as_secs(), Ordering::Relaxed);
         cache.claude = claude::current_usage();
         cache.codex = codex::current_usage();
         cache.logs_at = now;
@@ -883,61 +998,149 @@ mod tests {
         assert!(!new.lacks_window_length());
     }
 
-    fn metrics_with_cpu(cpu: f32) -> Metrics {
-        Metrics {
-            cpu,
-            ..Default::default()
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn bar_flags() -> Flags {
+        Flags {
+            live: true,
+            levels: vec![80, 95],
         }
+    }
+
+    /// One helper run at `now`, whose work would read `cpu`. The CPU it
+    /// printed, if any, and whether it did the work.
+    fn run(dir: Option<&Path>, flags: &Flags, now: i64, cpu: f32) -> (Option<f32>, bool) {
+        let mut worked = false;
+        let line = metrics_line(
+            dir,
+            flags,
+            || now,
+            || {
+                worked = true;
+                Metrics {
+                    cpu,
+                    ..Default::default()
+                }
+            },
+        );
+        let printed = line.map(|l| serde_json::from_str::<Metrics>(&l).unwrap().cpu);
+        (printed, worked)
+    }
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        let dir = temp_path(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn hold_lock(dir: &Path) -> pr::Lock {
+        pr::Lock::try_acquire(&dir.join("helper.lock"))
+            .unwrap()
+            .expect("the lock is free")
     }
 
     #[test]
     fn a_helper_without_the_lock_prints_the_last_metrics_and_reads_no_logs() {
-        let dir = temp_path("helper-lock-busy");
-        fs::create_dir_all(&dir).unwrap();
-        let saved = serde_json::to_string(&metrics_with_cpu(42.0)).unwrap();
-        fs::write(dir.join("metrics.json"), &saved).unwrap();
-        let held = pr::Lock::try_acquire(&dir.join("helper.lock"))
-            .unwrap()
-            .expect("the lock is free");
+        let dir = fresh_dir("helper-lock-busy");
+        let flags = bar_flags();
+        assert_eq!(run(Some(&dir), &flags, NOW, 42.0), (Some(42.0), true));
+        let held = hold_lock(&dir);
 
-        let mut collected = false;
-        let line = metrics_line(Some(&dir), || {
-            collected = true;
-            metrics_with_cpu(7.0)
-        });
-        assert!(!collected, "read the logs while another helper works");
-        assert_eq!(line.as_deref(), Some(saved.as_str()));
+        // 10 s later, another helper works: print the saved numbers.
+        assert_eq!(
+            run(Some(&dir), &flags, NOW + 10_000, 7.0),
+            (Some(42.0), false)
+        );
 
-        // No file yet: nothing to print, and still no work.
+        // No file: nothing to print, and still no work.
         fs::remove_file(dir.join("metrics.json")).unwrap();
-        let line = metrics_line(Some(&dir), || {
-            collected = true;
-            metrics_with_cpu(7.0)
-        });
-        assert!(!collected);
-        assert_eq!(line, None);
+        assert_eq!(run(Some(&dir), &flags, NOW + 10_000, 7.0), (None, false));
         drop(held);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn the_helper_with_the_lock_does_the_work_and_saves_it() {
-        let dir = temp_path("helper-lock-free");
+    fn a_helper_without_the_lock_prints_nothing_from_an_old_file() {
+        let dir = fresh_dir("helper-lock-old");
+        let flags = bar_flags();
+        run(Some(&dir), &flags, NOW, 42.0);
+        let _held = hold_lock(&dir);
+        // The lock holder hangs: after 30 s, its numbers are not current.
+        assert_eq!(run(Some(&dir), &flags, NOW + STALE_MS, 7.0), (None, false));
+        // A clock that moved back gives no age: not used either.
+        assert_eq!(run(Some(&dir), &flags, NOW - 1_000, 7.0), (None, false));
         let _ = fs::remove_dir_all(&dir);
-        let line = metrics_line(Some(&dir), || metrics_with_cpu(7.0)).expect("a line");
-        let printed: Metrics = serde_json::from_str(&line).unwrap();
-        assert_eq!(printed.cpu, 7.0);
-        assert_eq!(fs::read_to_string(dir.join("metrics.json")).unwrap(), line);
-        // The lock is free again: the next helper does the work too.
-        let line = metrics_line(Some(&dir), || metrics_with_cpu(9.0)).expect("a line");
-        assert!(line.contains("9.0"), "{line}");
+    }
+
+    #[test]
+    fn a_helper_without_the_lock_and_with_other_flags_does_the_work() {
+        let dir = fresh_dir("helper-lock-flags");
+        run(Some(&dir), &bar_flags(), NOW, 42.0);
+        let _held = hold_lock(&dir);
+        let offline = Flags {
+            live: false,
+            levels: vec![80, 95],
+        };
+        assert_eq!(run(Some(&dir), &offline, NOW + 1, 7.0), (Some(7.0), true));
+        let no_alerts = Flags {
+            live: true,
+            levels: Vec::new(),
+        };
+        assert_eq!(run(Some(&dir), &no_alerts, NOW + 1, 7.0), (Some(7.0), true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_helper_with_the_lock_does_the_work_and_saves_it() {
+        let dir = fresh_dir("helper-lock-free");
+        let flags = bar_flags();
+        assert_eq!(run(Some(&dir), &flags, NOW, 7.0), (Some(7.0), true));
+        let saved: Saved =
+            serde_json::from_str(&fs::read_to_string(dir.join("metrics.json")).unwrap()).unwrap();
+        assert_eq!(
+            (saved.at_ms, saved.flags, saved.metrics.cpu),
+            (NOW, flags.clone(), 7.0)
+        );
+        // The lock is free again, and the file is 2 s old: work again.
+        assert_eq!(
+            run(Some(&dir), &flags, NOW + FRESH_MS, 9.0),
+            (Some(9.0), true)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_helper_with_the_lock_prints_a_fresh_file_and_does_no_work() {
+        let dir = fresh_dir("helper-lock-fresh");
+        let flags = bar_flags();
+        fs::write(dir.join("usage.json"), "{}").unwrap();
+        run(Some(&dir), &flags, NOW, 42.0);
+        // Another bar a second later: the numbers are fresh.
+        assert_eq!(
+            run(Some(&dir), &flags, NOW + 1_000, 7.0),
+            (Some(42.0), false)
+        );
+        // Other flags: work.
+        let offline = Flags {
+            live: false,
+            levels: Vec::new(),
+        };
+        assert_eq!(
+            run(Some(&dir), &offline, NOW + 1_000, 7.0),
+            (Some(7.0), true)
+        );
+        // The saved file now has the other flags. Back to the bar's own.
+        run(Some(&dir), &flags, NOW, 42.0);
+        // usage.json changed, as when new usage came in: work.
+        fs::write(dir.join("usage.json"), r#"{"logs_at": 1}"#).unwrap();
+        assert_eq!(run(Some(&dir), &flags, NOW + 1_000, 7.0), (Some(7.0), true));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_helper_without_a_cache_folder_does_the_work() {
-        let line = metrics_line(None, || metrics_with_cpu(7.0)).expect("a line");
-        assert!(line.contains("7.0"), "{line}");
+        assert_eq!(run(None, &bar_flags(), NOW, 7.0), (Some(7.0), true));
     }
 
     #[test]

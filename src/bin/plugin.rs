@@ -47,7 +47,7 @@ struct State {
     display: DisplayConfig,
     /// The tabs as last drawn, with their positions, to find the one under a click.
     drawn_tabs: Vec<(usize, String)>,
-    /// The helper run that has not ended yet, if any.
+    /// The helper run that has not ended yet, and the time since metrics came.
     runs: Runs,
 }
 
@@ -127,18 +127,21 @@ impl ZellijPlugin for State {
                 let Some(run) = ctx.get(RUN_KEY).and_then(|r| r.parse().ok()) else {
                     return false;
                 };
-                let was_stuck = self.runs.stuck();
-                // An empty or failed run ends too: the next tick starts another.
-                if !self.runs.finish(run) {
+                let metrics = String::from_utf8(stdout)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Metrics>(text.trim()).ok());
+                // An empty or failed run ends too: the next tick starts
+                // another. Only metrics clear `metrics stuck`.
+                if !self.runs.finish(run, metrics.is_some()) {
                     return false;
                 }
-                if let Ok(text) = String::from_utf8(stdout)
-                    && let Ok(metrics) = serde_json::from_str::<Metrics>(text.trim())
-                {
-                    self.metrics = metrics;
-                    return true;
+                match metrics {
+                    Some(metrics) => {
+                        self.metrics = metrics;
+                        true
+                    }
+                    None => false,
                 }
-                was_stuck
             }
             Event::TabUpdate(tabs) => {
                 self.tabs = tabs;
@@ -294,7 +297,7 @@ impl State {
     }
 
     fn metric_segments(&self) -> Vec<String> {
-        // No result for a minute: old numbers would look current.
+        // No metrics for a minute: old numbers would look current.
         if self.runs.stuck() {
             return vec![muted("metrics stuck")];
         }
