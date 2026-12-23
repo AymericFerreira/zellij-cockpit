@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.5.0](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.4.0...v1.5.0) (2026-12-23)
+
+
+### Features
+
+* **tree:** answer question forms, and add the question and answer commands ([#73](https://github.com/AymericFerreira/zellij-cockpit/issues/73)) ([3862c87](https://github.com/AymericFerreira/zellij-cockpit/commit/3862c878712e87030ef044e607540e38d197e987))
+* **tree:** show a background shell's title on the state line ([#75](https://github.com/AymericFerreira/zellij-cockpit/issues/75)) ([0b52155](https://github.com/AymericFerreira/zellij-cockpit/commit/0b52155c6553bcba17f44d8c333561c1cca225ba))
+* **tree:** show a status file on repo rows and on the bar ([#71](https://github.com/AymericFerreira/zellij-cockpit/issues/71)) ([9df875d](https://github.com/AymericFerreira/zellij-cockpit/commit/9df875da6f6431a1831e0db507b6f77961aac589))
+* **tree:** show every open PR of yours, also the ones without a pane ([#74](https://github.com/AymericFerreira/zellij-cockpit/issues/74)) ([288eb36](https://github.com/AymericFerreira/zellij-cockpit/commit/288eb3613c8e66c207c6e70bd053d80c9997c765))
+
+
+### Bug Fixes
+
+* **bar:** run one helper at a time, so a hung helper cannot pile up ([#76](https://github.com/AymericFerreira/zellij-cockpit/issues/76)) ([cdfd32f](https://github.com/AymericFerreira/zellij-cockpit/commit/cdfd32f54deb9d437210e792b09a1a0304294d65))
+
 ## [1.4.0](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.3.1...v1.4.0) (2026-12-18)
 
 
