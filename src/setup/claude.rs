@@ -17,7 +17,6 @@ pub struct HooksPlan {
     pub text: String,
     pub changes: Vec<String>,
     pub done: Vec<String>,
-    pub notes: Vec<String>,
 }
 
 /// The text of an old attention hook command.
@@ -177,11 +176,7 @@ fn verify(new_text: &str, original: &Value) -> Result<(), String> {
     let new: Value = serde_json::from_str(new_text)
         .map_err(|e| format!("the merged settings do not parse: {e}"))?;
     let fail = || Err("the merge did not keep your settings. Nothing was written.".to_string());
-    let mut expected = original.clone();
-    if let Some(hooks) = expected.get_mut("hooks").and_then(Value::as_object_mut) {
-        remove_old_hooks(hooks);
-    }
-    let (Some(old_map), Some(new_map)) = (expected.as_object(), new.as_object()) else {
+    let (Some(old_map), Some(new_map)) = (original.as_object(), new.as_object()) else {
         return fail();
     };
     // The same keys, in the same order, with "hooks" added at the end when it was missing.
@@ -199,7 +194,8 @@ fn verify(new_text: &str, original: &Value) -> Result<(), String> {
     {
         return fail();
     }
-    // Each old event keeps its groups first, in order.
+    // Each old event keeps its groups first, in order, without the old hooks.
+    // This check does not use remove_old_hooks, so a bug there cannot pass it.
     let empty = Map::new();
     let old_hooks = old_map
         .get("hooks")
@@ -209,17 +205,51 @@ fn verify(new_text: &str, original: &Value) -> Result<(), String> {
         return fail();
     };
     for (event, groups) in old_hooks {
-        let (Some(old_groups), Some(new_groups)) = (
-            groups.as_array(),
-            new_hooks.get(event).and_then(Value::as_array),
-        ) else {
+        let Some(old_groups) = groups.as_array() else {
             return fail();
         };
-        if new_groups.len() < old_groups.len() || new_groups[..old_groups.len()] != old_groups[..] {
+        let kept = kept_groups(old_groups);
+        let Some(new_groups) = new_hooks.get(event).and_then(Value::as_array) else {
+            // An event may go only when it had groups, and they all went.
+            if old_groups.is_empty() || !kept.is_empty() {
+                return fail();
+            }
+            continue;
+        };
+        if kept.is_empty() && !old_groups.is_empty() {
+            // The event went, and the merge added it again: its groups are all new.
+            continue;
+        }
+        if new_groups.len() < kept.len() || new_groups[..kept.len()] != kept[..] {
             return fail();
         }
     }
     Ok(())
+}
+
+/// The groups `verify` expects to find, in order: each old group with its old attention
+/// commands taken out. A group goes only when it had commands, and all of them were old.
+fn kept_groups(groups: &[Value]) -> Vec<Value> {
+    let is_old = |h: &Value| {
+        h.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c.contains(OLD_HOOK))
+    };
+    let mut kept = Vec::new();
+    for group in groups {
+        let Some(commands) = group.get("hooks").and_then(Value::as_array) else {
+            kept.push(group.clone());
+            continue;
+        };
+        let others: Vec<Value> = commands.iter().filter(|h| !is_old(h)).cloned().collect();
+        if others.is_empty() && !commands.is_empty() {
+            continue;
+        }
+        let mut group = group.clone();
+        group["hooks"] = Value::Array(others);
+        kept.push(group);
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -357,7 +387,6 @@ mod tests {
             }])
         );
         assert!(!p.text.contains("cockpit::attention::"));
-        assert!(p.notes.is_empty(), "{:?}", p.notes);
     }
 
     #[test]
@@ -480,6 +509,58 @@ mod tests {
         );
         assert!(verify(r#"{"hooks":{"Stop":[{"hooks":[]}]}}"#, &old).is_err());
         assert!(verify(r#"{"hooks":{}}"#, &old).is_err());
+    }
+
+    #[test]
+    fn verify_refuses_a_removal_that_took_too_much() {
+        // Each group holds an old command next to commands of your own.
+        let old: Value = serde_json::from_str(
+            r#"{"hooks":{
+                "Stop":[{"hooks":[{"command":"cockpit::attention::done"},{"command":"a.sh"},{"command":"b.sh"}]}],
+                "Notification":[{"hooks":[{"command":"cockpit::attention::waiting"}]},
+                                {"matcher":"permission_prompt","hooks":[{"command":"c.sh"},{"command":"cockpit::attention::x"}]}],
+                "SessionEnd":[{"hooks":[{"command":"d.sh"}]}]
+            }}"#,
+        )
+        .unwrap();
+        let good = r#"{"hooks":{
+            "Stop":[{"hooks":[{"command":"a.sh"},{"command":"b.sh"}]}],
+            "Notification":[{"matcher":"permission_prompt","hooks":[{"command":"c.sh"}]}],
+            "SessionEnd":[{"hooks":[{"command":"d.sh"}]}]
+        }}"#;
+        assert!(verify(good, &old).is_ok());
+        for bad in [
+            // A command of your own dropped from a group that had an old one.
+            good.replace(r#"{"command":"a.sh"},"#, ""),
+            // Your commands in another order.
+            good.replace(
+                r#"{"command":"a.sh"},{"command":"b.sh"}"#,
+                r#"{"command":"b.sh"},{"command":"a.sh"}"#,
+            ),
+            // The matcher of a group that had an old command.
+            good.replace("permission_prompt", "other"),
+            // A group with commands of your own dropped.
+            good.replace(
+                r#"{"matcher":"permission_prompt","hooks":[{"command":"c.sh"}]}"#,
+                "",
+            ),
+            // An empty group left behind.
+            good.replace(r#""Notification":["#, r#""Notification":[{"hooks":[]},"#),
+            // An event of your own dropped.
+            r#"{"hooks":{
+                "Stop":[{"hooks":[{"command":"a.sh"},{"command":"b.sh"}]}],
+                "Notification":[{"matcher":"permission_prompt","hooks":[{"command":"c.sh"}]}]
+            }}"#
+            .to_string(),
+            // An old command kept: not what the plan wrote.
+            good.replace(
+                r#"{"command":"a.sh"},"#,
+                r#"{"command":"cockpit::attention::done"},{"command":"a.sh"},"#,
+            ),
+        ] {
+            assert_ne!(bad, good, "the case changes nothing");
+            assert!(verify(&bad, &old).is_err(), "{bad}");
+        }
     }
 
     #[test]

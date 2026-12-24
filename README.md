@@ -1176,7 +1176,8 @@ The [PR tags](#what-it-shows) also need the [`gh`](https://cli.github.com) CLI, 
 - It binds `Alt r` to open the PR that is ready to merge, see [Open the PR that is ready to merge](#open-the-pr-that-is-ready-to-merge).
   If you ran setup before this key existed, run it again: it adds only this key.
 - It merges [`assets/cockpit-hooks.json`](assets/cockpit-hooks.json) into Claude Code's `settings.json`, for the PR tags.
-  It keeps every hook and setting you already have.
+  It keeps every other hook and setting you already have.
+  It removes only the old `cockpit::attention` hooks, after your yes or with `--yes`.
 - It links `cockpit-tree` and `cockpit-restart` into `~/.local/bin`, so you can run them by name.
 
 It keeps your own choices.
