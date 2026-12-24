@@ -4,7 +4,8 @@
 //!
 //! - `cockpit-pr opened`: PostToolUse and PostToolUseFailure on Bash.
 //!   Reads the hook JSON on stdin. If the command ran `gh pr create`, it finds
-//!   the PR URL in the output and renames the pane to `#438 · <title>`.
+//!   the PR URL in the output and renames the pane to `#438 · <title>`. When
+//!   the output has no URL, it asks gh for the PR the command just made.
 //! - `cockpit-pr refresh`: Stop. Checks every tagged PR on GitHub and shows its
 //!   state in the name: `#438 CI✓ 💬2 · <title>`. When all PRs of a pane are
 //!   merged or closed, the pane gets its old name back. It also saves the list
@@ -40,6 +41,9 @@ use zellij_cockpit::process;
 const CHECK_EVERY_SECS: u64 = 60;
 const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(5);
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long Claude waits, at most, for gh to find a PR whose URL was not in
+/// the output. See `find_new_pr`.
+const NEW_PR_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long the watcher sleeps between two refreshes.
 const WATCH_EVERY: Duration = Duration::from_secs(20);
 
@@ -91,10 +95,13 @@ fn opened() -> bool {
     // Never search `tool_input`: the PR body can link to other PRs.
     let output = format!("{}\n{}", hook["tool_response"], hook["error"]);
     let Some(found) = pr::last_pr_url(&output) else {
-        log(&format!(
-            "{session}/{pane}: gh pr create ran, but no PR URL in its output"
-        ));
-        return false;
+        // No URL, often because the agent cut it with `| tail -1`. Ask gh
+        // which PR the command made. No `gh auth status` check then: the
+        // URL comes from gh itself.
+        return match find_new_pr(&hook, command, &session, pane) {
+            Some(found) => tag_pane(&session, pane, found),
+            None => false,
+        };
     };
     // Only keep links to a host gh is logged in to. Anything else could make
     // later refreshes call an unknown server.
@@ -112,7 +119,13 @@ fn opened() -> bool {
         ));
         return false;
     }
+    tag_pane(&session, pane, found)
+}
 
+/// Add `found` to the tag of the pane and rename the pane. Returns true if
+/// it tagged the pane.
+fn tag_pane(session: &str, pane: u32, found: pr::Pr) -> bool {
+    let session = session.to_owned();
     let Some(dir) = pr::tags_dir() else {
         return false;
     };
@@ -172,6 +185,100 @@ fn opened() -> bool {
         found.url, tag.applied
     ));
     true
+}
+
+/// The PR a `gh pr create` made, when its output had no URL, for example
+/// after `| tail -1`. Asks gh for the open PRs of the branch, in the folder
+/// the command ran in, and takes the one you made just now. None, with the
+/// reason in `pr.log`, when it is not sure.
+fn find_new_pr(hook: &Value, command: &str, session: &str, pane: u32) -> Option<pr::Pr> {
+    let who = format!("{session}/{pane}");
+    let found = new_pr_in(hook, command, session, pane);
+    match &found {
+        Ok((p, head, dir)) => log(&format!(
+            "{who}: no PR URL, found {} (head {head}, in {})",
+            p.url,
+            dir.display()
+        )),
+        Err(why) => log(&format!("{who}: no PR URL, gave up: {why}")),
+    }
+    found.ok().map(|(p, _, _)| p)
+}
+
+/// The PR, its head as asked, and the folder. Or why it gave up.
+fn new_pr_in(
+    hook: &Value,
+    command: &str,
+    session: &str,
+    pane: u32,
+) -> Result<(pr::Pr, String, PathBuf), String> {
+    if hook["hook_event_name"] == "PostToolUseFailure" {
+        return Err("the command failed".into());
+    }
+    let cwd = hook["cwd"].as_str().ok_or("the hook gives no folder")?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let args = pr::pr_create_args(command, Path::new(cwd), home.as_deref())
+        .ok_or("cannot read the folder, head or repo from the command")?;
+    if !args.dir.is_dir() {
+        return Err(format!("no folder {}", args.dir.display()));
+    }
+    // gh fills in {owner}, {repo} and {branch} from the folder's git repo,
+    // as `gh pr create` did. Only -F fills them in; -f keeps a value as text.
+    let head = args.head.clone().unwrap_or_else(|| "{branch}".into());
+    let head_arg = match &args.head {
+        Some(h) => ["-f".to_owned(), format!("head={h}")],
+        None => ["-F".to_owned(), "head={branch}".to_owned()],
+    };
+    let mut command = Command::new("gh");
+    command
+        .args(["api", "graphql"])
+        .arg("-f")
+        .arg(format!("query={}", pr::HEAD_PRS_QUERY));
+    match args
+        .repo
+        .as_deref()
+        .map(|r| r.split('/').collect::<Vec<_>>())
+    {
+        None => {
+            command.args(["-F", "owner={owner}", "-F", "name={repo}"]);
+        }
+        Some(parts) => {
+            let (host, owner, name) = match parts.as_slice() {
+                [owner, name] => (None, owner, name),
+                [host, owner, name] => (Some(host), owner, name),
+                _ => return Err("cannot read the repo".into()),
+            };
+            if let Some(host) = host {
+                command.args(["--hostname", host]);
+            }
+            command
+                .arg("-f")
+                .arg(format!("owner={owner}"))
+                .arg("-f")
+                .arg(format!("name={name}"));
+        }
+    }
+    command
+        .args(head_arg)
+        .args(["--jq", ".data.repository.pullRequests.nodes"])
+        .current_dir(&args.dir);
+    let answer = process::run_command(command, None, NEW_PR_TIMEOUT)?;
+    let found = pr::pick_new_pr(&answer, args.head.as_deref(), now() as i64)?;
+    if let Some(dir) = pr::tags_dir() {
+        let other = tag_files(&dir)
+            .into_iter()
+            .filter_map(|p| pr::load(&p))
+            .find(|t| {
+                (t.session != session || t.pane != pane) && t.prs.iter().any(|p| p.url == found.url)
+            });
+        if let Some(t) = other {
+            return Err(format!(
+                "{} is already on pane {}/{}",
+                found.url, t.session, t.pane
+            ));
+        }
+    }
+    Ok((found, head, args.dir))
 }
 
 /// Check the tags that are due. Returns the threads that run the notify hook:

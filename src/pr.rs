@@ -561,6 +561,20 @@ fn is_executable(meta: &fs::Metadata) -> bool {
 /// So `echo "gh pr create"`, `grep 'gh pr create'` or a sentence in a commit
 /// message do not count.
 pub fn is_pr_create(command: &str) -> bool {
+    command_segments(command).iter().any(|words| {
+        words
+            .iter()
+            .map(String::as_str)
+            .take(3)
+            .eq(["gh", "pr", "create"])
+    })
+}
+
+/// The words of each simple command in `command`, from its command word on.
+/// Splits at `;`, `&`, `|`, `(`, `)`, `{`, `}` and new lines, and skips
+/// leading `VAR=value` assignments and wrappers such as `env` or `timeout 60`.
+/// Words are split at white space: quotes are not read.
+fn command_segments(command: &str) -> Vec<Vec<String>> {
     const WRAPPERS: &[&str] = &[
         "env", "command", "exec", "nohup", "time", "timeout", "sudo", "if", "elif", "while",
         "until", "then", "do", "else", "!",
@@ -568,18 +582,20 @@ pub fn is_pr_create(command: &str) -> bool {
     // A backslash before a new line continues the same command.
     let joined = command.replace("\\\n", " ");
     let split = joined.replace([';', '&', '|', '(', ')', '{', '}'], "\n");
-    split.lines().any(|segment| {
-        let words: Vec<&str> = segment
-            .split_whitespace()
-            .skip_while(|w| {
-                WRAPPERS.contains(w)
-                    || w.starts_with(|c: char| c.is_ascii_digit())
-                    || is_assignment(w)
-            })
-            .take(3)
-            .collect();
-        words == ["gh", "pr", "create"]
-    })
+    split
+        .lines()
+        .map(|segment| {
+            segment
+                .split_whitespace()
+                .skip_while(|w| {
+                    WRAPPERS.contains(w)
+                        || w.starts_with(|c: char| c.is_ascii_digit())
+                        || is_assignment(w)
+                })
+                .map(str::to_owned)
+                .collect()
+        })
+        .collect()
 }
 
 /// `NAME=value`, where NAME is a shell variable name.
@@ -591,6 +607,181 @@ fn is_assignment(word: &str) -> bool {
                 && !name.starts_with(|c: char| c.is_ascii_digit())
         }
         None => false,
+    }
+}
+
+/// Where a `gh pr create` ran, and the head and repo it was given.
+/// Read from the command by `pr_create_args`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrCreateArgs {
+    /// The folder `gh pr create` ran in.
+    pub dir: PathBuf,
+    /// The value of `--head`, without an `owner:` part. None: gh took the
+    /// folder's current branch.
+    pub head: Option<String>,
+    /// The value of `--repo`: `owner/name` or `host/owner/name`. None: gh
+    /// took the repo of the folder's git remote.
+    pub repo: Option<String>,
+}
+
+/// Read where a shell command ran `gh pr create`, and with which head and
+/// repo. `cwd` is the folder of the hook. `home` expands `~`.
+///
+/// The `gh pr create` segment follows the rules of `is_pr_create`. The folder
+/// is the target of the last `cd` before it, each `cd` taken from the folder
+/// before it. None, so the caller gives up, when there is no such segment or
+/// more than one, when the command uses `pushd`, `popd` or `git -C`, or when
+/// the folder, head or repo holds `$`, a backtick or a quote it cannot read.
+pub fn pr_create_args(command: &str, cwd: &Path, home: Option<&Path>) -> Option<PrCreateArgs> {
+    let mut dir = cwd.to_path_buf();
+    let mut found: Option<(Option<String>, Option<String>)> = None;
+    for words in command_segments(command) {
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        match words.as_slice() {
+            ["pushd" | "popd", ..] => return None,
+            ["git", rest @ ..] if rest.contains(&"-C") => return None,
+            ["gh", "pr", "create", flags @ ..] => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(create_flags(flags)?);
+            }
+            ["cd", rest @ ..] if found.is_none() => {
+                let [target] = rest else { return None };
+                let target = plain_word(target)?;
+                dir = if target == "~" {
+                    home?.to_path_buf()
+                } else if let Some(rest) = target.strip_prefix("~/") {
+                    home?.join(rest)
+                } else if target.starts_with(['-', '~']) {
+                    return None;
+                } else {
+                    dir.join(target)
+                };
+            }
+            _ => {}
+        }
+    }
+    let (head, repo) = found?;
+    Some(PrCreateArgs { dir, head, repo })
+}
+
+/// The `--head` and `--repo` values of `gh pr create`'s flags.
+fn create_flags(words: &[&str]) -> Option<(Option<String>, Option<String>)> {
+    let mut head = None;
+    let mut repo = None;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        let (key, inline) = match word.split_once('=') {
+            Some((key, value)) if key.starts_with("--") => (key, Some(value)),
+            _ => (*word, None),
+        };
+        let slot = match key {
+            "--head" | "-H" => &mut head,
+            "--repo" | "-R" => &mut repo,
+            _ => continue,
+        };
+        let value = match inline {
+            Some(value) => value,
+            None => words.next()?,
+        };
+        *slot = Some(plain_word(value)?);
+    }
+    // `owner:branch` names a branch of a fork. The query wants the branch.
+    let head = head.map(|h| match h.rsplit_once(':') {
+        Some((_, branch)) => branch.to_owned(),
+        None => h,
+    });
+    if head.as_deref() == Some("") {
+        return None;
+    }
+    if let Some(repo) = &repo {
+        let parts: Vec<&str> = repo.split('/').collect();
+        if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+    }
+    Some((head, repo))
+}
+
+/// A shell word without its quotes. None when it holds `$`, a backtick, a
+/// backslash or a quote inside: what the shell does with it is not plain.
+fn plain_word(word: &str) -> Option<String> {
+    let inner = ["'", "\""]
+        .iter()
+        .find_map(|q| word.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(word);
+    let plain = !inner.is_empty() && !inner.contains(['$', '`', '\\', '"', '\'']);
+    plain.then(|| inner.to_owned())
+}
+
+/// How long before the hook a PR may have been made to count as the new one.
+pub const NEW_PR_WINDOW_SECS: i64 = 120;
+/// How far in the future a PR's `createdAt` may be, for clock skew.
+pub const NEW_PR_SKEW_SECS: i64 = 10;
+
+/// GraphQL query for the open PRs of one branch. Variables: `owner`, `name`,
+/// `head`. `--jq .data.repository.pullRequests.nodes` gives what
+/// `pick_new_pr` reads. It reads the repo directly: GitHub search, which
+/// `gh pr list --author` uses, can lag behind a PR made a second ago.
+pub const HEAD_PRS_QUERY: &str = "query($owner: String!, $name: String!, $head: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(headRefName: $head, states: OPEN, last: 5) {
+      nodes { number url createdAt headRefName viewerDidAuthor }
+    }
+  }
+}";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeadPr {
+    number: u64,
+    url: String,
+    created_at: String,
+    head_ref_name: String,
+    viewer_did_author: bool,
+}
+
+/// The PR a `gh pr create` made, when its output had no URL. `answer` is
+/// the `HEAD_PRS_QUERY` answer, `head` the `--head` value if there was one,
+/// `now` Unix seconds. It keeps the open PRs you wrote on that head, made in
+/// the last `NEW_PR_WINDOW_SECS`, and returns the PR only when exactly one is
+/// left. Otherwise it says why.
+pub fn pick_new_pr(answer: &str, head: Option<&str>, now: i64) -> Result<Pr, String> {
+    let prs: Vec<HeadPr> = serde_json::from_str(answer)
+        .map_err(|_| format!("cannot read gh's answer: {}", answer.trim()))?;
+    let mine: Vec<&HeadPr> = prs
+        .iter()
+        .filter(|p| p.viewer_did_author && head.is_none_or(|h| p.head_ref_name == h))
+        .collect();
+    if mine.is_empty() {
+        return Err("no open PR of yours on this branch".into());
+    }
+    let new: Vec<&HeadPr> = mine
+        .iter()
+        .copied()
+        .filter(|p| {
+            chrono::DateTime::parse_from_rfc3339(&p.created_at).is_ok_and(|t| {
+                let age = now - t.timestamp();
+                (-NEW_PR_SKEW_SECS..=NEW_PR_WINDOW_SECS).contains(&age)
+            })
+        })
+        .collect();
+    let numbers = |prs: &[&HeadPr]| {
+        prs.iter()
+            .map(|p| format!("#{} ({})", p.number, p.created_at))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match new.as_slice() {
+        [] => Err(format!(
+            "too old, not made in the last {NEW_PR_WINDOW_SECS}s: {}",
+            numbers(&mine)
+        )),
+        [one] => parse_pr_url(&one.url)
+            .filter(|p| p.number == one.number)
+            .ok_or_else(|| format!("cannot read the URL {}", one.url)),
+        several => Err(format!("several new PRs: {}", numbers(several))),
     }
 }
 
@@ -1453,6 +1644,202 @@ mod tests {
         assert!(!is_pr_create(
             "python3 - <<'EOF'\nprint('gh pr create')\nEOF"
         ));
+    }
+
+    fn args(command: &str) -> Option<PrCreateArgs> {
+        pr_create_args(
+            command,
+            Path::new("/work/repo"),
+            Some(Path::new("/home/me")),
+        )
+    }
+
+    fn want(dir: &str, head: Option<&str>, repo: Option<&str>) -> Option<PrCreateArgs> {
+        Some(PrCreateArgs {
+            dir: PathBuf::from(dir),
+            head: head.map(str::to_owned),
+            repo: repo.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn pr_create_args_reads_each_flag_form() {
+        let t = "gh pr create --title X --body-file f";
+        assert_eq!(args(t), want("/work/repo", None, None));
+        assert_eq!(
+            args(&format!("{t} --head t21-fix")),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args(&format!("{t} --head=t21-fix")),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args(&format!("{t} -H t21-fix")),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args(&format!("{t} --head fernlight:t21-fix")),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args(&format!("{t} --head 't21-fix'")),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args(&format!("{t} --repo o/r")),
+            want("/work/repo", None, Some("o/r"))
+        );
+        assert_eq!(
+            args(&format!("{t} --repo=o/r -H x")),
+            want("/work/repo", Some("x"), Some("o/r"))
+        );
+        assert_eq!(
+            args(&format!("{t} -R ghe.example.com/o/r")),
+            want("/work/repo", None, Some("ghe.example.com/o/r"))
+        );
+        // A flag with no value, or a repo gh would not read as owner/name.
+        assert_eq!(args(&format!("{t} --head")), None);
+        assert_eq!(args(&format!("{t} -R https://github.com/o/r")), None);
+    }
+
+    #[test]
+    fn pr_create_args_follows_cd() {
+        let create = "gh pr create --fill 2>&1 | tail -1";
+        assert_eq!(
+            args(&format!("cd /src/wt && {create}")),
+            want("/src/wt", None, None)
+        );
+        assert_eq!(
+            args(&format!("cd ../wt && {create}")),
+            want("/work/repo/../wt", None, None)
+        );
+        assert_eq!(
+            args(&format!("cd ~/code/wt && {create}")),
+            want("/home/me/code/wt", None, None)
+        );
+        assert_eq!(
+            args(&format!("cd ~ && {create}")),
+            want("/home/me", None, None)
+        );
+        assert_eq!(
+            args(&format!("cd \"/src/wt\" && {create}")),
+            want("/src/wt", None, None)
+        );
+        // Two cd: the second is relative to the first.
+        assert_eq!(
+            args(&format!("cd /src && cd wt && git push && {create}")),
+            want("/src/wt", None, None)
+        );
+        // A cd after gh pr create does not count.
+        assert_eq!(
+            args(&format!("{create}; cd /elsewhere")),
+            want("/work/repo", None, None)
+        );
+        // No HOME: a path with ~ cannot be read.
+        assert_eq!(
+            pr_create_args(&format!("cd ~/wt && {create}"), Path::new("/w"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn pr_create_args_gives_up_on_what_it_cannot_read() {
+        for command in [
+            "gh pr create --fill --head $BRANCH",
+            "gh pr create --fill --head \"$(git branch --show-current)\"",
+            "gh pr create --fill --head `git branch --show-current`",
+            "cd $WT && gh pr create --fill",
+            "gh pr create --fill --repo $REPO",
+            "gh pr create --fill; gh pr create --fill --head other",
+            "pushd /src/wt && gh pr create --fill",
+            "git -C /src/wt push && gh pr create --fill",
+            "cd - && gh pr create --fill",
+            "echo \"gh pr create\"",
+            "gh pr view 12",
+        ] {
+            assert_eq!(args(command), None, "{command}");
+        }
+    }
+
+    const NOW: i64 = 1_766_500_000; // 2025-12-23T14:26:40Z
+
+    fn node(number: u64, created: i64, head: &str, mine: bool) -> serde_json::Value {
+        let created = chrono::DateTime::from_timestamp(created, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        serde_json::json!({
+            "number": number,
+            "url": format!("https://github.com/o/r/pull/{number}"),
+            "createdAt": created,
+            "headRefName": head,
+            "viewerDidAuthor": mine,
+        })
+    }
+
+    fn pick(nodes: &[serde_json::Value], head: Option<&str>) -> Result<u64, String> {
+        let answer = serde_json::to_string(nodes).unwrap();
+        pick_new_pr(&answer, head, NOW).map(|p| p.number)
+    }
+
+    #[test]
+    fn pick_new_pr_takes_the_one_new_pr() {
+        assert_eq!(
+            pick(&[node(212, NOW - 3, "fix", true)], Some("fix")),
+            Ok(212)
+        );
+        // No --head: the query already asked for the folder's branch.
+        assert_eq!(pick(&[node(212, NOW - 3, "fix", true)], None), Ok(212));
+        // Just inside the window, at both ends.
+        assert_eq!(pick(&[node(212, NOW - 120, "fix", true)], None), Ok(212));
+        assert_eq!(pick(&[node(212, NOW + 10, "fix", true)], None), Ok(212));
+        // An old PR of another branch does not count.
+        assert_eq!(
+            pick(
+                &[
+                    node(9, NOW - 900, "fix", true),
+                    node(212, NOW - 3, "fix", true)
+                ],
+                None
+            ),
+            Ok(212)
+        );
+        let url = pick_new_pr(
+            &serde_json::to_string(&[node(212, NOW, "fix", true)]).unwrap(),
+            None,
+            NOW,
+        )
+        .unwrap()
+        .url;
+        assert_eq!(url, "https://github.com/o/r/pull/212");
+    }
+
+    #[test]
+    fn pick_new_pr_says_why_it_found_nothing() {
+        let why = |nodes: &[serde_json::Value], head| pick(nodes, head).unwrap_err();
+        assert!(why(&[], None).contains("no open PR of yours"));
+        assert!(why(&[node(212, NOW, "fix", false)], None).contains("no open PR of yours"));
+        assert!(why(&[node(212, NOW, "other", true)], Some("fix")).contains("no open PR of yours"));
+        assert!(why(&[node(212, NOW - 600, "fix", true)], None).contains("too old"));
+        assert!(why(&[node(212, NOW + 11, "fix", true)], None).contains("too old"));
+        let several = why(
+            &[node(212, NOW - 5, "fix", true), node(213, NOW, "fix", true)],
+            None,
+        );
+        assert!(
+            several.contains("several") && several.contains("#212") && several.contains("#213")
+        );
+        assert!(
+            pick_new_pr("not json", None, NOW)
+                .unwrap_err()
+                .contains("cannot read")
+        );
+        assert!(
+            pick_new_pr("null", None, NOW)
+                .unwrap_err()
+                .contains("cannot read")
+        );
     }
 
     #[test]

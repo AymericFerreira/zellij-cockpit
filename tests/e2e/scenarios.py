@@ -1398,6 +1398,159 @@ def pr_tag_saved_before_rename(w: World) -> None:
     )
 
 
+# What gh 2.106 prints last after `gh pr create`: the end of a hint, no URL.
+GH_HINT = "  gh pr view --web\n"
+
+
+def head_prs(w: World, prs: list[tuple[int, str, int, str, bool]]) -> None:
+    """What the fake gh says about the open PRs of a branch: (number, repo,
+    age in seconds, head, mine) for each."""
+    nodes = [
+        {
+            "number": number,
+            "url": pr_url(repo, number),
+            "createdAt": (
+                datetime.now(timezone.utc) - timedelta(seconds=age)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "headRefName": head,
+            "viewerDidAuthor": mine,
+        }
+        for number, repo, age, head, mine in prs
+    ]
+    tmp = w.gh_dir / ".head-prs.json"
+    tmp.write_text(json.dumps(nodes))
+    tmp.replace(w.gh_dir / "head-prs.json")
+
+
+def head_calls(w: World) -> list[str]:
+    """The fake gh log lines of the query for one branch's PRs."""
+    log = w.gh_dir / "calls.log"
+    lines = log.read_text().splitlines() if log.exists() else []
+    return [l for l in lines if " api graphql head=" in l]
+
+
+def pr_log(w: World) -> str:
+    path = w.cache / "zellij-cockpit" / "pr.log"
+    return path.read_text() if path.exists() else ""
+
+
+def tail_command(folder: Path, title: str, head: str = "") -> str:
+    """The shape most real runs have: cd, then gh pr create, cut by tail."""
+    head = f" --head {head}" if head else ""
+    return (
+        f'cd {folder} && gh pr create --title "{title}" --body-file /tmp/body.md'
+        f"{head} 2>&1 | tail -1"
+    )
+
+
+@scenario
+def pr_tag_without_url(w: World) -> None:
+    """`gh pr create` whose URL was cut from the output still tags the pane."""
+    office(w)
+    w.start()
+    folder = w.repo("ashgrove-docs")
+    head_prs(w, [(212, "ashgrove-docs", 2, "t21-docs", True)])
+    w.pr_answer(212, ci="PENDING")
+    tag(
+        w,
+        GUIDE,
+        "ashgrove-docs",
+        212,
+        command=tail_command(folder, GUIDE),
+        stdout=GH_HINT,
+    )
+    w.wait(
+        lambda: w.pane(GUIDE)["title"] == f"#212 CI… · {GUIDE}", 15, "the CI… badge"
+    )
+    calls = head_calls(w)
+    check(len(calls) == 1, f"want one head query, got: {calls}")
+    check(
+        f"head={{branch}} in {folder} ->" in calls[0],
+        f"the query did not run in {folder} with head {{branch}}: {calls[0]}",
+    )
+    check(
+        f"no PR URL, found {pr_url('ashgrove-docs', 212)}" in pr_log(w),
+        f"pr.log does not say what it found:\n{pr_log(w)}",
+    )
+
+    # With --head, the query asks for that branch.
+    folder = w.repo("driftnote-cli")
+    head_prs(w, [(57, "driftnote-cli", 1, "t21-fix", True)])
+    w.pr_answer(57, ci="PENDING")
+    tag(
+        w,
+        ENV,
+        "driftnote-cli",
+        57,
+        command=tail_command(folder, ENV, head="t21-fix"),
+        stdout=GH_HINT,
+    )
+    # The watcher runs already: it would check #57 only on its next round.
+    check_now(w)
+    w.wait(lambda: w.pane(ENV)["title"] == f"#57 CI… · {ENV}", 15, "the #57 tag")
+    calls = head_calls(w)
+    check(
+        len(calls) == 2 and f"head=t21-fix in {folder} ->" in calls[1],
+        f"the second query did not ask for head t21-fix in {folder}: {calls}",
+    )
+
+
+@scenario
+def pr_no_tag_without_url(w: World) -> None:
+    """Without a URL, a PR that is old, not mine or not alone tags nothing."""
+    office(w)
+    w.start()
+    folder = w.repo("ashgrove-docs")
+    tags = w.cache / "zellij-cockpit" / "prs"
+    cases = [
+        ("old", [(212, "ashgrove-docs", 600, "t21-docs", True)], "too old"),
+        (
+            "two",
+            [
+                (212, "ashgrove-docs", 5, "t21-docs", True),
+                (213, "ashgrove-docs", 2, "t21-docs", True),
+            ],
+            "several new PRs",
+        ),
+        (
+            "not mine",
+            [(212, "ashgrove-docs", 2, "t21-docs", False)],
+            "no open PR of yours",
+        ),
+        (
+            "failed",
+            [(212, "ashgrove-docs", 2, "t21-docs", True)],
+            "the command failed",
+        ),
+    ]
+    for name, prs, reason in cases:
+        head_prs(w, prs)
+        before = len(head_calls(w))
+        tag(
+            w,
+            GUIDE,
+            "ashgrove-docs",
+            212,
+            command=tail_command(folder, GUIDE),
+            stdout=GH_HINT,
+            event="PostToolUseFailure" if name == "failed" else "PostToolUse",
+        )
+        last = pr_log(w).strip().splitlines()[-1:] or [""]
+        check(
+            f"no PR URL, gave up: {reason}" in last[0],
+            f"{name}: pr.log does not end with {reason!r}:\n{pr_log(w)}",
+        )
+        files = list(tags.glob("*.json")) if tags.exists() else []
+        check(files == [], f"{name}: a tag file appeared: {files}")
+        check(
+            w.pane(GUIDE)["title"] == GUIDE,
+            f"{name}: the pane shows {w.pane(GUIDE)['title']!r}",
+        )
+        calls = len(head_calls(w)) - before
+        want = 0 if name == "failed" else 1
+        check(calls == want, f"{name}: {calls} head queries, want {want}")
+
+
 def waited(w: World, call: str) -> bool:
     """True once the guard made a `call` wait, with the rename-wait file or
     with ZC_E2E_LIST_PANES_WAIT."""
