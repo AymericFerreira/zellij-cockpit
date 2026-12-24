@@ -561,25 +561,262 @@ fn is_executable(meta: &fs::Metadata) -> bool {
 /// So `echo "gh pr create"`, `grep 'gh pr create'` or a sentence in a commit
 /// message do not count.
 pub fn is_pr_create(command: &str) -> bool {
+    command_segments(command).iter().any(|words| {
+        words
+            .iter()
+            .map(String::as_str)
+            .take(3)
+            .eq(["gh", "pr", "create"])
+    })
+}
+
+/// The words of each simple command in `command`, from its command word on.
+/// Splits at `;`, `&`, `|`, `(`, `)`, `{`, `}` and new lines, and skips
+/// leading `VAR=value` assignments and wrappers such as `env` or `timeout 60`.
+/// Words are split at white space: quotes are not read.
+fn command_segments(command: &str) -> Vec<Vec<String>> {
+    // A backslash before a new line continues the same command.
+    let joined = command.replace("\\\n", " ");
+    let split = joined.replace([';', '&', '|', '(', ')', '{', '}'], "\n");
+    split
+        .lines()
+        .map(|segment| from_command_word(segment.split_whitespace().map(str::to_owned)))
+        .collect()
+}
+
+/// A simple command of `quoted_segments`: its words, and how many `(` it
+/// sits in. Words in `( )` or `$( )` run in a subshell.
+struct Segment {
+    words: Vec<String>,
+    depth: usize,
+}
+
+/// Like `command_segments`, but a quote holds its text together: white
+/// space, `;`, `(` and the other splitters inside quotes do not split.
+/// Words keep their quotes and backslashes. `>&` and `&>` stay in their
+/// redirect word, as in `2>&1`. A heredoc body, the lines after `<<WORD`
+/// up to the line `WORD`, is text, not commands: it is left out. A `#` that
+/// starts a word starts a comment, up to the end of the line.
+///
+/// A `$( )` inside double quotes stays in its word, read with the shell's
+/// rules: its own quotes, heredocs and comments. Claude Code writes
+/// `--body "$(cat <<'EOF' ... EOF\n)"`, and the body may hold quotes.
+/// None when a quote or a `$(` is not closed.
+fn quoted_segments(command: &str) -> Option<Vec<Segment>> {
+    /// What the text inside a word is: in single quotes, in double quotes,
+    /// or in a `$( )` (or a `( )` within it) inside double quotes.
+    #[derive(Clone, Copy, PartialEq)]
+    enum In {
+        Single,
+        Double,
+        Command,
+    }
+    let chars: Vec<char> = command.chars().collect();
+    let mut segments = Vec::new();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut nest: Vec<In> = Vec::new();
+    let mut depth = 0usize;
+    // Heredocs opened on this line: (end word, `<<-` allows leading tabs).
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    let end_word = |word: &mut String, words: &mut Vec<String>| {
+        if !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        let at = nest.last().copied();
+        if c == '\\' && at != Some(In::Single) {
+            match chars.get(i) {
+                // A backslash before a new line continues the same command.
+                Some('\n') => {}
+                Some(&next) => {
+                    word.push(c);
+                    word.push(next);
+                }
+                None => word.push(c),
+            }
+            i += 1;
+            continue;
+        }
+        match at {
+            Some(In::Single) => {
+                word.push(c);
+                if c == '\'' {
+                    nest.pop();
+                }
+                continue;
+            }
+            Some(In::Double) => {
+                word.push(c);
+                if c == '"' {
+                    nest.pop();
+                } else if c == '$' && chars.get(i) == Some(&'(') {
+                    word.push('(');
+                    i += 1;
+                    nest.push(In::Command);
+                }
+                continue;
+            }
+            Some(In::Command) => {
+                match c {
+                    '\'' => nest.push(In::Single),
+                    '"' => nest.push(In::Double),
+                    '(' => nest.push(In::Command),
+                    ')' => {
+                        nest.pop();
+                    }
+                    '#' if word.ends_with(|w: char| w.is_whitespace() || w == '(') => {
+                        skip_line(&chars, &mut i);
+                        continue;
+                    }
+                    '<' if chars.get(i) == Some(&'<') && chars.get(i + 1) == Some(&'<') => {
+                        word.push_str("<<");
+                        i += 2;
+                    }
+                    '<' if chars.get(i) == Some(&'<') => {
+                        i += 1;
+                        heredocs.push(heredoc_end(&chars, &mut i));
+                        continue;
+                    }
+                    '\n' => skip_heredocs(&chars, &mut i, &mut heredocs),
+                    _ => {}
+                }
+                word.push(c);
+                continue;
+            }
+            None => {}
+        }
+        match c {
+            '\'' => {
+                nest.push(In::Single);
+                word.push(c);
+            }
+            '"' => {
+                nest.push(In::Double);
+                word.push(c);
+            }
+            '#' if word.is_empty() => skip_line(&chars, &mut i),
+            // `<<<` is a here-string, not a heredoc.
+            '<' if chars.get(i) == Some(&'<') && chars.get(i + 1) == Some(&'<') => {
+                word.push_str("<<<");
+                i += 2;
+            }
+            '<' if chars.get(i) == Some(&'<') => {
+                end_word(&mut word, &mut words);
+                i += 1;
+                heredocs.push(heredoc_end(&chars, &mut i));
+            }
+            '&' if word.ends_with(['>', '<']) || chars.get(i) == Some(&'>') => word.push(c),
+            '\n' | ';' | '&' | '|' | '(' | ')' | '{' | '}' => {
+                end_word(&mut word, &mut words);
+                segments.push(Segment {
+                    words: from_command_word(std::mem::take(&mut words)),
+                    depth,
+                });
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    '\n' => skip_heredocs(&chars, &mut i, &mut heredocs),
+                    _ => {}
+                }
+            }
+            c if c.is_whitespace() => end_word(&mut word, &mut words),
+            c => word.push(c),
+        }
+    }
+    if !nest.is_empty() {
+        return None;
+    }
+    end_word(&mut word, &mut words);
+    segments.push(Segment {
+        words: from_command_word(words),
+        depth,
+    });
+    Some(segments)
+}
+
+/// Move `i` to the end of its line, before the new line.
+fn skip_line(chars: &[char], i: &mut usize) {
+    while *i < chars.len() && chars[*i] != '\n' {
+        *i += 1;
+    }
+}
+
+/// Read the end word of a heredoc, with `i` just after `<<`. Returns the
+/// word without its quotes, and true for `<<-`, which allows leading tabs.
+fn heredoc_end(chars: &[char], i: &mut usize) -> (String, bool) {
+    let tabs = chars.get(*i) == Some(&'-');
+    if tabs {
+        *i += 1;
+    }
+    while matches!(chars.get(*i), Some(' ' | '\t')) {
+        *i += 1;
+    }
+    let mut end = String::new();
+    while let Some(&d) = chars.get(*i) {
+        if d.is_whitespace() || ";&|()<>".contains(d) {
+            break;
+        }
+        if !matches!(d, '\'' | '"' | '\\') {
+            end.push(d);
+        }
+        *i += 1;
+    }
+    (end, tabs)
+}
+
+/// With `i` just after a new line, skip the body of each heredoc opened on
+/// the line before, up to its end line.
+fn skip_heredocs(chars: &[char], i: &mut usize, heredocs: &mut Vec<(String, bool)>) {
+    for (end, tabs) in std::mem::take(heredocs) {
+        while *i < chars.len() {
+            let start = *i;
+            skip_line(chars, i);
+            let line: String = chars[start..*i].iter().collect();
+            *i = (*i + 1).min(chars.len());
+            let line = if tabs {
+                line.trim_start_matches('\t')
+            } else {
+                &line
+            };
+            if line == end {
+                break;
+            }
+        }
+    }
+}
+
+/// A redirect word such as `2>/dev/null`, `>/dev/null`, `2>&1` or
+/// `&>/dev/null`. Returns Some(true) when the target is the next word, as in
+/// `2> /dev/null`.
+fn redirect(word: &str) -> Option<bool> {
+    let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    let rest = rest.strip_prefix('&').unwrap_or(rest);
+    if !rest.starts_with(['>', '<']) {
+        return None;
+    }
+    Some(rest.chars().all(|c| matches!(c, '>' | '<' | '&')))
+}
+
+/// The words from the command word on: skips leading `VAR=value`
+/// assignments and wrappers such as `env` or `timeout 60`.
+fn from_command_word(words: impl IntoIterator<Item = String>) -> Vec<String> {
     const WRAPPERS: &[&str] = &[
         "env", "command", "exec", "nohup", "time", "timeout", "sudo", "if", "elif", "while",
         "until", "then", "do", "else", "!",
     ];
-    // A backslash before a new line continues the same command.
-    let joined = command.replace("\\\n", " ");
-    let split = joined.replace([';', '&', '|', '(', ')', '{', '}'], "\n");
-    split.lines().any(|segment| {
-        let words: Vec<&str> = segment
-            .split_whitespace()
-            .skip_while(|w| {
-                WRAPPERS.contains(w)
-                    || w.starts_with(|c: char| c.is_ascii_digit())
-                    || is_assignment(w)
-            })
-            .take(3)
-            .collect();
-        words == ["gh", "pr", "create"]
-    })
+    words
+        .into_iter()
+        .skip_while(|w| {
+            WRAPPERS.contains(&w.as_str())
+                || w.starts_with(|c: char| c.is_ascii_digit())
+                || is_assignment(w)
+        })
+        .collect()
 }
 
 /// `NAME=value`, where NAME is a shell variable name.
@@ -591,6 +828,211 @@ fn is_assignment(word: &str) -> bool {
                 && !name.starts_with(|c: char| c.is_ascii_digit())
         }
         None => false,
+    }
+}
+
+/// Where a `gh pr create` ran, and the head and repo it was given.
+/// Read from the command by `pr_create_args`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrCreateArgs {
+    /// The folder `gh pr create` ran in.
+    pub dir: PathBuf,
+    /// The value of `--head`, without an `owner:` part. None: gh took the
+    /// folder's current branch.
+    pub head: Option<String>,
+    /// The value of `--repo`: `owner/name` or `host/owner/name`. None: gh
+    /// took the repo of the folder's git remote.
+    pub repo: Option<String>,
+}
+
+/// Read where a shell command ran `gh pr create`, and with which head and
+/// repo. `cwd` is the folder of the hook. `home` expands `~`.
+///
+/// The `gh pr create` segment follows the rules of `is_pr_create`, but a
+/// quote holds its text together, so a title such as `"feat(pr): x"` does
+/// not cut the flags after it. The folder
+/// is the target of the last `cd` before it, each `cd` taken from the folder
+/// before it. None, so the caller gives up, when there is no such segment or
+/// more than one, when a quote is not closed, when the command uses `pushd`,
+/// `popd` or `git -C`, when a `cd` before it runs in a subshell, or when the
+/// folder, head or repo holds `$`, a backtick or a quote it cannot read.
+/// A heredoc body is left out, so its lines count as text.
+/// `URL="$(gh pr create --fill | tail -1)"` gives None too: the command
+/// sits in a quoted `$( )`, which this does not read.
+pub fn pr_create_args(command: &str, cwd: &Path, home: Option<&Path>) -> Option<PrCreateArgs> {
+    let mut dir = cwd.to_path_buf();
+    let mut found: Option<(Option<String>, Option<String>)> = None;
+    for segment in quoted_segments(command)? {
+        let words: Vec<&str> = segment.words.iter().map(String::as_str).collect();
+        // A `cd` in a subshell, as in `(cd other && make)`, does not move
+        // the shell that runs `gh pr create`. Give up rather than guess.
+        if found.is_none() && segment.depth > 0 && words.first() == Some(&"cd") {
+            return None;
+        }
+        match words.as_slice() {
+            ["pushd" | "popd", ..] => return None,
+            ["git", rest @ ..] if rest.contains(&"-C") => return None,
+            ["gh", "pr", "create", flags @ ..] => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(create_flags(flags)?);
+            }
+            ["cd", rest @ ..] if found.is_none() => {
+                // Leave out redirects such as `2>/dev/null`, and their target.
+                let mut kept = Vec::new();
+                let mut rest = rest.iter();
+                while let Some(word) = rest.next() {
+                    match redirect(word) {
+                        Some(true) => {
+                            rest.next();
+                        }
+                        Some(false) => {}
+                        None => kept.push(*word),
+                    }
+                }
+                let [target] = kept.as_slice() else {
+                    return None;
+                };
+                let target = plain_word(target)?;
+                dir = if target == "~" {
+                    home?.to_path_buf()
+                } else if let Some(rest) = target.strip_prefix("~/") {
+                    home?.join(rest)
+                } else if target.starts_with(['-', '~']) {
+                    return None;
+                } else {
+                    dir.join(target)
+                };
+            }
+            _ => {}
+        }
+    }
+    let (head, repo) = found?;
+    Some(PrCreateArgs { dir, head, repo })
+}
+
+/// The `--head` and `--repo` values of `gh pr create`'s flags.
+fn create_flags(words: &[&str]) -> Option<(Option<String>, Option<String>)> {
+    let mut head = None;
+    let mut repo = None;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        let (key, inline) = match word.split_once('=') {
+            Some((key, value)) if key.starts_with("--") => (key, Some(value)),
+            // A value joined to a short flag: `-Hbranch`, `-Rowner/repo`.
+            _ if (word.starts_with("-H") || word.starts_with("-R")) && word.len() > 2 => {
+                let (key, value) = word.split_at(2);
+                (key, Some(value))
+            }
+            _ => (*word, None),
+        };
+        let slot = match key {
+            "--head" | "-H" => &mut head,
+            "--repo" | "-R" => &mut repo,
+            _ => continue,
+        };
+        let value = match inline {
+            Some(value) => value,
+            None => words.next()?,
+        };
+        *slot = Some(plain_word(value)?);
+    }
+    // `owner:branch` names a branch of a fork. The query wants the branch.
+    let head = head.map(|h| match h.rsplit_once(':') {
+        Some((_, branch)) => branch.to_owned(),
+        None => h,
+    });
+    if head.as_deref() == Some("") {
+        return None;
+    }
+    if let Some(repo) = &repo {
+        let parts: Vec<&str> = repo.split('/').collect();
+        if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+    }
+    Some((head, repo))
+}
+
+/// A shell word without its quotes. None when it holds `$`, a backtick, a
+/// backslash or a quote inside: what the shell does with it is not plain.
+fn plain_word(word: &str) -> Option<String> {
+    let inner = ["'", "\""]
+        .iter()
+        .find_map(|q| word.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(word);
+    let plain = !inner.is_empty() && !inner.contains(['$', '`', '\\', '"', '\'']);
+    plain.then(|| inner.to_owned())
+}
+
+/// How long before the hook a PR may have been made to count as the new one.
+pub const NEW_PR_WINDOW_SECS: i64 = 120;
+/// How far in the future a PR's `createdAt` may be, for clock skew.
+pub const NEW_PR_SKEW_SECS: i64 = 10;
+
+/// GraphQL query for the open PRs of one branch. Variables: `owner`, `name`,
+/// `head`. `--jq .data.repository.pullRequests.nodes` gives what
+/// `pick_new_pr` reads. It reads the repo directly: GitHub search, which
+/// `gh pr list --author` uses, can lag behind a PR made a second ago.
+pub const HEAD_PRS_QUERY: &str = "query($owner: String!, $name: String!, $head: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(headRefName: $head, states: OPEN, last: 5) {
+      nodes { number url createdAt headRefName viewerDidAuthor }
+    }
+  }
+}";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeadPr {
+    number: u64,
+    url: String,
+    created_at: String,
+    head_ref_name: String,
+    viewer_did_author: bool,
+}
+
+/// The PR a `gh pr create` made, when its output had no URL. `answer` is
+/// the `HEAD_PRS_QUERY` answer, `head` the `--head` value if there was one,
+/// `now` Unix seconds. It keeps the open PRs you wrote on that head, made in
+/// the last `NEW_PR_WINDOW_SECS`, and returns the PR only when exactly one is
+/// left. Otherwise it says why.
+pub fn pick_new_pr(answer: &str, head: Option<&str>, now: i64) -> Result<Pr, String> {
+    let prs: Vec<HeadPr> = serde_json::from_str(answer)
+        .map_err(|_| format!("cannot read gh's answer: {}", answer.trim()))?;
+    let mine: Vec<&HeadPr> = prs
+        .iter()
+        .filter(|p| p.viewer_did_author && head.is_none_or(|h| p.head_ref_name == h))
+        .collect();
+    if mine.is_empty() {
+        return Err("no open PR of yours on this branch".into());
+    }
+    let new: Vec<&HeadPr> = mine
+        .iter()
+        .copied()
+        .filter(|p| {
+            chrono::DateTime::parse_from_rfc3339(&p.created_at).is_ok_and(|t| {
+                let age = now - t.timestamp();
+                (-NEW_PR_SKEW_SECS..=NEW_PR_WINDOW_SECS).contains(&age)
+            })
+        })
+        .collect();
+    let numbers = |prs: &[&HeadPr]| {
+        prs.iter()
+            .map(|p| format!("#{} ({})", p.number, p.created_at))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match new.as_slice() {
+        [] => Err(format!(
+            "too old, not made in the last {NEW_PR_WINDOW_SECS}s: {}",
+            numbers(&mine)
+        )),
+        [one] => parse_pr_url(&one.url)
+            .filter(|p| p.number == one.number)
+            .ok_or_else(|| format!("cannot read the URL {}", one.url)),
+        several => Err(format!("several new PRs: {}", numbers(several))),
     }
 }
 
@@ -1453,6 +1895,317 @@ mod tests {
         assert!(!is_pr_create(
             "python3 - <<'EOF'\nprint('gh pr create')\nEOF"
         ));
+    }
+
+    fn args(command: &str) -> Option<PrCreateArgs> {
+        pr_create_args(
+            command,
+            Path::new("/work/repo"),
+            Some(Path::new("/home/me")),
+        )
+    }
+
+    fn want(dir: &str, head: Option<&str>, repo: Option<&str>) -> Option<PrCreateArgs> {
+        Some(PrCreateArgs {
+            dir: PathBuf::from(dir),
+            head: head.map(str::to_owned),
+            repo: repo.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn pr_create_args_reads_each_flag_form() {
+        let t = "gh pr create --title X --body-file f";
+        assert_eq!(args(t), want("/work/repo", None, None));
+        assert_eq!(
+            args(&format!("{t} --head t21-fix")),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args(&format!("{t} --head=t21-fix")),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args(&format!("{t} -H t21-fix")),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args(&format!("{t} --head fernlight:t21-fix")),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args(&format!("{t} --head 't21-fix'")),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args(&format!("{t} --repo o/r")),
+            want("/work/repo", None, Some("o/r"))
+        );
+        assert_eq!(
+            args(&format!("{t} --repo=o/r -H x")),
+            want("/work/repo", Some("x"), Some("o/r"))
+        );
+        assert_eq!(
+            args(&format!("{t} -R ghe.example.com/o/r")),
+            want("/work/repo", None, Some("ghe.example.com/o/r"))
+        );
+        // Quotes hold a title or body together: what is in them does not
+        // cut the flags after them.
+        assert_eq!(
+            args("gh pr create --title \"feat(pr): tag; the pane\" --body-file f --head t21-fix"),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args("gh pr create --title 'fix(bar): a | b' --repo o/r 2>&1 | tail -1"),
+            want("/work/repo", None, Some("o/r"))
+        );
+        assert_eq!(
+            args(
+                "cd /src/wt && gh pr create --title \"x\" --body \"$(cat <<'EOF'\n\
+                 ## Summary (short)\nIt's done; see #12.\nEOF\n)\" --head t21-fix 2>&1 | tail -1"
+            ),
+            want("/src/wt", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args("gh pr create --title \"a \\\"quoted\\\" (word)\" -H t21-fix"),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        // A value joined to a short flag.
+        assert_eq!(
+            args(&format!("{t} -Ht21-fix -Ro/r")),
+            want("/work/repo", Some("t21-fix"), Some("o/r"))
+        );
+        // A flag with no value, or a repo gh would not read as owner/name.
+        assert_eq!(args(&format!("{t} --head")), None);
+        assert_eq!(args(&format!("{t} -R https://github.com/o/r")), None);
+    }
+
+    #[test]
+    fn pr_create_args_follows_cd() {
+        let create = "gh pr create --fill 2>&1 | tail -1";
+        assert_eq!(
+            args(&format!("cd /src/wt && {create}")),
+            want("/src/wt", None, None)
+        );
+        assert_eq!(
+            args(&format!("cd ../wt && {create}")),
+            want("/work/repo/../wt", None, None)
+        );
+        assert_eq!(
+            args(&format!("cd ~/code/wt && {create}")),
+            want("/home/me/code/wt", None, None)
+        );
+        assert_eq!(
+            args(&format!("cd ~ && {create}")),
+            want("/home/me", None, None)
+        );
+        assert_eq!(
+            args(&format!("cd \"/src/wt\" && {create}")),
+            want("/src/wt", None, None)
+        );
+        // Two cd: the second is relative to the first.
+        assert_eq!(
+            args(&format!("cd /src && cd wt && git push && {create}")),
+            want("/src/wt", None, None)
+        );
+        // A cd after gh pr create does not count.
+        assert_eq!(
+            args(&format!("{create}; cd /elsewhere")),
+            want("/work/repo", None, None)
+        );
+        // Redirects after the cd target do not count as a second word.
+        for redirect in [
+            "2>/dev/null",
+            ">/dev/null",
+            "2>&1",
+            "&>/dev/null",
+            "2> /dev/null",
+        ] {
+            assert_eq!(
+                args(&format!("cd /src/wt {redirect} && {create}")),
+                want("/src/wt", None, None),
+                "{redirect}"
+            );
+        }
+        // No HOME: a path with ~ cannot be read.
+        assert_eq!(
+            pr_create_args(&format!("cd ~/wt && {create}"), Path::new("/w"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn pr_create_args_skips_heredoc_bodies() {
+        let body = |opener: &str, lines: &str, end: &str| {
+            format!(
+                "cd /src/wt && cat > /tmp/b.md {opener}\n{lines}\n{end}\n\
+                 gh pr create --title x --body-file /tmp/b.md --head t21-fix | tail -1"
+            )
+        };
+        let found = want("/src/wt", Some("t21-fix"), None);
+        // An apostrophe, a cd line and a gh pr create line in the body.
+        let lines = "It's done.\ncd /elsewhere\ngh pr create --head other\n(cd x)";
+        assert_eq!(args(&body("<<'EOF'", lines, "EOF")), found);
+        assert_eq!(args(&body("<<EOF", lines, "EOF")), found);
+        assert_eq!(args(&body("<<\"EOF\"", lines, "EOF")), found);
+        assert_eq!(args(&body("<< 'EOF'", lines, "EOF")), found);
+        // With <<-, the end line may start with tabs.
+        assert_eq!(args(&body("<<-EOF", lines, "\t\tEOF")), found);
+        // Without -, a line with tabs is not the end: all that follows is body.
+        assert_eq!(args(&body("<<EOF", lines, "\tEOF")), None);
+        // <<< is a here-string: the next lines are commands.
+        assert_eq!(
+            args("cat <<< 'hi' >/dev/null\ncd /src/wt\ngh pr create --fill"),
+            want("/src/wt", None, None)
+        );
+        assert_eq!(
+            args("cat <<< \"It's\"\ngh pr create --fill -H t"),
+            want("/work/repo", Some("t"), None)
+        );
+    }
+
+    #[test]
+    fn pr_create_args_skips_heredocs_in_a_quoted_body() {
+        // The shape Claude Code writes, with --head after the body.
+        let create = |lines: &str| {
+            format!(
+                "cd /src/wt && gh pr create --title \"feat(pr): x\" --body \"$(cat <<'EOF'\n\
+                 ## Summary\n{lines}\nEOF\n)\" --head t21-fix 2>&1 | tail -1"
+            )
+        };
+        let found = want("/src/wt", Some("t21-fix"), None);
+        assert_eq!(args(&create("Show \"it's cut\" in the log")), found);
+        assert_eq!(args(&create("Rename \"a (b)\" now; then (c")), found);
+        assert_eq!(
+            args(&create("cd /elsewhere\ngh pr create --head other")),
+            found
+        );
+        // An unquoted heredoc end word, and a comment inside the $( ).
+        assert_eq!(
+            args("gh pr create --body \"$(cat <<EOF # it's the body\nIt's \"x\"\nEOF\n)\" -R o/r"),
+            want("/work/repo", None, Some("o/r"))
+        );
+        // A $( ) that never closes.
+        assert_eq!(
+            args("gh pr create --body \"$(cat <<'EOF'\nx\nEOF\n\" --head b"),
+            None
+        );
+    }
+
+    #[test]
+    fn pr_create_args_skips_comments() {
+        assert_eq!(
+            args("# Don't push again\ncd /src/wt && gh pr create --fill -H b # it's done"),
+            want("/src/wt", Some("b"), None)
+        );
+        // A # inside a word is not a comment.
+        assert_eq!(
+            args("gh pr create --title fix#12 --head b"),
+            want("/work/repo", Some("b"), None)
+        );
+    }
+
+    #[test]
+    fn pr_create_args_gives_up_on_what_it_cannot_read() {
+        for command in [
+            "gh pr create --fill --head $BRANCH",
+            "gh pr create --fill --head \"$(git branch --show-current)\"",
+            "gh pr create --fill --head `git branch --show-current`",
+            "cd $WT && gh pr create --fill",
+            "gh pr create --fill --repo $REPO",
+            "gh pr create --fill; gh pr create --fill --head other",
+            "pushd /src/wt && gh pr create --fill",
+            "git -C /src/wt push && gh pr create --fill",
+            "cd - && gh pr create --fill",
+            "gh pr create --title \"not closed --head x",
+            "(cd other && make) && gh pr create --fill",
+            "X=$(cd other && pwd) && gh pr create --fill",
+            "URL=\"$(gh pr create --fill | tail -1)\"",
+            "echo \"gh pr create\"",
+            "gh pr view 12",
+        ] {
+            assert_eq!(args(command), None, "{command}");
+        }
+    }
+
+    const NOW: i64 = 1_766_500_000; // 2025-12-23T14:26:40Z
+
+    fn node(number: u64, created: i64, head: &str, mine: bool) -> serde_json::Value {
+        let created = chrono::DateTime::from_timestamp(created, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        serde_json::json!({
+            "number": number,
+            "url": format!("https://github.com/o/r/pull/{number}"),
+            "createdAt": created,
+            "headRefName": head,
+            "viewerDidAuthor": mine,
+        })
+    }
+
+    fn pick(nodes: &[serde_json::Value], head: Option<&str>) -> Result<u64, String> {
+        let answer = serde_json::to_string(nodes).unwrap();
+        pick_new_pr(&answer, head, NOW).map(|p| p.number)
+    }
+
+    #[test]
+    fn pick_new_pr_takes_the_one_new_pr() {
+        assert_eq!(
+            pick(&[node(212, NOW - 3, "fix", true)], Some("fix")),
+            Ok(212)
+        );
+        // No --head: the query already asked for the folder's branch.
+        assert_eq!(pick(&[node(212, NOW - 3, "fix", true)], None), Ok(212));
+        // Just inside the window, at both ends.
+        assert_eq!(pick(&[node(212, NOW - 120, "fix", true)], None), Ok(212));
+        assert_eq!(pick(&[node(212, NOW + 10, "fix", true)], None), Ok(212));
+        // An old PR of the same branch does not count.
+        assert_eq!(
+            pick(
+                &[
+                    node(9, NOW - 900, "fix", true),
+                    node(212, NOW - 3, "fix", true)
+                ],
+                None
+            ),
+            Ok(212)
+        );
+        let url = pick_new_pr(
+            &serde_json::to_string(&[node(212, NOW, "fix", true)]).unwrap(),
+            None,
+            NOW,
+        )
+        .unwrap()
+        .url;
+        assert_eq!(url, "https://github.com/o/r/pull/212");
+    }
+
+    #[test]
+    fn pick_new_pr_says_why_it_found_nothing() {
+        let why = |nodes: &[serde_json::Value], head| pick(nodes, head).unwrap_err();
+        assert!(why(&[], None).contains("no open PR of yours"));
+        assert!(why(&[node(212, NOW, "fix", false)], None).contains("no open PR of yours"));
+        assert!(why(&[node(212, NOW, "other", true)], Some("fix")).contains("no open PR of yours"));
+        assert!(why(&[node(212, NOW - 600, "fix", true)], None).contains("too old"));
+        assert!(why(&[node(212, NOW + 11, "fix", true)], None).contains("too old"));
+        let several = why(
+            &[node(212, NOW - 5, "fix", true), node(213, NOW, "fix", true)],
+            None,
+        );
+        assert!(
+            several.contains("several") && several.contains("#212") && several.contains("#213")
+        );
+        assert!(
+            pick_new_pr("not json", None, NOW)
+                .unwrap_err()
+                .contains("cannot read")
+        );
+        assert!(
+            pick_new_pr("null", None, NOW)
+                .unwrap_err()
+                .contains("cannot read")
+        );
     }
 
     #[test]

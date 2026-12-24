@@ -169,16 +169,38 @@ def office(w: World) -> None:
     )
 
 
-def tag(w: World, title: str, repo: str, number: int) -> None:
+def tag(
+    w: World,
+    title: str,
+    repo: str,
+    number: int,
+    *,
+    command: str | None = None,
+    stdout: str | None = None,
+    cwd: str | None = None,
+    event: str = "PostToolUse",
+) -> None:
     """What the PostToolUse hook does after `gh pr create` in a pane: run
-    `cockpit-pr opened` with the hook JSON, in the pane's environment."""
+    `cockpit-pr opened` with the hook JSON, in the pane's environment.
+
+    By default the command is a plain `gh pr create` and its output is the
+    PR URL. With `event="PostToolUseFailure"`, the output goes to `error`,
+    as Claude Code sends it for a command that failed."""
     pane = w.pane(title)
-    hook = {
-        "hook_event_name": "PostToolUse",
+    if command is None:
+        command = f'gh pr create --title "{title}" --body "..."'
+    if stdout is None:
+        stdout = pr_url(repo, number) + "\n"
+    hook: dict = {
+        "hook_event_name": event,
         "tool_name": "Bash",
-        "tool_input": {"command": f'gh pr create --title "{title}" --body "..."'},
-        "tool_response": {"stdout": pr_url(repo, number) + "\n", "stderr": ""},
+        "cwd": cwd if cwd is not None else str(w.home),
+        "tool_input": {"command": command},
     }
+    if event == "PostToolUseFailure":
+        hook["error"] = stdout
+    else:
+        hook["tool_response"] = {"stdout": stdout, "stderr": ""}
     out = w.run(
         ["cockpit-pr", "opened"],
         input=json.dumps(hook),
