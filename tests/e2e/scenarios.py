@@ -124,6 +124,40 @@ def tree_groups_by_repo(w: World) -> None:
 
 
 @scenario
+def deleted_folder_made_again(w: World) -> None:
+    """A repo folder removed and made again: its agents still group under
+    the repo. Linux gives their folder as "... (deleted)"."""
+    office(w)
+    w.start()
+    w.wait_screen("5 agents · 1 needs you")
+    shutil.rmtree(w.code / "copperfox-api")
+    w.repo("copperfox-api")
+    # zellij reads the folder from /proc, so it gets the suffix.
+    w.wait(
+        lambda: any(
+            (p.get("pane_cwd") or "").endswith("copperfox-api (deleted)")
+            for p in w.agent_panes()
+        ),
+        10,
+        'zellij to give "copperfox-api (deleted)" as a pane folder',
+    )
+    tree = once(w)
+    check("(deleted)" not in tree, f"the tree shows the suffix:\n{tree}")
+    block = lines_between(tree, "─ copperfox-api", RETRY)
+    check(
+        re.search(r"─ copperfox-api  ~/code/copperfox-api", block[0]),
+        f"no repo line for copperfox-api:\n{tree}",
+    )
+    check(RATE in "\n".join(block), f"{RATE!r} is not under copperfox-api:\n{tree}")
+    w.wait(
+        lambda: "(deleted)" not in w.screen()
+        and re.search(r"─ copperfox-api  ~/code/copperfox-api", w.screen()),
+        10,
+        "the tree on screen to drop the suffix",
+    )
+
+
+@scenario
 def filter_panes(w: World) -> None:
     """`/` filters the panes as you type; Esc clears the filter."""
     office(w)
