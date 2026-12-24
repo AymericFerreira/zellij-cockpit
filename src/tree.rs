@@ -1336,7 +1336,10 @@ mod tests {
 
     #[test]
     fn live_cwd_drops_the_deleted_suffix() {
-        assert_eq!(live_cwd("/w/plan-board (deleted)", |_| false), "/w/plan-board");
+        assert_eq!(
+            live_cwd("/w/plan-board (deleted)", |_| false),
+            "/w/plan-board"
+        );
         assert_eq!(live_cwd("/w/plan-board", |_| false), "/w/plan-board");
         // A real folder with that name is kept.
         assert_eq!(
@@ -1344,7 +1347,10 @@ mod tests {
             "/w/x (deleted)"
         );
         // That folder, removed: only one suffix goes.
-        assert_eq!(live_cwd("/w/x (deleted) (deleted)", |_| false), "/w/x (deleted)");
+        assert_eq!(
+            live_cwd("/w/x (deleted) (deleted)", |_| false),
+            "/w/x (deleted)"
+        );
     }
 
     #[test]
