@@ -956,6 +956,95 @@ def open_ready_shortcut(w: World) -> None:
     w.wait(lambda: not popup(), 10, "the popup to close once the PR opened")
 
 
+def old_hook(state: str) -> dict:
+    """An attention hook, as the cockpits older than zellij 0.46 wrote it."""
+    return {
+        "type": "command",
+        "command": '[ -n "$ZELLIJ_PANE_ID" ] && command -v zellij >/dev/null 2>&1'
+        f' && ( zellij pipe --name "cockpit::attention::{state}::$ZELLIJ_PANE_ID"'
+        " >/dev/null 2>&1 & ) ; true",
+    }
+
+
+@scenario
+def setup_removes_old_attention_hooks(w: World) -> None:
+    """cockpit-setup shows the 3 old attention hooks as removals, writes
+    nothing on `n`, and removes only them on `y`, with a backup."""
+    hooks = json.loads((REPO / "assets" / "cockpit-hooks.json").read_text())["hooks"]
+    refresh = hooks["Stop"][0]["hooks"][0]
+    bash = hooks["PostToolUse"][0]
+    waiting = {
+        "type": "command",
+        "command": '[ -x "$HOME/Work/Ori/waiting.py" ] && "$HOME/Work/Ori/waiting.py" hook; true',
+    }
+    prompt = {"matcher": "permission_prompt|elicitation_dialog", "hooks": [waiting]}
+
+    def ask() -> dict:
+        return {"matcher": "AskUserQuestion", "hooks": [waiting]}
+
+    # The shape of a real settings.json, written in the style setup writes.
+    settings = {
+        "model": "opus",
+        "hooks": {
+            "UserPromptSubmit": [{"hooks": [old_hook("working"), waiting]}],
+            "Notification": [{"hooks": [old_hook("waiting")]}, prompt],
+            "Stop": [{"hooks": [old_hook("done"), waiting, refresh]}],
+            "SessionEnd": [{"hooks": [waiting]}],
+            "PreToolUse": [ask()],
+            "PostToolUse": [ask(), bash],
+            "PostToolUseFailure": [ask(), bash],
+        },
+        "theme": "dark",
+    }
+    path = w.home / ".claude" / "settings.json"
+    before = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+    path.write_text(before)
+    plugins = w.home / ".config" / "zellij" / "plugins"
+    plugins.mkdir(parents=True)
+    # What `just install` puts there. Setup writes nothing when one is missing.
+    for name in ["cockpit-tree", "cockpit-pr", "cockpit-helper", "cockpit-restart"]:
+        shutil.copy2(w.bin / name, plugins / name)
+    (plugins / "zellij-cockpit.wasm").write_bytes(b"")
+
+    question = "[y/N]"
+    code, out = w.run_pty(["cockpit-setup"], prompt=question, answer="n")
+    change = next((l for l in out.splitlines() if "settings.json:" in l), "")
+    for event in ["UserPromptSubmit", "Notification", "Stop"]:
+        want = f"remove the old {event} attention hook"
+        check(want in change, f"{want!r} is not in the change line {change!r}:\n{out}")
+    check("add the" not in change, f"setup adds a hook it should find: {change!r}")
+    for state in ["working", "waiting", "done"]:
+        line = "-" + " " * 12 + '"command": ' + json.dumps(old_hook(state)["command"])
+        check(line in out.splitlines(), f"the diff does not remove the {state} hook:\n{out}")
+    check("Remove them by hand" not in out, f"the old note is still there:\n{out}")
+    check(code == 1 and "Nothing was written." in out, f"`n` did not stop setup: exit {code}\n{out}")
+    check(path.read_text() == before, "settings.json changed after `n`")
+
+    code, out = w.run_pty(["cockpit-setup"], prompt=question, answer="y")
+    check(code == 0 and "Done." in out, f"setup failed on `y`: exit {code}\n{out}")
+    after = path.read_text()
+    check("cockpit::attention::" not in after, f"an old hook is left:\n{after}")
+    want = json.loads(before)
+    want["hooks"]["UserPromptSubmit"][0]["hooks"] = [waiting]
+    want["hooks"]["Notification"] = [prompt]
+    want["hooks"]["Stop"][0]["hooks"] = [waiting, refresh]
+    got = json.loads(after)
+    check(got == want, f"settings.json lost or changed more than the old hooks:\n{after}")
+    check(list(got) == list(want), f"the keys moved: {list(got)}")
+    check(list(got["hooks"]) == list(want["hooks"]), f"the events moved: {list(got['hooks'])}")
+    backups = sorted(path.parent.glob("settings.json.cockpit-backup-*"))
+    check(len(backups) == 1, f"backups: {backups}")
+    check(backups[0].read_text() == before, "the backup does not hold the old text")
+
+    out = w.run(["cockpit-setup", "--dry-run"])
+    check(out.returncode == 0, f"dry run failed: {out.stdout}{out.stderr}")
+    check(
+        "settings.json:" not in out.stdout and "Nothing to do" in out.stdout,
+        f"setup still finds something to do:\n{out.stdout}",
+    )
+    check(w.blocked() == [], f"the guard blocked: {w.blocked()}")
+
+
 def select_pr(w: World, title: str, url: str) -> None:
     """Select the PR row under the pane `title`. `y` copies the selected
     PR's link, so its footer shows that the PR row is the one selected."""
