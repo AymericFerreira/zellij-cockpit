@@ -584,58 +584,148 @@ fn command_segments(command: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// A simple command of `quoted_segments`: its words, and how many `(` it
+/// sits in. Words in `( )` or `$( )` run in a subshell.
+struct Segment {
+    words: Vec<String>,
+    depth: usize,
+}
+
 /// Like `command_segments`, but a quote holds its text together: white
 /// space, `;`, `(` and the other splitters inside quotes do not split.
-/// Words keep their quotes and backslashes. None when a quote is not closed.
-fn quoted_segments(command: &str) -> Option<Vec<Vec<String>>> {
+/// Words keep their quotes and backslashes. `>&` and `&>` stay in their
+/// redirect word, as in `2>&1`. A heredoc body, the lines after `<<WORD`
+/// up to the line `WORD`, is text, not commands: it is left out.
+/// None when a quote is not closed.
+fn quoted_segments(command: &str) -> Option<Vec<Segment>> {
+    let chars: Vec<char> = command.chars().collect();
     let mut segments = Vec::new();
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;
-    let mut chars = command.chars();
+    let mut depth = 0usize;
+    // Heredocs opened on this line: (end word, `<<-` allows leading tabs).
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
     let end_word = |word: &mut String, words: &mut Vec<String>| {
         if !word.is_empty() {
             words.push(std::mem::take(word));
         }
     };
-    while let Some(c) = chars.next() {
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
         if c == '\\' && quote != Some('\'') {
-            match chars.next() {
+            match chars.get(i) {
                 // A backslash before a new line continues the same command.
                 Some('\n') => {}
-                Some(next) => {
+                Some(&next) => {
                     word.push(c);
                     word.push(next);
                 }
                 None => word.push(c),
             }
+            i += 1;
             continue;
         }
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
-                word.push(c);
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
             }
-            None if c == '\'' || c == '"' => {
+            word.push(c);
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
                 quote = Some(c);
                 word.push(c);
             }
-            None if c == '\n' || ";&|(){}".contains(c) => {
-                end_word(&mut word, &mut words);
-                segments.push(from_command_word(std::mem::take(&mut words)));
+            // `<<<` is a here-string, not a heredoc.
+            '<' if chars.get(i) == Some(&'<') && chars.get(i + 1) == Some(&'<') => {
+                word.push_str("<<<");
+                i += 2;
             }
-            None if c.is_whitespace() => end_word(&mut word, &mut words),
-            None => word.push(c),
+            '<' if chars.get(i) == Some(&'<') => {
+                end_word(&mut word, &mut words);
+                i += 1;
+                let tabs = chars.get(i) == Some(&'-');
+                if tabs {
+                    i += 1;
+                }
+                while matches!(chars.get(i), Some(' ' | '\t')) {
+                    i += 1;
+                }
+                let mut end = String::new();
+                while let Some(&d) = chars.get(i) {
+                    if d.is_whitespace() || ";&|()<>".contains(d) {
+                        break;
+                    }
+                    if !matches!(d, '\'' | '"' | '\\') {
+                        end.push(d);
+                    }
+                    i += 1;
+                }
+                heredocs.push((end, tabs));
+            }
+            '&' if word.ends_with(['>', '<']) || chars.get(i) == Some(&'>') => word.push(c),
+            '\n' | ';' | '&' | '|' | '(' | ')' | '{' | '}' => {
+                end_word(&mut word, &mut words);
+                segments.push(Segment {
+                    words: from_command_word(std::mem::take(&mut words)),
+                    depth,
+                });
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                if c == '\n' {
+                    // Skip each body, up to its end line.
+                    for (end, tabs) in std::mem::take(&mut heredocs) {
+                        loop {
+                            let start = i;
+                            while i < chars.len() && chars[i] != '\n' {
+                                i += 1;
+                            }
+                            let line: String = chars[start..i].iter().collect();
+                            i = (i + 1).min(chars.len());
+                            let line = if tabs {
+                                line.trim_start_matches('\t')
+                            } else {
+                                &line
+                            };
+                            if line == end || i >= chars.len() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            c if c.is_whitespace() => end_word(&mut word, &mut words),
+            c => word.push(c),
         }
     }
     if quote.is_some() {
         return None;
     }
     end_word(&mut word, &mut words);
-    segments.push(from_command_word(words));
+    segments.push(Segment {
+        words: from_command_word(words),
+        depth,
+    });
     Some(segments)
+}
+
+/// A redirect word such as `2>/dev/null`, `>/dev/null`, `2>&1` or
+/// `&>/dev/null`. Returns Some(true) when the target is the next word, as in
+/// `2> /dev/null`.
+fn redirect(word: &str) -> Option<bool> {
+    let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    let rest = rest.strip_prefix('&').unwrap_or(rest);
+    if !rest.starts_with(['>', '<']) {
+        return None;
+    }
+    Some(rest.chars().all(|c| matches!(c, '>' | '<' | '&')))
 }
 
 /// The words from the command word on: skips leading `VAR=value`
@@ -690,13 +780,21 @@ pub struct PrCreateArgs {
 /// is the target of the last `cd` before it, each `cd` taken from the folder
 /// before it. None, so the caller gives up, when there is no such segment or
 /// more than one, when a quote is not closed, when the command uses `pushd`,
-/// `popd` or `git -C`, or when the folder, head or repo holds `$`, a
-/// backtick or a quote it cannot read.
+/// `popd` or `git -C`, when a `cd` before it runs in a subshell, or when the
+/// folder, head or repo holds `$`, a backtick or a quote it cannot read.
+/// A heredoc body is left out, so its lines count as text.
+/// `URL="$(gh pr create --fill | tail -1)"` gives None too: the command
+/// sits in a quoted `$( )`, which this does not read.
 pub fn pr_create_args(command: &str, cwd: &Path, home: Option<&Path>) -> Option<PrCreateArgs> {
     let mut dir = cwd.to_path_buf();
     let mut found: Option<(Option<String>, Option<String>)> = None;
-    for words in quoted_segments(command)? {
-        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    for segment in quoted_segments(command)? {
+        let words: Vec<&str> = segment.words.iter().map(String::as_str).collect();
+        // A `cd` in a subshell, as in `(cd other && make)`, does not move
+        // the shell that runs `gh pr create`. Give up rather than guess.
+        if found.is_none() && segment.depth > 0 && words.first() == Some(&"cd") {
+            return None;
+        }
         match words.as_slice() {
             ["pushd" | "popd", ..] => return None,
             ["git", rest @ ..] if rest.contains(&"-C") => return None,
@@ -707,7 +805,21 @@ pub fn pr_create_args(command: &str, cwd: &Path, home: Option<&Path>) -> Option<
                 found = Some(create_flags(flags)?);
             }
             ["cd", rest @ ..] if found.is_none() => {
-                let [target] = rest else { return None };
+                // Leave out redirects such as `2>/dev/null`, and their target.
+                let mut kept = Vec::new();
+                let mut rest = rest.iter();
+                while let Some(word) = rest.next() {
+                    match redirect(word) {
+                        Some(true) => {
+                            rest.next();
+                        }
+                        Some(false) => {}
+                        None => kept.push(*word),
+                    }
+                }
+                let [target] = kept.as_slice() else {
+                    return None;
+                };
                 let target = plain_word(target)?;
                 dir = if target == "~" {
                     home?.to_path_buf()
@@ -1817,10 +1929,54 @@ mod tests {
             args(&format!("{create}; cd /elsewhere")),
             want("/work/repo", None, None)
         );
+        // Redirects after the cd target do not count as a second word.
+        for redirect in [
+            "2>/dev/null",
+            ">/dev/null",
+            "2>&1",
+            "&>/dev/null",
+            "2> /dev/null",
+        ] {
+            assert_eq!(
+                args(&format!("cd /src/wt {redirect} && {create}")),
+                want("/src/wt", None, None),
+                "{redirect}"
+            );
+        }
         // No HOME: a path with ~ cannot be read.
         assert_eq!(
             pr_create_args(&format!("cd ~/wt && {create}"), Path::new("/w"), None),
             None
+        );
+    }
+
+    #[test]
+    fn pr_create_args_skips_heredoc_bodies() {
+        let body = |opener: &str, lines: &str, end: &str| {
+            format!(
+                "cd /src/wt && cat > /tmp/b.md {opener}\n{lines}\n{end}\n\
+                 gh pr create --title x --body-file /tmp/b.md --head t21-fix | tail -1"
+            )
+        };
+        let found = want("/src/wt", Some("t21-fix"), None);
+        // An apostrophe, a cd line and a gh pr create line in the body.
+        let lines = "It's done.\ncd /elsewhere\ngh pr create --head other\n(cd x)";
+        assert_eq!(args(&body("<<'EOF'", lines, "EOF")), found);
+        assert_eq!(args(&body("<<EOF", lines, "EOF")), found);
+        assert_eq!(args(&body("<<\"EOF\"", lines, "EOF")), found);
+        assert_eq!(args(&body("<< 'EOF'", lines, "EOF")), found);
+        // With <<-, the end line may start with tabs.
+        assert_eq!(args(&body("<<-EOF", lines, "\t\tEOF")), found);
+        // Without -, a line with tabs is not the end: all that follows is body.
+        assert_eq!(args(&body("<<EOF", lines, "\tEOF")), None);
+        // <<< is a here-string: the next lines are commands.
+        assert_eq!(
+            args("cat <<< 'hi' >/dev/null\ncd /src/wt\ngh pr create --fill"),
+            want("/src/wt", None, None)
+        );
+        assert_eq!(
+            args("cat <<< \"It's\"\ngh pr create --fill -H t"),
+            want("/work/repo", Some("t"), None)
         );
     }
 
@@ -1837,6 +1993,9 @@ mod tests {
             "git -C /src/wt push && gh pr create --fill",
             "cd - && gh pr create --fill",
             "gh pr create --title \"not closed --head x",
+            "(cd other && make) && gh pr create --fill",
+            "X=$(cd other && pwd) && gh pr create --fill",
+            "URL=\"$(gh pr create --fill | tail -1)\"",
             "echo \"gh pr create\"",
             "gh pr view 12",
         ] {

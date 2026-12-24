@@ -1499,11 +1499,11 @@ def pr_tag_without_url(w: World) -> None:
 
 @scenario
 def pr_no_tag_without_url(w: World) -> None:
-    """Without a URL, a PR that is old, not mine or not alone tags nothing."""
+    """Without a URL, a PR that is old, not mine, not alone or on another
+    pane tags nothing."""
     office(w)
     w.start()
     folder = w.repo("ashgrove-docs")
-    tags = w.cache / "zellij-cockpit" / "prs"
     cases = [
         ("old", [(212, "ashgrove-docs", 600, "t21-docs", True)], "too old"),
         (
@@ -1524,8 +1524,18 @@ def pr_no_tag_without_url(w: World) -> None:
             [(212, "ashgrove-docs", 2, "t21-docs", True)],
             "the command failed",
         ),
+        (
+            "taken",
+            [(212, "ashgrove-docs", 2, "t21-docs", True)],
+            f"{pr_url('ashgrove-docs', 212)} is already on pane",
+        ),
     ]
     for name, prs, reason in cases:
+        if name == "taken":
+            # Another pane holds #212 already, tagged from a URL.
+            w.pr_answer(212, ci="PENDING")
+            tag(w, ENV, "ashgrove-docs", 212)
+            w.wait(lambda: tag_of(w, ENV).exists(), 10, "the tag of the other pane")
         head_prs(w, prs)
         before = len(head_calls(w))
         tag(
@@ -1542,8 +1552,7 @@ def pr_no_tag_without_url(w: World) -> None:
             f"no PR URL, gave up: {reason}" in last[0],
             f"{name}: pr.log does not end with {reason!r}:\n{pr_log(w)}",
         )
-        files = list(tags.glob("*.json")) if tags.exists() else []
-        check(files == [], f"{name}: a tag file appeared: {files}")
+        check(not tag_of(w, GUIDE).exists(), f"{name}: the pane got a tag file")
         check(
             w.pane(GUIDE)["title"] == GUIDE,
             f"{name}: the pane shows {w.pane(GUIDE)['title']!r}",

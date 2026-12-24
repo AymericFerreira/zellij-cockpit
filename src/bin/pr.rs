@@ -239,6 +239,9 @@ fn new_pr_in(
         .as_deref()
         .map(|r| r.split('/').collect::<Vec<_>>())
     {
+        // Without --repo, `gh api` asks gh's default host, github.com. So a
+        // folder whose remote is on GitHub Enterprise finds nothing here,
+        // and the pane stays untagged, as before.
         None => {
             command.args(["-F", "owner={owner}", "-F", "name={repo}"]);
         }
