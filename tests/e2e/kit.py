@@ -22,7 +22,9 @@ import fcntl
 import getpass
 import json
 import os
+import pty
 import re
+import select
 import secrets
 import shutil
 import signal
@@ -791,6 +793,59 @@ class World:
             check=check,
             cwd=self.home,
         )
+
+    def run_pty(
+        self,
+        cmd: list[str],
+        *,
+        prompt: str,
+        answer: str,
+        timeout: float = 30,
+    ) -> tuple[int, str]:
+        """Run a command in a pseudo-terminal, a fake terminal, so it asks its
+        question. Answer `answer` once the output shows `prompt`. Returns the
+        exit code and all the output. NO_COLOR keeps the output plain."""
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            cmd,
+            env=self.env(NO_COLOR="1"),
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            cwd=self.home,
+            close_fds=True,
+        )
+        os.close(slave)
+        out = b""
+        answered = False
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise Failure(f"{cmd[0]} did not finish:\n{out.decode(errors='replace')}")
+                ready, _, _ = select.select([master], [], [], min(left, 0.2))
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:  # EIO: the command closed the terminal.
+                        chunk = b""
+                    if not chunk:
+                        break
+                    out += chunk
+                if not answered and prompt.encode() in out:
+                    os.write(master, f"{answer}\n".encode())
+                    answered = True
+            code = proc.wait(timeout=max(deadline - time.monotonic(), 1))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+        text = out.decode(errors="replace").replace("\r\n", "\n")
+        if not answered:
+            raise Failure(f"{cmd[0]} never asked {prompt!r}:\n{text}")
+        return code, text
 
     def tmux(self, *args: str) -> str:
         out = subprocess.run(

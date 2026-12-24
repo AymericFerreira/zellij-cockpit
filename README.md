@@ -1203,9 +1203,10 @@ zellij asks again once: focus the bar and press `y`.
 **Upgrading from a cockpit older than zellij 0.46?** Two old pieces are no longer used:
 
 - The attention hooks in `~/.claude/settings.json`: the ones that run `zellij pipe --name "cockpit::attention::..."` on `UserPromptSubmit`, `Notification` and `Stop`.
-  Remove them.
   They do no harm, but each one starts a `zellij` process for nothing.
-  `just setup` counts them, but leaves them for you to remove.
+  `cockpit-setup` offers to remove them.
+  It shows each removal in its diff, and backs up `settings.json` first.
+  It keeps the other hooks of the same group.
 - The line that sources `cockpit-shell.sh` in your `~/.zshrc` or `~/.bashrc`.
   `just install` deletes that file, so a line guarded with `[ -f ... ]` already does nothing.
   You can remove it.
