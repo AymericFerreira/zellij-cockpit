@@ -262,7 +262,12 @@ fn new_pr_in(
         .args(head_arg)
         .args(["--jq", ".data.repository.pullRequests.nodes"])
         .current_dir(&args.dir);
-    let answer = process::run_command(command, None, NEW_PR_TIMEOUT)?;
+    // The error starts with the whole command: keep the query out of the
+    // log, and keep the log to one line.
+    let answer = process::run_command(command, None, NEW_PR_TIMEOUT).map_err(|e| {
+        let e = e.replace(pr::HEAD_PRS_QUERY, "<query>");
+        e.split_whitespace().collect::<Vec<_>>().join(" ")
+    })?;
     let found = pr::pick_new_pr(&answer, args.head.as_deref(), now() as i64)?;
     if let Some(dir) = pr::tags_dir() {
         let other = tag_files(&dir)

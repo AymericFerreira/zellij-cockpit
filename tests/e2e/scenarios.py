@@ -1473,7 +1473,8 @@ def pr_tag_without_url(w: World) -> None:
         f"pr.log does not say what it found:\n{pr_log(w)}",
     )
 
-    # With --head, the query asks for that branch.
+    # With --head, the query asks for that branch, even after a title that
+    # holds ( and ).
     folder = w.repo("driftnote-cli")
     head_prs(w, [(57, "driftnote-cli", 1, "t21-fix", True)])
     w.pr_answer(57, ci="PENDING")
@@ -1482,7 +1483,8 @@ def pr_tag_without_url(w: World) -> None:
         ENV,
         "driftnote-cli",
         57,
-        command=tail_command(folder, ENV, head="t21-fix"),
+        # A title like this repo's own: the ( and : must not cut the flags.
+        command=tail_command(folder, f"feat(cli): {ENV}", head="t21-fix"),
         stdout=GH_HINT,
     )
     # The watcher runs already: it would check #57 only on its next round.

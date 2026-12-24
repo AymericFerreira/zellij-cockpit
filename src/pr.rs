@@ -575,25 +575,82 @@ pub fn is_pr_create(command: &str) -> bool {
 /// leading `VAR=value` assignments and wrappers such as `env` or `timeout 60`.
 /// Words are split at white space: quotes are not read.
 fn command_segments(command: &str) -> Vec<Vec<String>> {
-    const WRAPPERS: &[&str] = &[
-        "env", "command", "exec", "nohup", "time", "timeout", "sudo", "if", "elif", "while",
-        "until", "then", "do", "else", "!",
-    ];
     // A backslash before a new line continues the same command.
     let joined = command.replace("\\\n", " ");
     let split = joined.replace([';', '&', '|', '(', ')', '{', '}'], "\n");
     split
         .lines()
-        .map(|segment| {
-            segment
-                .split_whitespace()
-                .skip_while(|w| {
-                    WRAPPERS.contains(w)
-                        || w.starts_with(|c: char| c.is_ascii_digit())
-                        || is_assignment(w)
-                })
-                .map(str::to_owned)
-                .collect()
+        .map(|segment| from_command_word(segment.split_whitespace().map(str::to_owned)))
+        .collect()
+}
+
+/// Like `command_segments`, but a quote holds its text together: white
+/// space, `;`, `(` and the other splitters inside quotes do not split.
+/// Words keep their quotes and backslashes. None when a quote is not closed.
+fn quoted_segments(command: &str) -> Option<Vec<Vec<String>>> {
+    let mut segments = Vec::new();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut chars = command.chars();
+    let end_word = |word: &mut String, words: &mut Vec<String>| {
+        if !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+    };
+    while let Some(c) = chars.next() {
+        if c == '\\' && quote != Some('\'') {
+            match chars.next() {
+                // A backslash before a new line continues the same command.
+                Some('\n') => {}
+                Some(next) => {
+                    word.push(c);
+                    word.push(next);
+                }
+                None => word.push(c),
+            }
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                word.push(c);
+            }
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                word.push(c);
+            }
+            None if c == '\n' || ";&|(){}".contains(c) => {
+                end_word(&mut word, &mut words);
+                segments.push(from_command_word(std::mem::take(&mut words)));
+            }
+            None if c.is_whitespace() => end_word(&mut word, &mut words),
+            None => word.push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    end_word(&mut word, &mut words);
+    segments.push(from_command_word(words));
+    Some(segments)
+}
+
+/// The words from the command word on: skips leading `VAR=value`
+/// assignments and wrappers such as `env` or `timeout 60`.
+fn from_command_word(words: impl IntoIterator<Item = String>) -> Vec<String> {
+    const WRAPPERS: &[&str] = &[
+        "env", "command", "exec", "nohup", "time", "timeout", "sudo", "if", "elif", "while",
+        "until", "then", "do", "else", "!",
+    ];
+    words
+        .into_iter()
+        .skip_while(|w| {
+            WRAPPERS.contains(&w.as_str())
+                || w.starts_with(|c: char| c.is_ascii_digit())
+                || is_assignment(w)
         })
         .collect()
 }
@@ -627,15 +684,18 @@ pub struct PrCreateArgs {
 /// Read where a shell command ran `gh pr create`, and with which head and
 /// repo. `cwd` is the folder of the hook. `home` expands `~`.
 ///
-/// The `gh pr create` segment follows the rules of `is_pr_create`. The folder
+/// The `gh pr create` segment follows the rules of `is_pr_create`, but a
+/// quote holds its text together, so a title such as `"feat(pr): x"` does
+/// not cut the flags after it. The folder
 /// is the target of the last `cd` before it, each `cd` taken from the folder
 /// before it. None, so the caller gives up, when there is no such segment or
-/// more than one, when the command uses `pushd`, `popd` or `git -C`, or when
-/// the folder, head or repo holds `$`, a backtick or a quote it cannot read.
+/// more than one, when a quote is not closed, when the command uses `pushd`,
+/// `popd` or `git -C`, or when the folder, head or repo holds `$`, a
+/// backtick or a quote it cannot read.
 pub fn pr_create_args(command: &str, cwd: &Path, home: Option<&Path>) -> Option<PrCreateArgs> {
     let mut dir = cwd.to_path_buf();
     let mut found: Option<(Option<String>, Option<String>)> = None;
-    for words in command_segments(command) {
+    for words in quoted_segments(command)? {
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         match words.as_slice() {
             ["pushd" | "popd", ..] => return None,
@@ -1698,6 +1758,27 @@ mod tests {
             args(&format!("{t} -R ghe.example.com/o/r")),
             want("/work/repo", None, Some("ghe.example.com/o/r"))
         );
+        // Quotes hold a title or body together: what is in them does not
+        // cut the flags after them.
+        assert_eq!(
+            args("gh pr create --title \"feat(pr): tag; the pane\" --body-file f --head t21-fix"),
+            want("/work/repo", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args("gh pr create --title 'fix(bar): a | b' --repo o/r 2>&1 | tail -1"),
+            want("/work/repo", None, Some("o/r"))
+        );
+        assert_eq!(
+            args(
+                "cd /src/wt && gh pr create --title \"x\" --body \"$(cat <<'EOF'\n\
+                 ## Summary (short)\nIt's done; see #12.\nEOF\n)\" --head t21-fix 2>&1 | tail -1"
+            ),
+            want("/src/wt", Some("t21-fix"), None)
+        );
+        assert_eq!(
+            args("gh pr create --title \"a \\\"quoted\\\" (word)\" -H t21-fix"),
+            want("/work/repo", Some("t21-fix"), None)
+        );
         // A flag with no value, or a repo gh would not read as owner/name.
         assert_eq!(args(&format!("{t} --head")), None);
         assert_eq!(args(&format!("{t} -R https://github.com/o/r")), None);
@@ -1755,6 +1836,7 @@ mod tests {
             "pushd /src/wt && gh pr create --fill",
             "git -C /src/wt push && gh pr create --fill",
             "cd - && gh pr create --fill",
+            "gh pr create --title \"not closed --head x",
             "echo \"gh pr create\"",
             "gh pr view 12",
         ] {
@@ -1794,7 +1876,7 @@ mod tests {
         // Just inside the window, at both ends.
         assert_eq!(pick(&[node(212, NOW - 120, "fix", true)], None), Ok(212));
         assert_eq!(pick(&[node(212, NOW + 10, "fix", true)], None), Ok(212));
-        // An old PR of another branch does not count.
+        // An old PR of the same branch does not count.
         assert_eq!(
             pick(
                 &[
