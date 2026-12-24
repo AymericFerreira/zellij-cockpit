@@ -595,14 +595,27 @@ struct Segment {
 /// space, `;`, `(` and the other splitters inside quotes do not split.
 /// Words keep their quotes and backslashes. `>&` and `&>` stay in their
 /// redirect word, as in `2>&1`. A heredoc body, the lines after `<<WORD`
-/// up to the line `WORD`, is text, not commands: it is left out.
-/// None when a quote is not closed.
+/// up to the line `WORD`, is text, not commands: it is left out. A `#` that
+/// starts a word starts a comment, up to the end of the line.
+///
+/// A `$( )` inside double quotes stays in its word, read with the shell's
+/// rules: its own quotes, heredocs and comments. Claude Code writes
+/// `--body "$(cat <<'EOF' ... EOF\n)"`, and the body may hold quotes.
+/// None when a quote or a `$(` is not closed.
 fn quoted_segments(command: &str) -> Option<Vec<Segment>> {
+    /// What the text inside a word is: in single quotes, in double quotes,
+    /// or in a `$( )` (or a `( )` within it) inside double quotes.
+    #[derive(Clone, Copy, PartialEq)]
+    enum In {
+        Single,
+        Double,
+        Command,
+    }
     let chars: Vec<char> = command.chars().collect();
     let mut segments = Vec::new();
     let mut words = Vec::new();
     let mut word = String::new();
-    let mut quote = None;
+    let mut nest: Vec<In> = Vec::new();
     let mut depth = 0usize;
     // Heredocs opened on this line: (end word, `<<-` allows leading tabs).
     let mut heredocs: Vec<(String, bool)> = Vec::new();
@@ -615,7 +628,8 @@ fn quoted_segments(command: &str) -> Option<Vec<Segment>> {
     while i < chars.len() {
         let c = chars[i];
         i += 1;
-        if c == '\\' && quote != Some('\'') {
+        let at = nest.last().copied();
+        if c == '\\' && at != Some(In::Single) {
             match chars.get(i) {
                 // A backslash before a new line continues the same command.
                 Some('\n') => {}
@@ -628,18 +642,64 @@ fn quoted_segments(command: &str) -> Option<Vec<Segment>> {
             i += 1;
             continue;
         }
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
+        match at {
+            Some(In::Single) => {
+                word.push(c);
+                if c == '\'' {
+                    nest.pop();
+                }
+                continue;
             }
-            word.push(c);
-            continue;
+            Some(In::Double) => {
+                word.push(c);
+                if c == '"' {
+                    nest.pop();
+                } else if c == '$' && chars.get(i) == Some(&'(') {
+                    word.push('(');
+                    i += 1;
+                    nest.push(In::Command);
+                }
+                continue;
+            }
+            Some(In::Command) => {
+                match c {
+                    '\'' => nest.push(In::Single),
+                    '"' => nest.push(In::Double),
+                    '(' => nest.push(In::Command),
+                    ')' => {
+                        nest.pop();
+                    }
+                    '#' if word.ends_with(|w: char| w.is_whitespace() || w == '(') => {
+                        skip_line(&chars, &mut i);
+                        continue;
+                    }
+                    '<' if chars.get(i) == Some(&'<') && chars.get(i + 1) == Some(&'<') => {
+                        word.push_str("<<");
+                        i += 2;
+                    }
+                    '<' if chars.get(i) == Some(&'<') => {
+                        i += 1;
+                        heredocs.push(heredoc_end(&chars, &mut i));
+                        continue;
+                    }
+                    '\n' => skip_heredocs(&chars, &mut i, &mut heredocs),
+                    _ => {}
+                }
+                word.push(c);
+                continue;
+            }
+            None => {}
         }
         match c {
-            '\'' | '"' => {
-                quote = Some(c);
+            '\'' => {
+                nest.push(In::Single);
                 word.push(c);
             }
+            '"' => {
+                nest.push(In::Double);
+                word.push(c);
+            }
+            '#' if word.is_empty() => skip_line(&chars, &mut i),
             // `<<<` is a here-string, not a heredoc.
             '<' if chars.get(i) == Some(&'<') && chars.get(i + 1) == Some(&'<') => {
                 word.push_str("<<<");
@@ -648,24 +708,7 @@ fn quoted_segments(command: &str) -> Option<Vec<Segment>> {
             '<' if chars.get(i) == Some(&'<') => {
                 end_word(&mut word, &mut words);
                 i += 1;
-                let tabs = chars.get(i) == Some(&'-');
-                if tabs {
-                    i += 1;
-                }
-                while matches!(chars.get(i), Some(' ' | '\t')) {
-                    i += 1;
-                }
-                let mut end = String::new();
-                while let Some(&d) = chars.get(i) {
-                    if d.is_whitespace() || ";&|()<>".contains(d) {
-                        break;
-                    }
-                    if !matches!(d, '\'' | '"' | '\\') {
-                        end.push(d);
-                    }
-                    i += 1;
-                }
-                heredocs.push((end, tabs));
+                heredocs.push(heredoc_end(&chars, &mut i));
             }
             '&' if word.ends_with(['>', '<']) || chars.get(i) == Some(&'>') => word.push(c),
             '\n' | ';' | '&' | '|' | '(' | ')' | '{' | '}' => {
@@ -677,35 +720,15 @@ fn quoted_segments(command: &str) -> Option<Vec<Segment>> {
                 match c {
                     '(' => depth += 1,
                     ')' => depth = depth.saturating_sub(1),
+                    '\n' => skip_heredocs(&chars, &mut i, &mut heredocs),
                     _ => {}
-                }
-                if c == '\n' {
-                    // Skip each body, up to its end line.
-                    for (end, tabs) in std::mem::take(&mut heredocs) {
-                        loop {
-                            let start = i;
-                            while i < chars.len() && chars[i] != '\n' {
-                                i += 1;
-                            }
-                            let line: String = chars[start..i].iter().collect();
-                            i = (i + 1).min(chars.len());
-                            let line = if tabs {
-                                line.trim_start_matches('\t')
-                            } else {
-                                &line
-                            };
-                            if line == end || i >= chars.len() {
-                                break;
-                            }
-                        }
-                    }
                 }
             }
             c if c.is_whitespace() => end_word(&mut word, &mut words),
             c => word.push(c),
         }
     }
-    if quote.is_some() {
+    if !nest.is_empty() {
         return None;
     }
     end_word(&mut word, &mut words);
@@ -714,6 +737,57 @@ fn quoted_segments(command: &str) -> Option<Vec<Segment>> {
         depth,
     });
     Some(segments)
+}
+
+/// Move `i` to the end of its line, before the new line.
+fn skip_line(chars: &[char], i: &mut usize) {
+    while *i < chars.len() && chars[*i] != '\n' {
+        *i += 1;
+    }
+}
+
+/// Read the end word of a heredoc, with `i` just after `<<`. Returns the
+/// word without its quotes, and true for `<<-`, which allows leading tabs.
+fn heredoc_end(chars: &[char], i: &mut usize) -> (String, bool) {
+    let tabs = chars.get(*i) == Some(&'-');
+    if tabs {
+        *i += 1;
+    }
+    while matches!(chars.get(*i), Some(' ' | '\t')) {
+        *i += 1;
+    }
+    let mut end = String::new();
+    while let Some(&d) = chars.get(*i) {
+        if d.is_whitespace() || ";&|()<>".contains(d) {
+            break;
+        }
+        if !matches!(d, '\'' | '"' | '\\') {
+            end.push(d);
+        }
+        *i += 1;
+    }
+    (end, tabs)
+}
+
+/// With `i` just after a new line, skip the body of each heredoc opened on
+/// the line before, up to its end line.
+fn skip_heredocs(chars: &[char], i: &mut usize, heredocs: &mut Vec<(String, bool)>) {
+    for (end, tabs) in std::mem::take(heredocs) {
+        while *i < chars.len() {
+            let start = *i;
+            skip_line(chars, i);
+            let line: String = chars[start..*i].iter().collect();
+            *i = (*i + 1).min(chars.len());
+            let line = if tabs {
+                line.trim_start_matches('\t')
+            } else {
+                &line
+            };
+            if line == end {
+                break;
+            }
+        }
+    }
 }
 
 /// A redirect word such as `2>/dev/null`, `>/dev/null`, `2>&1` or
@@ -846,6 +920,11 @@ fn create_flags(words: &[&str]) -> Option<(Option<String>, Option<String>)> {
     while let Some(word) = words.next() {
         let (key, inline) = match word.split_once('=') {
             Some((key, value)) if key.starts_with("--") => (key, Some(value)),
+            // A value joined to a short flag: `-Hbranch`, `-Rowner/repo`.
+            _ if (word.starts_with("-H") || word.starts_with("-R")) && word.len() > 2 => {
+                let (key, value) = word.split_at(2);
+                (key, Some(value))
+            }
             _ => (*word, None),
         };
         let slot = match key {
@@ -1891,6 +1970,11 @@ mod tests {
             args("gh pr create --title \"a \\\"quoted\\\" (word)\" -H t21-fix"),
             want("/work/repo", Some("t21-fix"), None)
         );
+        // A value joined to a short flag.
+        assert_eq!(
+            args(&format!("{t} -Ht21-fix -Ro/r")),
+            want("/work/repo", Some("t21-fix"), Some("o/r"))
+        );
         // A flag with no value, or a repo gh would not read as owner/name.
         assert_eq!(args(&format!("{t} --head")), None);
         assert_eq!(args(&format!("{t} -R https://github.com/o/r")), None);
@@ -1977,6 +2061,47 @@ mod tests {
         assert_eq!(
             args("cat <<< \"It's\"\ngh pr create --fill -H t"),
             want("/work/repo", Some("t"), None)
+        );
+    }
+
+    #[test]
+    fn pr_create_args_skips_heredocs_in_a_quoted_body() {
+        // The shape Claude Code writes, with --head after the body.
+        let create = |lines: &str| {
+            format!(
+                "cd /src/wt && gh pr create --title \"feat(pr): x\" --body \"$(cat <<'EOF'\n\
+                 ## Summary\n{lines}\nEOF\n)\" --head t21-fix 2>&1 | tail -1"
+            )
+        };
+        let found = want("/src/wt", Some("t21-fix"), None);
+        assert_eq!(args(&create("Show \"it's cut\" in the log")), found);
+        assert_eq!(args(&create("Rename \"a (b)\" now; then (c")), found);
+        assert_eq!(
+            args(&create("cd /elsewhere\ngh pr create --head other")),
+            found
+        );
+        // An unquoted heredoc end word, and a comment inside the $( ).
+        assert_eq!(
+            args("gh pr create --body \"$(cat <<EOF # it's the body\nIt's \"x\"\nEOF\n)\" -R o/r"),
+            want("/work/repo", None, Some("o/r"))
+        );
+        // A $( ) that never closes.
+        assert_eq!(
+            args("gh pr create --body \"$(cat <<'EOF'\nx\nEOF\n\" --head b"),
+            None
+        );
+    }
+
+    #[test]
+    fn pr_create_args_skips_comments() {
+        assert_eq!(
+            args("# Don't push again\ncd /src/wt && gh pr create --fill -H b # it's done"),
+            want("/src/wt", Some("b"), None)
+        );
+        // A # inside a word is not a comment.
+        assert_eq!(
+            args("gh pr create --title fix#12 --head b"),
+            want("/work/repo", Some("b"), None)
         );
     }
 
