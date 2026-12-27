@@ -7,6 +7,7 @@
 //! `src/bin/tree.rs`.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use chrono::{Datelike, NaiveDate, TimeZone, Weekday};
 use serde_json::Value;
@@ -142,7 +143,9 @@ pub fn panes(session: &str, json: &Value, tags: &[PaneTag], now_ms: u64) -> Vec<
                 tab: p["tab_name"].as_str().unwrap_or("").to_owned(),
                 tab_position: p["tab_position"].as_u64().map(|t| t as u32),
                 title: one_line(&title),
-                cwd: p["pane_cwd"].as_str().unwrap_or("").to_owned(),
+                cwd: live_cwd(p["pane_cwd"].as_str().unwrap_or(""), |d| {
+                    Path::new(d).is_dir()
+                }),
                 app,
                 status,
                 text: one_line(attention["text"].as_str().unwrap_or("")),
@@ -154,6 +157,18 @@ pub fn panes(session: &str, json: &Value, tags: &[PaneTag], now_ms: u64) -> Vec<
             })
         })
         .collect()
+}
+
+/// The folder of a pane, without the " (deleted)" that Linux adds in
+/// `/proc/<pid>/cwd` once the folder of the process is removed. With it, a
+/// folder made again at the same path groups under its repo. A folder that
+/// exists with that name is kept as is. Only one suffix goes, so a removed
+/// folder named "x (deleted)" stays "x (deleted)".
+pub fn live_cwd(raw: &str, is_dir: impl Fn(&str) -> bool) -> String {
+    match raw.strip_suffix(" (deleted)") {
+        Some(live) if !is_dir(raw) => live.to_owned(),
+        _ => raw.to_owned(),
+    }
 }
 
 /// What else goes when the pane `p` of `list` closes. See `Closes`.
@@ -1317,6 +1332,38 @@ mod tests {
         assert_eq!(tilde("/home/me/code", None), "/home/me/code");
         assert_eq!(tilde("/home/me/code", Some("")), "/home/me/code");
         assert_eq!(tilde("/home/me/code", Some("/")), "/home/me/code");
+    }
+
+    #[test]
+    fn live_cwd_drops_the_deleted_suffix() {
+        assert_eq!(
+            live_cwd("/w/plan-board (deleted)", |_| false),
+            "/w/plan-board"
+        );
+        assert_eq!(live_cwd("/w/plan-board", |_| false), "/w/plan-board");
+        // A real folder with that name is kept.
+        assert_eq!(
+            live_cwd("/w/x (deleted)", |p| p == "/w/x (deleted)"),
+            "/w/x (deleted)"
+        );
+        // That folder, removed: only one suffix goes.
+        assert_eq!(
+            live_cwd("/w/x (deleted) (deleted)", |_| false),
+            "/w/x (deleted)"
+        );
+    }
+
+    #[test]
+    fn a_removed_folder_groups_with_its_repo() {
+        let list = json!([
+            pane_json(3, "/w/plan-board", "Idle", ""),
+            pane_json(4, "/w/plan-board (deleted)", "Idle", ""),
+        ]);
+        let repos = group(panes("s", &list, &[], NOW), |cwd| Some(cwd.to_owned()));
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].name, "plan-board");
+        let ids: Vec<u32> = repos[0].panes.iter().map(|p| p.id).collect();
+        assert_eq!(ids, [3, 4]);
     }
 
     fn pane_json(id: u32, cwd: &str, status: &str, text: &str) -> Value {
