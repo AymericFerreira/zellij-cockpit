@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.5.0](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.4.0...v1.5.0) (2026-12-27)
+
+
+### Features
+
+* **pr:** tag the pane when gh pr create printed no URL ([#79](https://github.com/AymericFerreira/zellij-cockpit/issues/79)) ([1814ca3](https://github.com/AymericFerreira/zellij-cockpit/commit/1814ca37def3d1bd8a1b15b6f575b74ceb3b6468))
+* **setup:** remove the old cockpit::attention hooks from settings.json ([#78](https://github.com/AymericFerreira/zellij-cockpit/issues/78)) ([9134096](https://github.com/AymericFerreira/zellij-cockpit/commit/9134096e710f91d70d8c121b06315acbf414425b))
+* **tree:** answer question forms, and add the question and answer commands ([#73](https://github.com/AymericFerreira/zellij-cockpit/issues/73)) ([3862c87](https://github.com/AymericFerreira/zellij-cockpit/commit/3862c878712e87030ef044e607540e38d197e987))
+* **tree:** show a background shell's title on the state line ([#75](https://github.com/AymericFerreira/zellij-cockpit/issues/75)) ([0b52155](https://github.com/AymericFerreira/zellij-cockpit/commit/0b52155c6553bcba17f44d8c333561c1cca225ba))
+* **tree:** show a status file on repo rows and on the bar ([#71](https://github.com/AymericFerreira/zellij-cockpit/issues/71)) ([9df875d](https://github.com/AymericFerreira/zellij-cockpit/commit/9df875da6f6431a1831e0db507b6f77961aac589))
+* **tree:** show every open PR of yours, also the ones without a pane ([#74](https://github.com/AymericFerreira/zellij-cockpit/issues/74)) ([288eb36](https://github.com/AymericFerreira/zellij-cockpit/commit/288eb3613c8e66c207c6e70bd053d80c9997c765))
+
+
+### Bug Fixes
+
+* **bar:** run one helper at a time, so a hung helper cannot pile up ([#76](https://github.com/AymericFerreira/zellij-cockpit/issues/76)) ([cdfd32f](https://github.com/AymericFerreira/zellij-cockpit/commit/cdfd32f54deb9d437210e792b09a1a0304294d65))
+* **tree:** group a pane whose folder was removed and made again under its repo ([#77](https://github.com/AymericFerreira/zellij-cockpit/issues/77)) ([09ad787](https://github.com/AymericFerreira/zellij-cockpit/commit/09ad78750d217b47326c2cd07b1ca6c8ab3874fd))
+
 ## [1.4.0](https://github.com/AymericFerreira/zellij-cockpit/compare/v1.3.1...v1.4.0) (2026-12-18)
 
 
