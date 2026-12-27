@@ -1,6 +1,8 @@
 //! Merging the cockpit hooks into Claude Code's `settings.json`.
 //!
-//! The merge only adds. It keeps every key, hook and setting, in their order
+//! The merge adds the cockpit hooks, and removes the old attention hooks: the ones
+//! that run `zellij pipe --name "cockpit::attention::..."`. zellij 0.46 does their job.
+//! It keeps every other key, hook and setting, in their order
 //! (serde_json is built with `preserve_order`).
 //! A cockpit hook counts as present when any group of its event already runs the same
 //! command, or another `cockpit-pr` command with the same verb, so a hand-made variant
@@ -15,7 +17,37 @@ pub struct HooksPlan {
     pub text: String,
     pub changes: Vec<String>,
     pub done: Vec<String>,
-    pub notes: Vec<String>,
+}
+
+/// The text of an old attention hook command.
+const OLD_HOOK: &str = "cockpit::attention::";
+
+/// Remove the old attention hooks. Only the old command goes: the other commands of its
+/// group stay, in order, with the group's matcher. A group left with no command goes,
+/// and an event left with no group goes too. Returns the event of each removed hook.
+fn remove_old_hooks(hooks: &mut Map<String, Value>) -> Vec<String> {
+    let mut removed = Vec::new();
+    hooks.retain(|event, groups| {
+        let Some(groups) = groups.as_array_mut() else {
+            return true;
+        };
+        let count = groups.len();
+        groups.retain_mut(|group| {
+            let Some(commands) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let before = commands.len();
+            commands.retain(|h| {
+                !h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains(OLD_HOOK))
+            });
+            removed.extend(std::iter::repeat_n(event.clone(), before - commands.len()));
+            before == commands.len() || !commands.is_empty()
+        });
+        groups.len() == count || !groups.is_empty()
+    });
+    removed
 }
 
 /// The `cockpit-pr` verb a hook command runs: "refresh" for
@@ -93,7 +125,12 @@ pub fn plan_hooks(text: &str, wanted: &Value) -> Result<HooksPlan, String> {
         return Err("its \"hooks\" is not a JSON object".to_string());
     };
 
-    let mut changed = false;
+    let removed = remove_old_hooks(hooks);
+    for event in &removed {
+        plan.changes
+            .push(format!("remove the old {event} attention hook"));
+    }
+    let mut changed = !removed.is_empty();
     for (event, wanted_groups) in wanted_hooks {
         let groups = hooks
             .entry(event.clone())
@@ -125,33 +162,6 @@ pub fn plan_hooks(text: &str, wanted: &Value) -> Result<HooksPlan, String> {
         }
     }
 
-    let old_hooks = original
-        .get("hooks")
-        .and_then(Value::as_object)
-        .map(|h| {
-            h.values()
-                .filter_map(Value::as_array)
-                .map(|groups| {
-                    commands(groups)
-                        .filter(|c| c.contains("cockpit::attention::"))
-                        .count()
-                })
-                .sum::<usize>()
-        })
-        .unwrap_or(0);
-    if old_hooks > 0 {
-        let (count, them) = if old_hooks == 1 {
-            ("1 old attention hook".to_string(), "it")
-        } else {
-            (format!("{old_hooks} old attention hooks"), "them")
-        };
-        plan.notes.push(format!(
-            "settings.json has {count} (zellij pipe \"cockpit::attention::...\"). \
-             zellij 0.46 does that job now. Kept {them}: no harm done, \
-             but each one starts a zellij process for nothing. Remove {them} by hand."
-        ));
-    }
-
     if changed {
         let newline = text.trim().is_empty() || text.ends_with('\n');
         plan.text = to_text(&root, &indent_of(text), newline);
@@ -160,7 +170,8 @@ pub fn plan_hooks(text: &str, wanted: &Value) -> Result<HooksPlan, String> {
     Ok(plan)
 }
 
-/// Check the new text: it parses, and holds the old settings with only hook groups added.
+/// Check the new text: it parses, and holds the old settings without the old attention
+/// hooks, with only hook groups added.
 fn verify(new_text: &str, original: &Value) -> Result<(), String> {
     let new: Value = serde_json::from_str(new_text)
         .map_err(|e| format!("the merged settings do not parse: {e}"))?;
@@ -183,7 +194,8 @@ fn verify(new_text: &str, original: &Value) -> Result<(), String> {
     {
         return fail();
     }
-    // Each old event keeps its groups first, in order.
+    // Each old event keeps its groups first, in order, without the old hooks.
+    // This check does not use remove_old_hooks, so a bug there cannot pass it.
     let empty = Map::new();
     let old_hooks = old_map
         .get("hooks")
@@ -193,17 +205,51 @@ fn verify(new_text: &str, original: &Value) -> Result<(), String> {
         return fail();
     };
     for (event, groups) in old_hooks {
-        let (Some(old_groups), Some(new_groups)) = (
-            groups.as_array(),
-            new_hooks.get(event).and_then(Value::as_array),
-        ) else {
+        let Some(old_groups) = groups.as_array() else {
             return fail();
         };
-        if new_groups.len() < old_groups.len() || new_groups[..old_groups.len()] != old_groups[..] {
+        let kept = kept_groups(old_groups);
+        let Some(new_groups) = new_hooks.get(event).and_then(Value::as_array) else {
+            // An event may go only when it had groups, and they all went.
+            if old_groups.is_empty() || !kept.is_empty() {
+                return fail();
+            }
+            continue;
+        };
+        if kept.is_empty() && !old_groups.is_empty() {
+            // The event went, and the merge added it again: its groups are all new.
+            continue;
+        }
+        if new_groups.len() < kept.len() || new_groups[..kept.len()] != kept[..] {
             return fail();
         }
     }
     Ok(())
+}
+
+/// The groups `verify` expects to find, in order: each old group with its old attention
+/// commands taken out. A group goes only when it had commands, and all of them were old.
+fn kept_groups(groups: &[Value]) -> Vec<Value> {
+    let is_old = |h: &Value| {
+        h.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c.contains(OLD_HOOK))
+    };
+    let mut kept = Vec::new();
+    for group in groups {
+        let Some(commands) = group.get("hooks").and_then(Value::as_array) else {
+            kept.push(group.clone());
+            continue;
+        };
+        let others: Vec<Value> = commands.iter().filter(|h| !is_old(h)).cloned().collect();
+        if others.is_empty() && !commands.is_empty() {
+            continue;
+        }
+        let mut group = group.clone();
+        group["hooks"] = Value::Array(others);
+        kept.push(group);
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -309,17 +355,212 @@ mod tests {
         assert_eq!(p.changes, ["add the PostToolUse hook: cockpit-pr opened"]);
     }
 
+    /// A hook command, as the old cockpits wrote it.
+    fn old(state: &str) -> String {
+        format!(
+            "[ -n \"$ZELLIJ_PANE_ID\" ] && command -v zellij >/dev/null 2>&1 && \
+             ( zellij pipe --name \"cockpit::attention::{state}::$ZELLIJ_PANE_ID\" \
+             >/dev/null 2>&1 & ) ; true"
+        )
+    }
+
+    fn command(c: &str) -> Value {
+        serde_json::json!({ "type": "command", "command": c })
+    }
+
     #[test]
-    fn old_attention_hooks_get_a_note() {
-        let text = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"zellij pipe --name \"cockpit::attention::done\""}]}]}}"#;
+    fn an_old_hook_alone_in_its_group_goes_with_its_group() {
+        let text = r#"{"hooks":{"Notification":[{"hooks":[{"type":"command","command":"zellij pipe --name \"cockpit::attention::waiting::$ZELLIJ_PANE_ID\""}]},{"matcher":"permission_prompt|elicitation_dialog","hooks":[{"type":"command","command":"waiting.py hook"}]}]}}"#;
         let p = plan(text);
         assert!(
-            p.notes[0].contains("has 1 old attention hook ("),
-            "{}",
-            p.notes[0]
+            p.changes
+                .contains(&"remove the old Notification attention hook".to_string()),
+            "{:?}",
+            p.changes
         );
-        // They are kept.
-        assert!(p.text.contains("cockpit::attention::done"));
+        let got: Value = serde_json::from_str(&p.text).unwrap();
+        assert_eq!(
+            got["hooks"]["Notification"],
+            serde_json::json!([{
+                "matcher": "permission_prompt|elicitation_dialog",
+                "hooks": [{ "type": "command", "command": "waiting.py hook" }]
+            }])
+        );
+        assert!(!p.text.contains("cockpit::attention::"));
+    }
+
+    #[test]
+    fn an_old_hook_that_shares_its_group_leaves_the_others() {
+        let w = wanted();
+        let refresh = w["hooks"]["Stop"][0]["hooks"][0].clone();
+        let settings = serde_json::json!({ "hooks": { "Stop": [{ "hooks": [
+            command("zellij pipe --name \"cockpit::attention::done::$ZELLIJ_PANE_ID\""),
+            command("waiting.py hook"),
+            refresh.clone()
+        ]}]}});
+        let p = plan(&settings.to_string());
+        let stop: Vec<&String> = p.changes.iter().filter(|c| c.contains("Stop")).collect();
+        // No Stop hook is added: the refresh hook is already there.
+        assert_eq!(stop, ["remove the old Stop attention hook"]);
+        let got: Value = serde_json::from_str(&p.text).unwrap();
+        assert_eq!(
+            got["hooks"]["Stop"],
+            serde_json::json!([{ "hooks": [command("waiting.py hook"), refresh] }])
+        );
+    }
+
+    #[test]
+    fn the_real_shape_loses_only_the_old_hooks() {
+        let w = wanted();
+        let waiting = command(
+            "[ -x \"$HOME/Work/Ori/waiting.py\" ] && \"$HOME/Work/Ori/waiting.py\" hook; true",
+        );
+        let refresh = w["hooks"]["Stop"][0]["hooks"][0].clone();
+        let opened = w["hooks"]["PostToolUse"][0]["hooks"][0].clone();
+        let ask =
+            |hook: &Value| serde_json::json!({ "matcher": "AskUserQuestion", "hooks": [hook] });
+        let bash = serde_json::json!({ "matcher": "Bash", "hooks": [opened] });
+        let prompt = serde_json::json!({
+            "matcher": "permission_prompt|elicitation_dialog",
+            "hooks": [waiting]
+        });
+        let settings = serde_json::json!({
+            "env": { "B": "1" },
+            "model": "opus",
+            "hooks": {
+                "UserPromptSubmit": [{ "hooks": [command(&old("working")), waiting] }],
+                "Notification": [{ "hooks": [command(&old("waiting"))] }, prompt],
+                "Stop": [{ "hooks": [command(&old("done")), waiting, refresh] }],
+                "SessionEnd": [{ "hooks": [waiting] }],
+                "PreToolUse": [ask(&waiting)],
+                "PostToolUse": [ask(&waiting), bash],
+                "PostToolUseFailure": [ask(&waiting), bash]
+            },
+            "theme": "dark"
+        });
+        let expected = serde_json::json!({
+            "env": { "B": "1" },
+            "model": "opus",
+            "hooks": {
+                "UserPromptSubmit": [{ "hooks": [waiting] }],
+                "Notification": [prompt],
+                "Stop": [{ "hooks": [waiting, refresh] }],
+                "SessionEnd": [{ "hooks": [waiting] }],
+                "PreToolUse": [ask(&waiting)],
+                "PostToolUse": [ask(&waiting), bash],
+                "PostToolUseFailure": [ask(&waiting), bash]
+            },
+            "theme": "dark"
+        });
+        let text = to_text(&settings, "  ", true);
+        let p = plan(&text);
+        assert_eq!(
+            p.changes,
+            [
+                "remove the old UserPromptSubmit attention hook",
+                "remove the old Notification attention hook",
+                "remove the old Stop attention hook",
+            ]
+        );
+        let got: Value = serde_json::from_str(&p.text).unwrap();
+        assert_eq!(got, expected);
+        // The same keys in the same order too, as text.
+        assert_eq!(p.text, to_text(&expected, "  ", true));
+        let diff = similar::TextDiff::from_lines(&text, &p.text);
+        let changed: Vec<String> = diff
+            .iter_all_changes()
+            .filter(|c| c.tag() != similar::ChangeTag::Equal)
+            .map(|c| format!("{}{}", c.tag(), c.value()))
+            .collect();
+        assert!(!changed.is_empty());
+        assert!(changed.iter().all(|l| l.starts_with('-')), "{changed:#?}");
+        assert!(plan(&p.text).changes.is_empty());
+    }
+
+    #[test]
+    fn the_only_old_hook_makes_way_for_the_cockpit_hook() {
+        let text = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"zellij pipe --name \"cockpit::attention::done\""}]}]}}"#;
+        let p = plan(text);
+        assert_eq!(
+            p.changes,
+            [
+                "remove the old Stop attention hook",
+                "add the Stop hook: cockpit-pr refresh",
+                "add the PostToolUse hook: cockpit-pr opened",
+                "add the PostToolUseFailure hook: cockpit-pr opened",
+            ]
+        );
+        let got: Value = serde_json::from_str(&p.text).unwrap();
+        assert_eq!(got, wanted());
+    }
+
+    #[test]
+    fn verify_allows_only_the_removal_of_old_hooks() {
+        let old: Value = serde_json::from_str(
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"cockpit::attention::done"},{"command":"keep.sh"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(
+            verify(
+                r#"{"hooks":{"Stop":[{"hooks":[{"command":"keep.sh"}]}]}}"#,
+                &old
+            )
+            .is_ok()
+        );
+        assert!(verify(r#"{"hooks":{"Stop":[{"hooks":[]}]}}"#, &old).is_err());
+        assert!(verify(r#"{"hooks":{}}"#, &old).is_err());
+    }
+
+    #[test]
+    fn verify_refuses_a_removal_that_took_too_much() {
+        // Each group holds an old command next to commands of your own.
+        let old: Value = serde_json::from_str(
+            r#"{"hooks":{
+                "Stop":[{"hooks":[{"command":"cockpit::attention::done"},{"command":"a.sh"},{"command":"b.sh"}]}],
+                "Notification":[{"hooks":[{"command":"cockpit::attention::waiting"}]},
+                                {"matcher":"permission_prompt","hooks":[{"command":"c.sh"},{"command":"cockpit::attention::x"}]}],
+                "SessionEnd":[{"hooks":[{"command":"d.sh"}]}]
+            }}"#,
+        )
+        .unwrap();
+        let good = r#"{"hooks":{
+            "Stop":[{"hooks":[{"command":"a.sh"},{"command":"b.sh"}]}],
+            "Notification":[{"matcher":"permission_prompt","hooks":[{"command":"c.sh"}]}],
+            "SessionEnd":[{"hooks":[{"command":"d.sh"}]}]
+        }}"#;
+        assert!(verify(good, &old).is_ok());
+        for bad in [
+            // A command of your own dropped from a group that had an old one.
+            good.replace(r#"{"command":"a.sh"},"#, ""),
+            // Your commands in another order.
+            good.replace(
+                r#"{"command":"a.sh"},{"command":"b.sh"}"#,
+                r#"{"command":"b.sh"},{"command":"a.sh"}"#,
+            ),
+            // The matcher of a group that had an old command.
+            good.replace("permission_prompt", "other"),
+            // A group with commands of your own dropped.
+            good.replace(
+                r#"{"matcher":"permission_prompt","hooks":[{"command":"c.sh"}]}"#,
+                "",
+            ),
+            // An empty group left behind.
+            good.replace(r#""Notification":["#, r#""Notification":[{"hooks":[]},"#),
+            // An event of your own dropped.
+            r#"{"hooks":{
+                "Stop":[{"hooks":[{"command":"a.sh"},{"command":"b.sh"}]}],
+                "Notification":[{"matcher":"permission_prompt","hooks":[{"command":"c.sh"}]}]
+            }}"#
+            .to_string(),
+            // An old command kept: not what the plan wrote.
+            good.replace(
+                r#"{"command":"a.sh"},"#,
+                r#"{"command":"cockpit::attention::done"},{"command":"a.sh"},"#,
+            ),
+        ] {
+            assert_ne!(bad, good, "the case changes nothing");
+            assert!(verify(&bad, &old).is_err(), "{bad}");
+        }
     }
 
     #[test]

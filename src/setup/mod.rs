@@ -307,7 +307,6 @@ fn plan_claude(env: &Env, plan: &mut Plan) {
     match claude::plan_hooks(&text, &wanted) {
         Ok(hooks) => {
             plan.done.extend(hooks.done);
-            plan.notes.extend(hooks.notes);
             if hooks.text != text {
                 plan.files.push(FileChange {
                     path: file,
