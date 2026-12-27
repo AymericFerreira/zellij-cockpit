@@ -1047,6 +1047,8 @@ Four pieces:
     If the command ran `gh pr create`, it reads the PR URL from the output and renames the pane
     with `zellij action rename-pane --pane-id`.
     It also runs when the call fails, so "a pull request already exists: <url>" tags the pane too.
+    When the output has no URL, for example after `| tail -1`, it asks GitHub for the open PRs of the branch, in the folder the command ran in.
+    It tags the pane only when exactly one of them is yours and was made in the last 2 minutes.
   - `cockpit-pr refresh` runs in the background when a Claude session stops.
     It asks GitHub about every tagged PR with one GraphQL call each (`gh api graphql`),
     at most once a minute per pane, and updates the state in the name.

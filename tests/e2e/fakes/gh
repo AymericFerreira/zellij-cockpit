@@ -6,6 +6,10 @@
 #   A test changes that file to change the PR.
 # - The query for your open PRs (`viewer`) prints $FAKE_GH_DIR/open-prs.json,
 #   what `--jq .data.viewer.pullRequests` gives, or an empty list.
+# - The query for the open PRs of one branch (`headRefName`) prints
+#   $FAKE_GH_DIR/head-prs.json, what `--jq .data.repository.pullRequests.nodes`
+#   gives, or an empty list. Its log line shows the head argument and the
+#   folder gh ran in.
 # Every call is logged to $FAKE_GH_DIR/calls.log, one line each, with the
 # time and what it answered. A graphql call shows only its PR number.
 dir=${FAKE_GH_DIR:?FAKE_GH_DIR is not set}
@@ -15,12 +19,27 @@ case "$1 $2" in
   "api graphql")
     number=
     viewer=
+    by_head=
+    head=
     for arg in "$@"; do
       case "$arg" in
         number=*) number=${arg#number=} ;;
+        head=*) head=${arg#head=} ;;
+        # Before `viewer`: this query asks for `viewerDidAuthor`.
+        query=*headRefName*) by_head=1 ;;
         query=*viewer*) viewer=1 ;;
       esac
     done
+    if [ -n "$by_head" ]; then
+      if [ -f "$dir/head-prs.json" ]; then
+        answer=$(cat "$dir/head-prs.json")
+      else
+        answer='[]'
+      fi
+      log "api graphql head=$head in $(pwd) -> $answer"
+      printf '%s\n' "$answer"
+      exit 0
+    fi
     if [ -n "$viewer" ]; then
       if [ -f "$dir/open-prs.json" ]; then
         answer=$(cat "$dir/open-prs.json")
